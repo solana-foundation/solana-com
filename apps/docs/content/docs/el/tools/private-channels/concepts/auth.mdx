@@ -1,0 +1,324 @@
+---
+title: Αυθεντικοποίηση και ρόλοι
+description:
+  Αυθεντικοποίηση JWT και έλεγχος πρόσβασης βάσει ρόλων στα Private Channels
+---
+
+## Επισκόπηση
+
+Τα Private Channels περιλαμβάνουν μια προαιρετική Υπηρεσία Auth (Auth Service) που ελέγχει την πρόσβαση στο gateway
+με αυθεντικοποίηση JWT και έλεγχο πρόσβασης βάσει ρόλων (RBAC). Όταν η
+αυθεντικοποίηση είναι απενεργοποιημένη, το gateway δέχεται όλες τις συνδέσεις. Όταν είναι ενεργοποιημένη,
+οι clients πρέπει να παρουσιάζουν έγκυρο JWT σε κάθε αίτημα.
+
+Αυτή η σελίδα απευθύνεται και στις δύο ομάδες χρηστών:
+
+- **Προγραμματιστές** - εγγραφή, σύνδεση, επαλήθευση πορτοφολιού και υποβολή
+  αυθεντικοποιημένων αιτημάτων
+- **Διαχειριστές (operators)** - ενεργοποίηση της υπηρεσίας auth, ρύθμιση του `JWT_SECRET` και
+  παραχώρηση του ρόλου `operator`
+
+## Ενεργοποίηση της αυθεντικοποίησης
+
+Η αυθεντικοποίηση ενεργοποιείται ορίζοντας το `JWT_SECRET` (μη κενό) τόσο στο
+gateway όσο και στην Υπηρεσία Auth. Η Υπηρεσία Auth απαιτεί επίσης
+το `AUTH_DATABASE_URL`.
+
+Όταν δεν έχει οριστεί το `JWT_SECRET`, το gateway λειτουργεί σε ανοιχτή λειτουργία· δεν απαιτείται
+καμία διακριτική ένδειξη (token).
+
+> **Docker Compose:** Η υπηρεσία auth είναι profile του Docker Compose και **δεν
+> ξεκινά από προεπιλογή**. Για να την συμπεριλάβετε, προσθέστε `--profile auth` στην
+> εντολή `docker compose`, μαζί με `--env-file .env`, ώστε μυστικά όπως
+> το `JWT_SECRET` και το `POSTGRES_PASSWORD` να επιλύονται πραγματικά (το Compose απενεργοποιεί την
+> αυτόματη φόρτωση του `.env` μόλις περαστεί οποιοδήποτε flag `--env-file`):
+>
+> ```bash
+> docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+> ```
+
+## API της Υπηρεσίας Auth
+
+Όλα τα endpoints βρίσκονται κάτω από το `/auth`. Η υπηρεσία auth ακούει στο `AUTH_PORT`
+(προεπιλογή `8903`).
+
+### `POST /auth/register`
+
+Δημιουργία νέου λογαριασμού. Όλοι οι χρήστες εγγράφονται με τον ρόλο `user`.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+- Όνομα χρήστη: 5-32 χαρακτήρες, αλφαριθμητικοί συν `_` και `-`
+- Κωδικός πρόσβασης: 6-128 χαρακτήρες
+- Επιστρέφει τον χρήστη που δημιουργήθηκε· ο κωδικός πρόσβασης δεν επιστρέφεται ποτέ
+
+### `POST /auth/login`
+
+Αυθεντικοποίηση και λήψη υπογεγραμμένου JWT με ισχύ 24 ωρών.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+Επιστρέφει `{ "token": "<jwt>" }`. Τόσο το λανθασμένο όνομα χρήστη όσο και ο λανθασμένος κωδικός πρόσβασης επιστρέφουν
+`401`, ώστε να αποτρέπεται η απαρίθμηση ονομάτων χρηστών.
+
+### `POST /auth/challenge-wallet`
+
+Αίτημα πρόκλησης υπογραφής (challenge) για την απόδειξη κυριότητας ενός πορτοφολιού Solana. Απαιτεί
+έγκυρο JWT· το αίτημα δεν έχει σώμα.
+
+Επιστρέφει ένα μήνυμα, ένα nonce και τη λήξη. Η πρόκληση λήγει σε 10 λεπτά. Υπογράψτε
+το `message` ακριβώς όπως επιστράφηκε· περιέχει το αναγνωριστικό του χρήστη και το nonce:
+
+```json
+{
+  "message": "PrivateChannel wallet verification\nuser: <uuid>\nnonce: <uuid>\nexpires: <unix>",
+  "nonce": "<uuid>",
+  "expires_at": "<iso8601>"
+}
+```
+
+### `POST /auth/verify-wallet`
+
+Υποβολή της υπογεγραμμένης πρόκλησης για την καταχώριση ενός πορτοφολιού ως επαληθευμένου. Απαιτεί έγκυρο
+JWT.
+
+```json
+{
+  "pubkey": "<base58 pubkey>",
+  "nonce": "<uuid from challenge>",
+  "signature": "<base58 Ed25519 signature>"
+}
+```
+
+Η υπηρεσία ανακατασκευάζει το μήνυμα της πρόκλησης, επαληθεύει την υπογραφή Ed25519
+και αποθηκεύει το πορτοφόλι. Κάθε nonce μπορεί να χρησιμοποιηθεί μόνο μία φορά· οι επαναλήψεις (replays) απορρίπτονται με `400 invalid or expired challenge`.
+
+Επιστρέφει `{ "pubkey": "<base58>", "created_at": "<iso8601>" }`.
+
+### `GET /auth/wallets`
+
+Παράθεση όλων των επαληθευμένων πορτοφολιών του αυθεντικοποιημένου χρήστη. Απαιτεί έγκυρο JWT.
+
+### `DELETE /auth/wallets/{pubkey}`
+
+Αφαίρεση ενός επαληθευμένου πορτοφολιού από τον λογαριασμό του αυθεντικοποιημένου χρήστη. Απαιτεί έγκυρο
+JWT. Επιστρέφει `204` σε περίπτωση επιτυχίας ή `400 wallet not associated with this user` αν
+το πορτοφόλι δεν είναι συνδεδεμένο με τον χρήστη.
+
+### `GET /health`
+
+Έλεγχος ζωντάνιας (liveness). Επιστρέφει `200` με κενό σώμα. Δεν απαιτείται αυθεντικοποίηση.
+
+## Δομή του JWT
+
+Τα tokens χρησιμοποιούν τον αλγόριθμο HS256 και λήγουν 24 ώρες μετά την έκδοση.
+
+| Claim  | Τιμή                           |
+| ------ | ------------------------------- |
+| `sub`  | UUID χρήστη                       |
+| `role` | `"user"` ή `"operator"`        |
+| `iss`  | `"private-channel-auth"`        |
+| `aud`  | `"private-channel-gateway"`     |
+| `exp`  | Χρονική σήμανση Unix (24 ώρες από την έκδοση) |
+
+> Τα `iss` και `aud` υπάρχουν στο payload του JWT, αλλά επικυρώνονται από τη
+> ρύθμιση JWT του gateway και δεν αποσειριοποιούνται στη δομή (struct) των claims της εφαρμογής.
+> Ο κώδικας του επιπέδου εφαρμογής έχει πρόσβαση μόνο στα `sub`, `role` και `exp`.
+
+Περάστε το token στην κεφαλίδα `Authorization`:
+
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+## Ρόλοι
+
+### user
+
+Προεπιλεγμένος ρόλος κατά την εγγραφή.
+
+- Η πρόσβαση περιορίζεται στα δικά του επαληθευμένα πορτοφόλια του χρήστη
+- Αποκλείονται οι: `getBlock`, `getTransaction`, `simulateTransaction`
+- Μπορεί: να καλεί το `Deposit` στο Escrow Program και να ξεκινά αναλήψεις μέσω
+  του `WithdrawFunds`
+
+### operator
+
+Ανυψωμένος ρόλος. Πρέπει να παραχωρείται απευθείας· δεν υπάρχει διαδρομή αυτοεξυπηρέτησης για
+αναβάθμιση από `user` σε `operator`.
+
+**Παραχωρήστε τον ρόλο** με το Admin CLI (`auth-admin`, εγκατεστημένο στο Docker
+image των υπηρεσιών). Διαβάζει το URL της βάσης δεδομένων auth από το `AUTH_DATABASE_URL` και
+αναγνωρίζει τους χρήστες με βάση το όνομα χρήστη:
+
+```bash
+export AUTH_DATABASE_URL=postgres://<user>:<password>@<host>/<db>
+
+auth-admin set-role --username alice --role operator
+```
+
+Λειτουργεί επίσης και με απευθείας SQL:
+
+<Warning>
+  Πρόκειται για προνομιακή λειτουργία βάσης δεδομένων. Περιορίστε ανάλογα την πρόσβαση στη βάση δεδομένων της Υπηρεσίας Auth
+  και ελέγχετε οποιαδήποτε αλλαγή ρόλων.
+</Warning>
+
+```sql
+UPDATE private_channel_auth.users SET role = 'operator' WHERE username = 'alice';
+```
+
+**Καταχωρίστε ένα πορτοφόλι χωρίς τη ροή αυτο-επαλήθευσης (Admin CLI, `auth-admin`,
+ίδιες μεταβλητές περιβάλλοντος με παραπάνω):**
+
+```bash
+auth-admin attach-wallet --username alice --pubkey <base58-pubkey>
+```
+
+Αυτό εισάγει ένα επαληθευμένο πορτοφόλι απευθείας στον πίνακα `verified_wallets`,
+παρακάμπτοντας τη ροή challenge/verify. Επιβάλλει περιορισμό μοναδικότητας στο
+`(user_id, pubkey)`. Δεν παραχωρεί από μόνο του τον ρόλο `operator`· χρησιμοποιήστε
+το `set-role` ή το παραπάνω SQL update γι' αυτό. Η εντολή αυτή προορίζεται για τη σύνδεση ενός
+πορτοφολιού με έναν λογαριασμό (για παράδειγμα, έναν λογαριασμό υπηρεσίας) χωρίς να απαιτείται η
+διαδραστική ροή challenge/verify.
+
+**Δυνατότητες:**
+
+- Παρακάμπτει όλους τους ελέγχους κυριότητας πορτοφολιού
+- Πλήρης πρόσβαση σε όλες τις μεθόδους RPC του gateway, συμπεριλαμβανομένων των `getBlock`,
+  `getTransaction`, `simulateTransaction`
+- Απαιτείται για: `ReleaseFunds`, `ResetSmtRoot` (`RotateBitmap` στο upstream `main`)
+
+## Πλήρης ροή αυθεντικοποίησης
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Auth as Auth Service
+
+    Client->>Auth: POST /auth/register { username, password }
+    Auth-->>Client: created user (role: "user")
+
+    Client->>Auth: POST /auth/login { username, password }
+    Auth-->>Client: { token: "<jwt>" }
+
+    Note over Client: Include JWT in subsequent requests:<br/>Authorization: Bearer <token>
+
+    Client->>Auth: POST /auth/challenge-wallet
+    Auth-->>Client: { message, nonce, expires_at }
+
+    Note over Client: Sign message with wallet private key (Ed25519)
+
+    Client->>Auth: POST /auth/verify-wallet { pubkey, nonce, signature }
+    Auth-->>Client: { pubkey, created_at }
+
+    Note over Client: Wallet verified - gateway now allows access<br/>to accounts owned by this wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a738ffd1c227">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm.svg" alt="Full Authentication Flow diagram" />
+</div>
+
+## Υποβολή αυθεντικοποιημένων αιτημάτων
+
+Στείλτε το token με κάθε αίτημα προς το gateway. Αυτό το παράδειγμα διαβάζει το υπόλοιπο
+του channel token account του χρήστη, το οποίο ο ρόλος `user` μπορεί να ερωτήσει επειδή ο
+ιδιοκτήτης του λογαριασμού είναι ένα από τα επαληθευμένα πορτοφόλια του χρήστη:
+
+```typescript
+import { address } from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(walletAddress),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const response = await fetch("http://localhost:8899/", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${jwtToken}`
+  },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTokenAccountBalance",
+    params: [channelAta]
+  })
+});
+const data = await response.json();
+```
+
+Το RPC του channel εξυπηρετεί μόνο τις μεθόδους του
+[πίνακα πρόσβασης](#rpc-method-access-matrix) παρακάτω. Δεν διαθέτει `getBalance`, επομένως
+διαβάστε τα υπόλοιπα token με το `getTokenAccountBalance`.
+
+## Endpoints του gateway
+
+Αυτά τα endpoints δεν απαιτούν αυθεντικοποίηση:
+
+| Endpoint  | Μέθοδος | Περιγραφή                               | Επιτυχία                  | Αποτυχία                     |
+| --------- | ------ | ----------------------------------------- | ------------------------ | --------------------------- |
+| `/health` | GET    | Έλεγχος ζωντάνιας (liveness)                            | `200 {"status":"ok"}`    | -                           |
+| `/ready`  | GET    | Εκτενής έλεγχος ετοιμότητας· ελέγχει τους κόμβους εγγραφής και ανάγνωσης | `200 {"status":"ready"}` | `503 {"status":"degraded"}` |
+
+Για την αναφορά των μεταβλητών περιβάλλοντος `JWT_SECRET` και του gateway, δείτε την
+[Αναφορά ρυθμίσεων](/developers/docs/tools/private-channels/operators/configuration).
+
+## Πίνακας πρόσβασης στις μεθόδους RPC
+
+Οι παρακάτω μέθοδοι αναγνωρίζονται από το gateway. Όταν έχει οριστεί το `JWT_SECRET`,
+η πρόσβαση εξαρτάται από τον ρόλο του JWT:
+
+| Μέθοδος                        | Δρομολόγηση      | Χωρίς JWT | `user`           | `operator` |
+| ----------------------------- | ---------- | ------ | ---------------- | ---------- |
+| `sendTransaction`             | Κόμβος εγγραφής | ✓      | ✓                | ✓          |
+| `getLatestBlockhash`          | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getSlot`                     | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getRecentBlockhash`          | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getSignatureStatuses`        | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getTransactionCount`         | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getFirstAvailableBlock`      | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getBlocks`                   | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getBlocksWithLimit`²         | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getBlockHeight`²             | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getEpochInfo`                | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getEpochSchedule`            | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getRecentPerformanceSamples` | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getBlockTime`                | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getVoteAccounts`             | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getSupply`                   | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getSlotLeaders`              | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `isBlockhashValid`            | Κόμβος ανάγνωσης  | ✓      | ✓                | ✓          |
+| `getAccountInfo`              | Κόμβος ανάγνωσης  | 401    | έλεγχος κυριότητας¹ | ✓          |
+| `getTokenAccountBalance`      | Κόμβος ανάγνωσης  | 401    | έλεγχος κυριότητας¹ | ✓          |
+| `getSignaturesForAddress`     | Κόμβος ανάγνωσης  | 401    | έλεγχος κυριότητας¹ | ✓          |
+| `getBlock`                    | Κόμβος ανάγνωσης  | 401    | 403              | ✓          |
+| `getTransaction`              | Κόμβος ανάγνωσης  | 401    | 403              | ✓          |
+| `simulateTransaction`         | Κόμβος ανάγνωσης  | 401    | 403              | ✓          |
+
+¹ **Έλεγχος κυριότητας**: για έναν λογαριασμό SPL Token (το πεδίο owner είναι `TokenkegQ...`
+ή `TokenzQ...`, με δεδομένα τουλάχιστον 165 byte), το gateway ελέγχει ότι το πεδίο
+`owner` ή `delegate` ταιριάζει με ένα από τα επαληθευμένα πορτοφόλια του αυθεντικοποιημένου χρήστη.
+Για οποιονδήποτε άλλο τύπο λογαριασμού (πορτοφόλι System Program ή άγνωστο
+PDA), ελέγχει αντί γι' αυτό αν το ίδιο το pubkey που ερωτάται είναι ένα από τα επαληθευμένα
+πορτοφόλια του χρήστη, καθώς τέτοιοι λογαριασμοί δεν έχουν πεδίο owner/delegate προς έλεγχο.
+Αν αποτύχει οποιοσδήποτε από τους δύο ελέγχους, επιστρέφεται 403.
+
+² Δεν εξυπηρετείται στο commit `c9e2240`, την έκδοση που στοχεύουν αυτά τα docs· το upstream
+`main` την προσθέτει.

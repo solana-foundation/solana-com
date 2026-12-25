@@ -1,0 +1,322 @@
+---
+title: المصادقة والأدوار
+description:
+  مصادقة JWT والتحكم في الوصول المستند إلى الأدوار في القنوات الخاصة
+---
+
+## نظرة عامة
+
+تتضمن القنوات الخاصة خدمة مصادقة اختيارية تتحكم في الوصول إلى البوابة
+باستخدام مصادقة JWT والتحكم في الوصول المستند إلى الأدوار (RBAC). عند
+تعطيل المصادقة، تقبل البوابة جميع الاتصالات. وعند تمكينها،
+يجب على العملاء تقديم JWT صالح في كل طلب.
+
+تغطي هذه الصفحة كلا الجمهورين:
+
+- **المطورون** - التسجيل، وتسجيل الدخول، والتحقق من المحفظة، وإرسال
+  طلبات مصادَق عليها
+- **المشغّلون** - تمكين خدمة المصادقة، وتهيئة `JWT_SECRET`،
+  وتوفير دور `operator`
+
+## تمكين المصادقة
+
+تُفعَّل المصادقة عبر تعيين `JWT_SECRET` (غير فارغ) على كلٍ من
+البوابة وخدمة المصادقة. تتطلب خدمة المصادقة أيضًا
+`AUTH_DATABASE_URL`.
+
+عندما لا يكون `JWT_SECRET` معيّنًا، تعمل البوابة في الوضع المفتوح؛ ولا تكون هناك حاجة
+إلى أي رمز مميز.
+
+> **Docker Compose:** خدمة المصادقة هي ملف تعريف في Docker Compose و**لا
+> تُشغَّل افتراضيًا**. لتضمينها، مرّر `--profile auth` إلى أمر
+> `docker compose` لديك، مع تضمين `--env-file .env` لكي تُحلّ الأسرار مثل
+> `JWT_SECRET` و`POSTGRES_PASSWORD` فعليًا (يعطّل Compose التحميل التلقائي
+> لملف `.env` بمجرد تمرير أي خيار `--env-file`):
+>
+> ```bash
+> docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+> ```
+
+## واجهة API لخدمة المصادقة
+
+تقع جميع نقاط النهاية ضمن `/auth`. تستمع خدمة المصادقة على `AUTH_PORT`
+(الافتراضي `8903`).
+
+### `POST /auth/register`
+
+أنشئ حسابًا جديدًا. يُسجَّل جميع المستخدمين بدور `user`.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+- اسم المستخدم: من 5 إلى 32 حرفًا، أحرف وأرقام بالإضافة إلى `_` و`-`
+- كلمة المرور: من 6 إلى 128 حرفًا
+- تُرجع المستخدم الذي تم إنشاؤه؛ ولا تُرجع كلمة المرور أبدًا
+
+### `POST /auth/login`
+
+صادِق وتلقَّ JWT موقّعًا صالحًا لمدة 24 ساعة.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+تُرجع `{ "token": "<jwt>" }`. يؤدي كلٌ من اسم المستخدم الخاطئ وكلمة المرور الخاطئة إلى إرجاع
+`401` لمنع تعداد أسماء المستخدمين.
+
+### `POST /auth/challenge-wallet`
+
+اطلب تحدي توقيع لإثبات ملكية محفظة سولانا. يتطلب
+JWT صالحًا؛ ولا يحتوي الطلب على جسم.
+
+تُرجع رسالة وnonce ووقت انتهاء صلاحية. تنتهي صلاحية التحدي خلال 10 دقائق. وقّع
+`message` تمامًا كما تُرجع؛ فهي تسمي معرّف المستخدم وnonce:
+
+```json
+{
+  "message": "PrivateChannel wallet verification\nuser: <uuid>\nnonce: <uuid>\nexpires: <unix>",
+  "nonce": "<uuid>",
+  "expires_at": "<iso8601>"
+}
+```
+
+### `POST /auth/verify-wallet`
+
+أرسل التحدي الموقّع لتسجيل محفظة باعتبارها موثَّقة. يتطلب
+JWT صالحًا.
+
+```json
+{
+  "pubkey": "<base58 pubkey>",
+  "nonce": "<uuid from challenge>",
+  "signature": "<base58 Ed25519 signature>"
+}
+```
+
+تعيد الخدمة بناء رسالة التحدي، وتتحقق من توقيع Ed25519،
+وتخزّن المحفظة. يمكن استهلاك كل nonce مرة واحدة فقط؛ وتُرفض
+إعادات التشغيل بالرسالة `400 invalid or expired challenge`.
+
+تُرجع `{ "pubkey": "<base58>", "created_at": "<iso8601>" }`.
+
+### `GET /auth/wallets`
+
+اسرد جميع المحافظ الموثَّقة للمستخدم المصادَق عليه. يتطلب JWT صالحًا.
+
+### `DELETE /auth/wallets/{pubkey}`
+
+أزل محفظة موثَّقة من حساب المستخدم المصادَق عليه. يتطلب JWT صالحًا. يُرجع `204` عند النجاح، أو `400 wallet not associated with this user` إذا
+لم تكن المحفظة مرتبطة بالمستخدم.
+
+### `GET /health`
+
+فحص الحيوية. يُرجع `200` مع جسم فارغ. لا تتطلب مصادقة.
+
+## بنية JWT
+
+تستخدم الرموز المميزة خوارزمية HS256 وتنتهي صلاحيتها بعد 24 ساعة من إصدارها.
+
+| المطالبة  | القيمة                           |
+| ------ | ------------------------------- |
+| `sub`  | UUID المستخدم                       |
+| `role` | `"user"` أو `"operator"`        |
+| `iss`  | `"private-channel-auth"`        |
+| `aud`  | `"private-channel-gateway"`     |
+| `exp`  | طابع زمني Unix (24 ساعة من الإصدار) |
+
+> `iss` و`aud` موجودتان في حمولة JWT لكن يتم التحقق منهما بواسطة
+> تهيئة JWT الخاصة بالبوابة، ولا تتم إزالة تسلسلهما إلى بنية المطالبات
+> في التطبيق. لا يمكن لشفرة طبقة التطبيق الوصول إلا إلى `sub` و`role` و`exp`.
+
+مرّر الرمز المميز في ترويسة `Authorization`:
+
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+## الأدوار
+
+### user
+
+الدور الافتراضي عند التسجيل.
+
+- يُقيَّد الوصول بمحافظ المستخدم الموثَّقة الخاصة به
+- محظور من: `getBlock`، `getTransaction`، `simulateTransaction`
+- يمكنه: استدعاء `Deposit` على برنامج Escrow، وبدء عمليات السحب عبر
+  `WithdrawFunds`
+
+### operator
+
+دور مرتفع الصلاحيات. يجب توفيره مباشرة؛ ولا يوجد مسار خدمة ذاتية
+للترقية من `user` إلى `operator`.
+
+**امنح الدور** باستخدام Admin CLI (`auth-admin`، المثبّت في صورة Docker الخاصة بالخدمات).
+يقرأ عنوان URL لقاعدة بيانات المصادقة من `AUTH_DATABASE_URL` ويحدد المستخدمين عبر اسم المستخدم:
+
+```bash
+export AUTH_DATABASE_URL=postgres://<user>:<password>@<host>/<db>
+
+auth-admin set-role --username alice --role operator
+```
+
+تعمل SQL المباشرة أيضًا:
+
+<Warning>
+  هذه عملية قاعدة بيانات ذات صلاحيات عالية. قيّد الوصول إلى قاعدة بيانات خدمة المصادقة
+  وفقًا لذلك، ودقّق أي تغييرات في الأدوار.
+</Warning>
+
+```sql
+UPDATE private_channel_auth.users SET role = 'operator' WHERE username = 'alice';
+```
+
+**سجّل محفظة دون تدفق التحقق الذاتي (Admin CLI، `auth-admin`،
+نفس متغيرات البيئة المذكورة أعلاه):**
+
+```bash
+auth-admin attach-wallet --username alice --pubkey <base58-pubkey>
+```
+
+يُدرج هذا محفظة موثَّقة مباشرة في جدول `verified_wallets`،
+متجاوزًا تدفق التحدي/التحقق. يفرض قيدًا فريدًا على
+`(user_id, pubkey)`. ولا يمنح دور `operator` بحد ذاته؛ استخدم
+`set-role` أو تحديث SQL أعلاه لذلك. هذا الأمر مخصص لإرفاق
+محفظة بحساب (على سبيل المثال، حساب خدمة) دون الحاجة إلى
+تدفق التحدي/التحقق التفاعلي.
+
+**الإمكانات:**
+
+- يتجاوز جميع فحوصات ملكية المحافظ
+- وصول كامل إلى جميع أساليب RPC الخاصة بالبوابة، بما في ذلك `getBlock`،
+  و`getTransaction`، و`simulateTransaction`
+- مطلوب من أجل: `ReleaseFunds`، و`ResetSmtRoot` (`RotateBitmap` على `main` الصاعد)
+
+## تدفق المصادقة الكامل
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Auth as Auth Service
+
+    Client->>Auth: POST /auth/register { username, password }
+    Auth-->>Client: created user (role: "user")
+
+    Client->>Auth: POST /auth/login { username, password }
+    Auth-->>Client: { token: "<jwt>" }
+
+    Note over Client: Include JWT in subsequent requests:<br/>Authorization: Bearer <token>
+
+    Client->>Auth: POST /auth/challenge-wallet
+    Auth-->>Client: { message, nonce, expires_at }
+
+    Note over Client: Sign message with wallet private key (Ed25519)
+
+    Client->>Auth: POST /auth/verify-wallet { pubkey, nonce, signature }
+    Auth-->>Client: { pubkey, created_at }
+
+    Note over Client: Wallet verified - gateway now allows access<br/>to accounts owned by this wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a738ffd1c227">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm.svg" alt="Full Authentication Flow diagram" />
+</div>
+
+## إرسال طلبات مصادَق عليها
+
+أرسل الرمز المميز مع كل طلب إلى البوابة. يقرأ هذا المثال رصيد
+token account الخاصة بقناة المستخدم، والتي يمكن لدور `user` الاستعلام عنها لأن
+مالك الحساب هو إحدى محافظ المستخدم الموثَّقة:
+
+```typescript
+import { address } from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(walletAddress),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const response = await fetch("http://localhost:8899/", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${jwtToken}`
+  },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTokenAccountBalance",
+    params: [channelAta]
+  })
+});
+const data = await response.json();
+```
+
+لا يخدم RPC الخاص بالقناة إلا الأساليب الواردة في
+[مصفوفة الوصول](#rpc-method-access-matrix) أدناه. ولا يحتوي على `getBalance`، لذا
+اقرأ أرصدة الرموز باستخدام `getTokenAccountBalance`.
+
+## نقاط نهاية البوابة
+
+لا تتطلب نقاط النهاية هذه مصادقة:
+
+| نقطة النهاية  | الأسلوب | الوصف                               | النجاح                  | الفشل                     |
+| --------- | ------ | ----------------------------------------- | ------------------------ | --------------------------- |
+| `/health` | GET    | فحص الحيوية                            | `200 {"status":"ok"}`    | -                           |
+| `/ready`  | GET    | جاهزية عميقة؛ تفحص عقد الكتابة والقراءة | `200 {"status":"ready"}` | `503 {"status":"degraded"}` |
+
+للاطلاع على مرجع `JWT_SECRET` ومتغيرات بيئة البوابة، راجع
+[مرجع التهيئة](/developers/docs/tools/private-channels/operators/configuration).
+
+## مصفوفة الوصول إلى أساليب RPC
+
+تتعرّف البوابة على الأساليب التالية. عند تعيين `JWT_SECRET`،
+يعتمد الوصول على دور JWT:
+
+| الأسلوب                        | المسار      | بدون JWT | `user`           | `operator` |
+| ----------------------------- | ---------- | ------ | ---------------- | ---------- |
+| `sendTransaction`             | عقدة الكتابة | ✓      | ✓                | ✓          |
+| `getLatestBlockhash`          | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getSlot`                     | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getRecentBlockhash`          | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getSignatureStatuses`        | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getTransactionCount`         | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getFirstAvailableBlock`      | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getBlocks`                   | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getBlocksWithLimit`²         | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getBlockHeight`²             | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getEpochInfo`                | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getEpochSchedule`            | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getRecentPerformanceSamples` | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getBlockTime`                | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getVoteAccounts`             | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getSupply`                   | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getSlotLeaders`              | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `isBlockhashValid`            | عقدة القراءة  | ✓      | ✓                | ✓          |
+| `getAccountInfo`              | عقدة القراءة  | 401    | مقيّد بالملكية¹ | ✓          |
+| `getTokenAccountBalance`      | عقدة القراءة  | 401    | مقيّد بالملكية¹ | ✓          |
+| `getSignaturesForAddress`     | عقدة القراءة  | 401    | مقيّد بالملكية¹ | ✓          |
+| `getBlock`                    | عقدة القراءة  | 401    | 403              | ✓          |
+| `getTransaction`              | عقدة القراءة  | 401    | 403              | ✓          |
+| `simulateTransaction`         | عقدة القراءة  | 401    | 403              | ✓          |
+
+¹ **مقيّد بالملكية**: بالنسبة إلى token account من نوع SPL Token (حقل المالك هو `TokenkegQ...`
+أو `TokenzQ...`، وبيانات لا تقل عن 165 بايت)، تتحقق البوابة من أن حقل
+`owner` أو `delegate` يطابق إحدى محافظ المستخدم المصادَق عليه الموثَّقة. بالنسبة إلى أي نوع حساب آخر (محفظة System Program، أو PDA غير معروف)،
+فهي تتحقق بدلًا من ذلك مما إذا كان pubkey المستعلَم عنه نفسه إحدى محافظ المستخدم الموثَّقة،
+إذ لا تحتوي هذه الحسابات على حقل مالك/مفوَّض لفحصه.
+يؤدي فشل أي من الفحصين إلى إرجاع 403.
+
+² لا يُقدَّم عند الالتزام `c9e2240`، وهو الإصدار الذي تستهدفه هذه المستندات؛ يضيفه
+`main` الصاعد.

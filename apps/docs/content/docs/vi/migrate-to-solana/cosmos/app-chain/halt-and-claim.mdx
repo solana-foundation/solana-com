@@ -1,0 +1,877 @@
+---
+title: "Dừng chain và claim trên Solana"
+sidebarTitle: "Dừng và claim"
+description: "Runbook để ngừng hoạt động một app chain Cosmos SDK hoặc CosmWasm và tái khởi chạy trên Solana: quản trị, dừng chain, snapshot, claim bằng Merkle với đăng ký trước hoặc chữ ký khóa Cosmos, vesting, di chuyển chương trình, truyền thông tới người dùng và ngừng vận hành."
+type: guide
+---
+
+Hãy dùng runbook này khi bạn đang loại bỏ một chain Cosmos SDK hoặc CosmWasm đang hoạt động và
+chuyển người dùng, tài sản, quản trị và hạ tầng sản phẩm sang Solana. Runbook
+đi theo đúng trình tự di chuyển thực tế: ra quyết định, vận hành ngừng chain,
+[kiến trúc token](/developers/docs/tokens), liên kết địa chỉ, khởi chạy trên Solana,
+[di chuyển chương trình](/developers/docs/core/programs), truyền thông tới người dùng và
+ngừng vận hành.
+
+**Hãy coi đây là một đợt ngừng chain và tái khởi chạy có phối hợp.** Việc di chuyển app chain Cosmos
+không phải là một lần nâng cấp chain thông thường. Bạn đang loại bỏ một Layer 1 đang hoạt động,
+bảo toàn các nghĩa vụ mà nó nắm giữ, và tái khởi chạy sản phẩm, token,
+quản trị và vận hành trên Solana.
+
+<Columns cols={3}>
+<Card title="Lên kế hoạch ngừng chain trước khi viết lại">
+
+Quản trị, phối hợp validator, thời điểm ngắt IBC, thông báo cho sàn giao dịch và chiến lược
+lưu trữ cần được chốt trước khi các chương trình đích hoàn thiện.
+
+</Card>
+<Card title="Tách việc di chuyển token khỏi việc di chuyển sản phẩm">
+
+Quy tắc snapshot, luồng claim, cơ chế bridge và chính sách token chưa được claim nên
+là các dự án riêng biệt, với người phụ trách, người vận hành và playbook hỗ trợ riêng.
+
+</Card>
+<Card title="Khởi chạy trên Solana như một đợt chuyển đổi production">
+
+Token mint, metadata, authority của vault, chương trình claim, thanh khoản,
+quản trị và truyền thông tới người dùng đều cần được triển khai theo một trình tự mà bạn có thể diễn tập
+và bảo vệ được.
+
+</Card>
+</Columns>
+
+## Trước khi bắt đầu [#before-you-start]
+
+Runbook này đề cập đến lộ trình dừng chain và claim: chain Cosmos dừng lại, và người nắm giữ
+claim số dư của họ trên Solana. Nếu chain cần tiếp tục chạy, hãy làm theo
+[hướng dẫn IBC bridge](/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge)
+thay thế. [Tổng quan về app
+chain](/developers/docs/migrate-to-solana/cosmos/app-chain) so sánh hai
+lộ trình và ánh xạ các khái niệm của Cosmos sang Solana.
+
+**Điều kiện tiên quyết:** phần việc ở cấp mã nguồn là viết lại các contract CosmWasm và module
+tùy chỉnh thành chương trình Solana được trình bày trong [hướng dẫn di chuyển
+CosmWasm](/developers/docs/migrate-to-solana/cosmos/cosmwasm). Các giai đoạn dưới đây
+giả định việc viết lại đó đã được lên kế hoạch hoặc đang được thực hiện.
+
+Trên Solana, [program](/developers/docs/core/programs) là mã thực thi onchain,
+[account](/developers/docs/core/accounts) là trạng thái bền vững mà các
+program đọc và ghi, còn [transaction](/developers/docs/core/transactions)
+là gói các instruction đã được ký để yêu cầu các program thực hiện công việc.
+
+[Sentinel](https://github.com/sentinel-official/sentinel-solana) là một bản triển khai tham chiếu
+cho lộ trình này. Các lựa chọn thiết kế của nó xuất hiện xuyên suốt runbook
+và được tóm tắt trong [nghiên cứu tình huống](#case-study-sentinel).
+
+## Giai đoạn 0: Lập kế hoạch và thông báo [#planning-announcement]
+
+### Thống nhất nội bộ
+
+Hãy thực hiện việc này trước khi bất kỳ thông điệp công khai nào được đưa ra.
+
+- Thống nhất nội bộ về khoảng thời gian dừng chain mục tiêu. Chín mươi ngày kể từ lúc thông báo công khai
+  là mức tối thiểu hợp lý.
+- Kiểm kê mọi tài sản do người dùng nắm giữ: số dư thanh khoản, số dư đã stake, unbonding,
+  vị thế LP, NFT, vesting, escrow và số dư trong contract.
+- Ánh xạ mỗi contract và module vào một trong ba hướng xử lý: di chuyển, thay thế hoặc
+  ngừng sử dụng.
+- Rà soát mọi kênh IBC đang hoạt động và xác định các đơn vị vận hành relayer bên ngoài cũng như
+  các nhóm đối tác ở phía bên kia.
+- Liên hệ riêng với các đơn vị vận hành validator lớn trước khi thông báo công khai.
+- Thông báo cho các sàn giao dịch đã niêm yết với thời gian đủ dài trước khi giai đoạn di chuyển công khai
+  bắt đầu.
+- Chuẩn bị kế hoạch truyền thông tới người dùng có phối hợp: thông báo đồng bộ
+  trên các kênh của bạn cùng banner thông báo cố định trên trang web, ứng dụng
+  và block explorer của bạn, mỗi banner liên kết tới một trang thông tin di chuyển chính thức. [Kế hoạch truyền thông theo từng kênh](#user-migration) trong Giai đoạn 6 là
+  mẫu để bắt đầu điền ngay từ bây giờ.
+- Soạn song song đề xuất quản trị và runbook kỹ thuật cho việc ngừng chain.
+- Quyết định cổng di chuyển cần làm những gì để liên kết danh tính và
+  claim.
+
+### Quản trị cộng đồng
+
+Ngay cả khi đội ngũ có thể phối hợp dừng validator mà không cần quản trị chính thức,
+bỏ qua quản trị thường làm mất lòng tin. Cách làm gọn gàng về mặt vận hành là
+trước tiên đăng một thảo luận thăm dò ý kiến (temperature check), sau đó mới thực hiện
+hành động quản trị có tính ràng buộc.
+
+Đề xuất nên giải thích rõ ràng về tài sản mới trên Solana. Hầu hết các token có thể thay thế được (fungible) khi di chuyển
+sẽ trở thành [SPL token](/developers/docs/tokens): các token được quản lý bởi
+token program của Solana chứ không phải bởi chain Cosmos đã ngừng hoạt động của bạn.
+
+```text
+Title: [Deprecation Proposal] Shut Down CHAIN_NAME and Migrate to Solana
+
+Summary:
+The team proposes to sunset CHAIN_NAME on DATE, migrate TOKEN to Solana as an SPL token,
+and redirect development resources to the Solana ecosystem.
+
+Rationale:
+- Security, liquidity, ecosystem, or product fit reasons
+- Data supporting the decision
+
+Migration plan:
+- Token migration architecture
+- Smart contract migration path
+- Timeline and exchange coordination
+- Unclaimed token policy
+```
+
+### Lộ trình đề xuất
+
+```text
+Day 0:   Public announcement and forum proposal
+Day 14:  On-chain governance vote opens
+Day 21:  Governance vote closes
+Day 28:  Migration portal opens and exchange work begins
+Day 90:  Chain halts at the pre-announced block height
+Day 180: Optional migration-claim deadline
+```
+
+Các cộng đồng lớn nên ưu tiên khoảng thời gian dài hơn, thay vì ngắn hơn.
+
+## Giai đoạn 1: Ngừng chain Cosmos (kỹ thuật) [#cosmos-shutdown]
+
+### Đặt block height dừng chain
+
+Chọn một height đủ xa trong tương lai để validator, sàn giao dịch, relayer
+và người dùng kịp hành động. Mọi validator phải cấu hình cùng một halt height.
+
+```toml
+# ~/.chain/config/app.toml
+halt-height = 12345678
+```
+
+```bash Terminal
+chaind start --halt-height=12345678
+```
+
+Block dừng được commit. Các node dừng lại trước khi xử lý block tiếp theo. Nếu
+chain đang dùng phiên bản Cosmos SDK cũ hơn, hãy yêu cầu bắt buộc binary phải đồng nhất tuyệt đối
+giữa các validator trước khi dừng.
+
+### Xuất trạng thái cuối cùng
+
+```bash Terminal
+chaind export --height=12345678 --for-zero-height > final_state.json
+```
+
+Dùng trạng thái thu được làm bản ghi chuẩn cho việc trích xuất số dư và các
+công việc kiểm toán sau này.
+
+```bash Terminal
+cat final_state.json | jq '.app_state.bank.balances' > final_balances.json
+cat final_state.json | jq '.app_state.staking.delegations' > final_delegations.json
+cat final_state.json | jq '.app_state.staking.unbonding_delegations' > final_unbonding.json
+```
+
+### Tính toán snapshot chuẩn
+
+Với việc di chuyển token theo tỷ lệ 1:1, hãy gộp số dư bank, delegation, unbonding, số dư
+module mà bạn dự định ghi nhận, và mọi số dư token phía contract mà bạn cam kết
+bảo toàn.
+
+```python
+# snapshot_merge.py - pseudocode
+snapshot = {}
+
+for entry in balances:
+    addr = entry["address"]
+    amount = sum(c["amount"] for c in entry["coins"] if c["denom"] == "utoken")
+    snapshot[addr] = snapshot.get(addr, 0) + int(amount)
+
+for delegation in delegations:
+    addr = delegation["delegator_address"]
+    tokens = shares_to_tokens(delegation["shares"], delegation["validator_address"])
+    snapshot[addr] = snapshot.get(addr, 0) + int(tokens)
+
+for entry in unbonding:
+    addr = entry["delegator_address"]
+    for ubd in entry["entries"]:
+        snapshot[addr] = snapshot.get(addr, 0) + int(ubd["balance"])
+```
+
+Đừng tin tưởng pipeline cho đến khi tổng số khớp với nguồn cung mà bạn dự định
+bảo toàn. Công cụ `sentinel-snapshot` của Sentinel là một bản tham chiếu viết bằng Go cho bước này:
+trước khi đọc số dư, nó kiểm tra header của block dừng với một commit được ký bởi
+hơn hai phần ba tập validator và tính lại state root, sau đó nó
+đối chiếu mọi leaf cùng với treasury so với tổng nguồn cung tại halt height.
+Nó cũng đánh dấu các địa chỉ module và IBC escrow có số dư nếu không sẽ
+không thể claim được.
+
+### Xử lý các kênh IBC
+
+- Tạm dừng relayer trước khi dừng chain để không có packet mới nào vào hàng đợi.
+- Chủ động xử lý hết hoặc cho timeout các packet đang trong quá trình truyền.
+- Thông báo cho các chain đối tác và đơn vị vận hành relayer bằng ngày cụ thể, không dùng
+  những cảnh báo mơ hồ.
+
+Các kênh Transfer (ICS-20) không thể bị đóng cưỡng bức bằng `close-init`; module
+transfer từ chối các yêu cầu đóng do người dùng khởi tạo. Hãy đóng dần chúng bằng cách tạm dừng
+relayer và để các packet đang truyền hết hạn, sau đó phối hợp với các đối tác
+về ngày dừng chain.
+
+### Offboarding validator
+
+- Yêu cầu các validator lưu trữ trạng thái node cuối cùng và các tệp signing-state của họ.
+- Thanh toán hoặc đối soát mọi khoản hoa hồng cuối cùng hoặc nghĩa vụ hỗ trợ trước khi họ
+  rời đi.
+- Công bố bản ghi nhớ offboarding validator chính thức, gồm halt height, các bước
+  xuất dữ liệu và yêu cầu về lưu trữ.
+
+```text
+Subject: Validator Offboarding - Action Required
+
+The chain will halt at block HEIGHT on DATE.
+1. Configure halt-height=HEIGHT
+2. Export final state after halt
+3. Archive your node data to cold storage
+4. Confirm your final commission destination
+```
+
+## Giai đoạn 2: Kiến trúc di chuyển token [#token-migration-architecture]
+
+Với hầu hết các đợt ngừng chain, thiết kế gọn gàng nhất là một Merkle tree claimer
+dựa trên snapshot trên Solana. Thay vì duy trì một bridge sau khi chain Cosmos
+dừng, bạn chốt số dư off-chain, commit một Merkle root trên Solana, nạp tiền cho một
+claim vault, và để mỗi người dùng chứng minh quyền lợi của mình một lần.
+
+Merkle root là một cam kết mật mã gọn nhẹ đối với toàn bộ tệp claim. Claim vault
+là một [token
+account](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account)
+được nạp nguồn cung di chuyển. [Program](/developers/docs/core/programs)
+claim xác minh từng proof, giải phóng đúng số lượng [SPL token](/developers/docs/tokens),
+và ghi nhận rằng lượt claim đã hoàn tất. Bạn có thể xem một bản triển khai hoạt động trong [ví dụ Merkle token
+claimer](https://github.com/solana-foundation/program-examples/tree/main/tokens/merkle-tree-token-claimer).
+
+### Kiến trúc đề xuất: Merkle tree claimer
+
+1. Lấy snapshot Cosmos cuối cùng và chuẩn hóa tập dữ liệu số dư mà bạn dự định
+   ghi nhận.
+2. Chuyển mỗi lượt claim thành một leaf có tính xác định. Với đăng ký trước, leaf
+   nêu rõ người nhận trên Solana: `{index, recipient, amount}`. Với
+   claim bằng chữ ký, leaf nêu tài khoản Cosmos: `{index, cosmos_address,
+   amount}`. Xem [liên kết địa chỉ](#address-linking).
+3. Xây dựng Merkle tree off-chain và công bố root cùng toàn bộ artifact snapshot
+   để cộng đồng xem xét.
+4. Triển khai một program claim trên Solana lưu Merkle root, [authority](/developers/docs/references/terminology#authority)
+   của vault, các account [token
+   mint](/developers/docs/references/terminology#token-mint) hoặc token vault,
+   và thời hạn claim.
+5. Nạp toàn bộ nguồn cung di chuyển vào claim vault.
+6. Yêu cầu mỗi người claim gửi số lượng, leaf index và Merkle proof của mình,
+   sau đó đánh dấu leaf đó là đã claim trong trạng thái onchain và chuyển SPL
+   token cho họ.
+
+### Những gì Solana claimer nên quản lý
+
+Trong các struct kiểu Rust dưới đây, `Address` là kiểu hiện tại của Solana SDK cho một
+địa chỉ: [khóa công khai](/developers/docs/references/terminology#public-key-pubkey)
+mã hóa base58 của một account, program, mint, vault hoặc ví. Các chương trình Anchor vẫn đặt tên cho cùng
+kiểu 32 byte này là `Pubkey`, đó là lý do các đoạn mã Anchor trong hướng dẫn này dùng tên đó.
+
+```rust
+pub struct Distributor {
+    pub merkle_root: [u8; 32],
+    pub mint: Address,
+    pub vault: Address,
+    pub vault_authority_bump: u8,
+    pub claim_window_end_ts: i64,
+}
+
+pub struct ClaimStatus {
+    pub index: u64,
+    pub claimed: bool,
+}
+```
+
+Một cách triển khai đơn giản dùng một [Program Derived Address
+(PDA)](/developers/docs/core/pda) hoặc một mục bitmap cho mỗi leaf index để ngăn
+claim hai lần. PDA là một địa chỉ có tính xác định do một program kiểm soát thay vì
+khóa riêng tư của người dùng. [Instruction](/developers/docs/core/instructions)
+claim tính lại hash của leaf, xác minh Merkle proof với root đã lưu,
+chuyển hoặc mint đúng số lượng SPL, rồi ghi lại trạng thái claim trước khi trả về.
+
+Khi số lượng holder lớn, hãy chia các lượt claim thành các shard: mỗi shard có một Merkle root và một
+claim bitmap, với shard được suy ra từ địa chỉ Cosmos. Sentinel
+dùng 128 shard, mỗi shard có một PDA bitmap tối đa 8 KiB, giúp proof
+ngắn và tránh việc mỗi lượt claim phải có một receipt account trả rent.
+
+```rust
+pub fn claim(
+    ctx: Context<Claim>,
+    index: u64,
+    amount: u64,
+    proof: Vec<[u8; 32]>,
+) -> Result<()> {
+    require!(!ctx.accounts.claim_status.claimed, ClaimError::AlreadyClaimed);
+    require!(
+        verify_proof(
+            ctx.accounts.distributor.merkle_root,
+            hash_leaf(index, ctx.accounts.recipient.key(), amount),
+            &proof,
+        ),
+        ClaimError::InvalidProof
+    );
+
+    transfer_from_vault(&ctx, amount)?;
+    ctx.accounts.claim_status.claimed = true;
+    Ok(())
+}
+```
+
+`transfer_from_vault` là nơi một [Cross Program Invocation
+(CPI)](/developers/docs/core/cpi) diễn ra: program claim gọi program SPL Token
+để chuyển token từ vault vào token account của người claim. Vì
+authority của vault là một PDA, program ký CPI đó bằng seed của authority
+thay vì khóa riêng tư. Trong Anchor, việc chuyển token trông như sau:
+
+```rust
+token::transfer(
+    CpiContext::new_with_signer(
+        ctx.accounts.token_program.to_account_info(),
+        token::Transfer {
+            from: ctx.accounts.vault.to_account_info(),
+            to: ctx.accounts.recipient_token_account.to_account_info(),
+            authority: ctx.accounts.vault_authority.to_account_info(),
+        },
+        &[&[b"vault_authority", &[ctx.bumps.vault_authority]]],
+    ),
+    amount,
+)?;
+```
+
+Nếu rent cho mỗi lượt claim là vấn đề ở quy mô của bạn, có một biến thể không tốn rent theo dõi các lượt claim đã dùng
+trong trạng thái Merkle thay vì trong các receipt account. Mỗi lượt claim gửi một exclusion
+proof chứng minh leaf của nó chưa có trong spent-claims root đã lưu, cùng với
+root được cập nhật đã bao gồm nó; program xác minh cả hai với cùng một sibling path,
+rồi thay root tại chỗ. [Program private-channel
+escrow](https://github.com/solana-foundation/solana-private-channels/blob/main/private-channel-escrow-program/program/src/processor/release_funds.rs)
+của Solana Foundation
+triển khai mẫu này bằng sparse Merkle tree. Cách này quản lý rẻ hơn
+và loại bỏ rào cản rent cho người claim, đổi lại các lượt claim phải được xử lý tuần tự
+trên root account và dịch vụ proof của bạn phải theo dõi tập các lượt claim đã dùng
+liên tục thay đổi.
+
+### Tại sao kiến trúc này thường tốt hơn
+
+- Bạn chỉ cần một bản xuất số dư chuẩn, không cần relay cross-chain trực tiếp sau
+  khi ngừng chain.
+- Bất kỳ ai cũng có thể kiểm toán tệp claim đã công bố và tính lại Merkle root
+  trước khi khởi chạy.
+- Program on-chain được giữ nhỏ gọn: xác minh proof, giải phóng token và
+  chống replay.
+- Hoạt động hỗ trợ đơn giản hơn vì mỗi lượt claim thất bại đều gắn với một
+  leaf, proof và địa chỉ người nhận cụ thể.
+
+### Chính sách token chưa được claim
+
+| Chính sách | Mô tả | Đánh đổi |
+| --- | --- | --- |
+| Burn | Số dư chưa claim biến mất sau khi hết thời hạn. | Đơn giản nhưng mang tính trừng phạt. |
+| Treasury cộng đồng | Số dư chưa claim được chuyển sang multisig hoặc do DAO kiểm soát. | Linh hoạt nhưng nhạy cảm về mặt chính trị. |
+| Escrow claim kéo dài | Giữ số dư trong thời gian claim lâu hơn dưới một escrow có quản trị. | Thân thiện với người dùng nhưng tốn nhiều công vận hành hơn. |
+| Escrow program vĩnh viễn | Để số dư chưa claim có thể claim mãi mãi trong escrow của program, không có hạn chót. | Ít gây khó cho người dùng nhất, nhưng nguồn cung lưu hành "thực" sẽ luôn không chắc chắn. |
+| Claim suy giảm dần | Tích hợp hệ số suy giảm vào program claim: ví dụ, 100% phần phân bổ trong năm đầu tiên, sau đó giảm tuyến tính về 0 vào năm thứ hai. | Tạo cảm giác cấp bách mà không có mốc cắt đột ngột, nhưng thêm logic cho program và vẫn cần nơi nhận phần còn lại bị suy giảm. |
+
+Thời hạn claim dài hoặc vĩnh viễn dựa trên escrow thường là lựa chọn ít gây khó
+cho người dùng thực nhất.
+
+## Liên kết địa chỉ [#address-linking]
+
+Người dùng Cosmos thường giữ địa chỉ tài khoản mã hóa Bech32 dựa trên khóa secp256k1,
+trong khi ví Solana dùng [khóa
+công khai](/developers/docs/references/terminology#public-key-pubkey) Ed25519 mã hóa base58. Không thể
+suy ra cái này từ cái kia, vì vậy mỗi lượt claim cần một cách để chứng minh rằng người
+nhận token trên Solana kiểm soát tài khoản Cosmos trong snapshot.
+
+Hãy tách bạch các lớp trong thiết kế của bạn: Bech32 là định dạng địa chỉ, khóa
+tài khoản Cosmos thường là secp256k1 dùng để ký giao dịch, còn khóa đồng thuận của validator
+là một danh tính hoàn toàn khác. Đừng cho rằng khóa validator
+hoặc danh tính đơn vị vận hành node phải ánh xạ tới một lượt claim của người dùng.
+
+Có hai cách để liên kết địa chỉ. Nhiều đợt di chuyển cung cấp cả hai.
+
+|  | Đăng ký trước | Claim bằng chữ ký |
+| --- | --- | --- |
+| Khi nào holder thực hiện | Trước snapshot, trên Cosmos | Sau snapshot, trên Solana |
+| Leaf chứa gì | Người nhận trên Solana | Địa chỉ Cosmos |
+| Program claim kiểm tra gì | Người ký là người nhận trong leaf | Chữ ký secp256k1 từ khóa Cosmos trên người nhận Solana |
+| Yêu cầu về ví | Bất kỳ ví Cosmos nào trước khi dừng chain | Ví Cosmos có thể ký dữ liệu tùy ý (ADR-036), chẳng hạn `signArbitrary` của Keplr |
+| Holder bỏ lỡ | Cần một lộ trình dự phòng | Có thể claim bất cứ lúc nào program cho phép |
+
+### Lựa chọn 1: đăng ký trước
+
+Trước snapshot, hãy cho người dùng đăng ký địa chỉ Solana của họ trên Cosmos để
+artifact di chuyển đã chứa sẵn đích đến dự kiến. Khi đó program claim
+chỉ cần kiểm tra người ký khớp với người nhận trong leaf.
+
+#### Ví dụ: bản ghi đăng ký trước
+
+```json
+{
+  "cosmos_address": "osmo1...",
+  "solana_address": "7Yp...base58...",
+  "snapshot_height": 12345678,
+  "nonce": "migration-v1"
+}
+```
+
+### Lựa chọn 2: claim bằng chữ ký với khóa Cosmos
+
+Holder ký một thông điệp bằng khóa Cosmos gốc của mình, nêu rõ ví Solana
+cần trả token. Program claim khôi phục khóa công khai secp256k1 từ chữ ký
+đó, suy ra địa chỉ Cosmos từ nó, và kiểm tra Merkle proof cho
+địa chỉ đó. Không cần làm gì trước snapshot, và giao dịch có thể
+được bất kỳ ai trả phí, vì người thụ hưởng đã được cố định bởi chữ ký.
+
+Hãy dùng định dạng ADR-036 mà các ví Cosmos vốn đã hỗ trợ để ký dữ liệu
+tùy ý. Ví ký giá trị hash SHA-256 của sign doc amino JSON này:
+
+```json
+{
+  "account_number": "0",
+  "chain_id": "",
+  "fee": { "amount": [], "gas": "0" },
+  "memo": "",
+  "msgs": [
+    {
+      "type": "sign/MsgSignData",
+      "value": {
+        "data": "BASE64(claim:SOLANA_BENEFICIARY:ROOTS_COMMITMENT_HEX:CLAIM_PROGRAM_ID)",
+        "signer": "osmo1..."
+      }
+    }
+  ],
+  "sequence": "0"
+}
+```
+
+Sign doc ở trên được thụt lề để dễ đọc. Ví ký một chuỗi byte khác:
+cùng tài liệu đó dưới dạng JSON nén không có khoảng trắng, các khóa được sắp xếp theo
+thứ tự bảng chữ cái ở mọi cấp, và `data` là base64 chuẩn có padding. Program
+của bạn phải dựng lại chính xác các byte đó trước khi hash, nếu không các chữ ký
+hợp lệ của ví sẽ không xác minh được. Hãy kiểm tra triển khai của bạn với test
+vector này:
+
+```text
+Payload (UTF-8):
+claim:9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin:00000000000000000000000000000000000000000000000000000000000000aa:Claim1111111111111111111111111111111111111
+
+Signer:
+osmo1example
+
+Signed bytes (compact JSON, keys sorted, data as padded standard base64):
+{"account_number":"0","chain_id":"","fee":{"amount":[],"gas":"0"},"memo":"","msgs":[{"type":"sign/MsgSignData","value":{"data":"Y2xhaW06OXhRZVd2RzgxNmJVeDlFUGpIbWFUMjN5dlZNMlpXYnJycFpiOVB1c1ZGaW46MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBhYTpDbGFpbTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=","signer":"osmo1example"}}],"sequence":"0"}
+
+SHA-256 of the signed bytes:
+09a87f23fa7dd8b180b992efb6fd8c4f1616844e230c8cb785495b211c397ea9
+```
+
+Hãy đưa mọi thứ mà chữ ký phải cam kết vào payload: người thụ hưởng, một
+cam kết tới các snapshot root, và ID của program claim. Nếu thiếu hai thứ cuối,
+chữ ký cho một lần triển khai hoặc một tập dữ liệu có thể bị phát lại để dùng cho
+lần triển khai hoặc tập dữ liệu khác. Phía program dùng syscall
+[`sol_secp256k1_recover`](/developers/docs/core/programs/syscall-reference):
+
+```rust
+// Sketch of the claim check. Helpers such as adr036_sign_doc, is_high_s,
+// compress, hash160, and hash_leaf are yours to implement. adr036_sign_doc must
+// return the exact compact, sorted-key bytes shown in the test vector above.
+let payload = format!(
+    "claim:{}:{}:{}",
+    beneficiary,               // Solana wallet that receives the tokens
+    hex(&roots_commitment),    // ties the signature to this snapshot
+    crate::ID,                 // ties the signature to this program
+);
+let digest = sha256(adr036_sign_doc(&cosmos_address, payload.as_bytes()).as_bytes());
+
+require!(!is_high_s(&signature), ClaimError::MalleableSignature);
+let key = secp256k1_recover(&digest, recovery_id, &signature)
+    .map_err(|_| ClaimError::BadSignature)?;
+
+// A Cosmos account address is RIPEMD160(SHA256(compressed public key)).
+require!(
+    hash160(&compress(&key.to_bytes())) == cosmos_address_bytes,
+    ClaimError::WrongSigner
+);
+require!(
+    verify_proof(root, hash_leaf(index, &cosmos_address_bytes, amount), &proof),
+    ClaimError::InvalidProof
+);
+```
+
+Những chi tiết quan trọng trong production:
+
+- **Từ chối chữ ký high-S** trước khi khôi phục để mỗi lượt claim chỉ có đúng một
+  chữ ký hợp lệ.
+- **Thử cả hai recovery ID** khi ví không trả về ID. Việc khôi phục
+  rẻ hơn nhiều so với một lượt claim thất bại.
+- **Xử lý các tài khoản chưa từng gửi giao dịch.** Khóa công khai của chúng không có trên
+  chain, nên snapshot không thể bao gồm nó. Hãy commit một khóa giữ chỗ trong leaf
+  và chấp nhận bất kỳ khóa được khôi phục nào có hash khớp với địa chỉ.
+- **Các tài khoản không có khóa sử dụng được**, chẳng hạn tài khoản module và địa chỉ
+  IBC escrow, không thể ký. Hãy chuyển số dư của chúng vào một treasury thay vì để
+  chúng không thể claim.
+
+Distributor của Sentinel triển khai luồng này từ đầu đến cuối, bao gồm các root được chia shard
+và vesting. Xem `sentinel-programs/programs/distributor` và crate
+`distributor_adr036` trong
+[sentinel-solana](https://github.com/sentinel-official/sentinel-solana).
+
+## Giai đoạn 3: Khởi chạy trên Solana [#launching-on-solana]
+
+### Tạo SPL token
+
+[SPL token](/developers/docs/tokens) có một [mint
+account](/developers/docs/tokens#mint-account) xác định số thập phân,
+các cơ chế kiểm soát nguồn cung và các authority của token. Hãy chủ động khớp độ chính xác của
+token được di chuyển, và quyết định bạn cần [Token
+Program](/developers/docs/references/terminology#token-program) tiêu chuẩn hay [Token
+Extensions](/developers/docs/tokens/extensions) cho các tính năng như phí
+chuyển, metadata hoặc kiểm soát tuân thủ.
+
+```bash Terminal
+solana-keygen new --outfile migration-authority.json
+solana config set --keypair migration-authority.json
+solana config set --url mainnet-beta
+
+spl-token create-token --decimals 6 > token_address.txt
+```
+
+[mainnet-beta](/developers/docs/references/terminology#cluster) là cluster production của
+Solana. Hãy diễn tập toàn bộ quá trình khởi chạy trên local validator hoặc devnet
+trước khi chạy các lệnh này thật.
+
+Vì dù sao bạn cũng triển khai một program claim, hãy cân nhắc tạo mint
+theo cách xác định từ program đó thay vì từ keypair của CLI: khởi tạo
+mint tại một [PDA](/developers/docs/core/pda) với authority do program kiểm soát,
+để địa chỉ mint được suy ra từ program của bạn và việc bàn giao authority
+là logic program tường minh thay vì một bước vận hành. [Ví dụ program
+create-token](https://github.com/solana-foundation/program-examples/tree/main/tokens/create-token)
+cho thấy cách tạo mint từ mã program.
+
+### Thêm metadata
+
+Nếu không có [token metadata](/developers/docs/tokens/metaplex), ví và
+trình tổng hợp sẽ hiển thị một địa chỉ mint khó hiểu. Hãy khắc phục điều này trước khi bạn đưa người dùng sang
+chain mới.
+
+Gắn nó bằng [program Metaplex Token Metadata](/developers/docs/tokens/metaplex), hoạt động với mint của cả
+Token Program và Token-2022, hoặc dùng [metadata
+extension](/developers/docs/tokens/extensions/metadata) tích hợp sẵn nếu bạn tạo mint
+bằng Token-2022. Nếu bạn viết script cho việc khởi chạy thay vì dùng CLI, [Create a
+Token Mint](/developers/docs/tokens/basics/create-mint) hướng dẫn qua cùng các
+bước bằng mã và liên kết tới cả hai tùy chọn metadata ở cuối. Cả hai cách đều trỏ tới
+một tệp JSON do bạn lưu trữ:
+
+```json
+{
+  "name": "Your Token Name",
+  "symbol": "TKN",
+  "description": "Migrated from CHAIN_NAME Cosmos chain to Solana.",
+  "image": "https://your-metadata-server.com/logo.png",
+  "external_url": "https://yourproject.com"
+}
+```
+
+### Mint nguồn cung và khóa các authority một cách có chủ đích
+
+```bash Terminal
+spl-token create-account MINT_ADDRESS
+spl-token mint MINT_ADDRESS 1000000000
+spl-token authorize MINT_ADDRESS mint --disable
+spl-token authorize MINT_ADDRESS freeze --disable
+```
+
+Mint authority có thể tạo thêm token, và freeze authority có thể đóng băng các token account.
+Chỉ thu hồi các [authority](/developers/docs/references/terminology#authority) này sau khi bạn
+xác minh nguồn cung, quyền lưu ký vault và các bên ký trong vận hành. Vô hiệu hóa chúng là một
+hành động không thể đảo ngược.
+
+### Multisig, danh sách token và thanh khoản
+
+- Chuyển quyền kiểm soát treasury và vault migration sang một multisig như [Squads](https://squads.xyz).
+- Bridge các tài sản treasury bạn cần ngay từ ngày đầu: USDC gốc được chuyển từ Cosmos (Noble) sang Solana thông qua [Cross-Chain Transfer Protocol](https://developers.circle.com/cctp) của Circle, còn các tài sản khác cần một tuyến bridge đã được thiết lập và bạn đã diễn tập trước bằng một khoản chuyển nhỏ.
+- Nạp SOL mainnet vào các ví vận hành để dùng cho việc deploy, rent và fee payer trước tuần cutover, đồng thời xem [trang tài trợ và grant của Solana Foundation](https://solana.org/grants-funding) để biết các chương trình hỗ trợ hệ sinh thái.
+- Gửi metadata token tới các sàn và registry mà người dùng của bạn sẽ dựa vào.
+- Khởi tạo thanh khoản ban đầu cho ít nhất một nơi giao dịch quan trọng trước khi làn sóng migration bắt đầu.
+
+## Giai đoạn 4: Migration smart contract / program [#program-migration]
+
+Việc viết lại contract được trình bày trong [hướng dẫn migration CosmWasm](/developers/docs/migrate-to-solana/cosmos/cosmwasm). Về mặt vận hành, giai đoạn này xoay quanh việc quyết định trạng thái chain đang chạy nào phải được giữ lại và sẽ được biểu diễn thành các account Solana như thế nào.
+
+### Phân loại mọi contract và module
+
+```text
+Category A - Migrate with state
+Category B - Migrate logic only
+Category C - Deprecate
+Category D - Replace with native Solana equivalents
+```
+
+Với bất kỳ thứ gì thuộc Category A, hãy thiết kế [account layout](/developers/docs/core/accounts) đích trước khi viết các job migration. Các program Solana là các file thực thi không lưu trạng thái, vì vậy số dư, vị thế, lịch trình và cấu hình lâu dài phải nằm trong các account thuộc sở hữu của program tương ứng.
+
+### Migration vesting
+
+Các nghĩa vụ tài chính như lịch vesting cần được xử lý chính xác. Hãy export chúng một cách tường minh và khởi tạo trạng thái Solana tương đương, thay vì dùng bảng tính ad-hoc. Trong [Anchor](/developers/docs/references/terminology#anchor), một framework Rust cho các program Solana, `#[account]` đánh dấu một struct sẽ được serialize vào một account Solana.
+
+```bash Terminal
+cat final_state.json | jq '.app_state.wasm.contracts' |   python3 extract_vesting.py > vesting_positions.json
+```
+
+```rust
+#[account]
+pub struct VestingSchedule {
+    pub recipient: Pubkey,
+    pub total_amount: u64,
+    pub start_timestamp: i64,
+    pub end_timestamp: i64,
+    pub claimed_amount: u64,
+    pub bump: u8,
+}
+```
+
+Program xung quanh trạng thái đó cần hai instruction: một instruction nạp vốn để khóa token và một instruction claim chỉ giải phóng phần mà thời gian đã mở khóa.
+
+- **`create_new_vest`:** xác thực lịch trình trước khi ghi: số lượng lớn hơn không, `start_timestamp` trước `end_timestamp`, và người nhận khớp với dữ liệu Cosmos đã export. Khởi tạo [PDA](/developers/docs/core/pda) của lịch trình từ các seed ổn định như `[b"vesting", recipient]`, lưu bump, đặt `claimed_amount` bằng không, và chuyển toàn bộ phần phân bổ vào một vault thuộc sở hữu của PDA authority của program trong cùng một transaction, để một lịch trình không bao giờ tồn tại mà chưa được nạp vốn.
+- **`claim_vest`:** yêu cầu người claim phải ký và khớp với `schedule.recipient`, đọc thời gian hiện tại từ Clock sysvar, và tính lượng đã vest bằng checked math: nội suy tuyến tính giữa các timestamp, cộng với bất kỳ quy tắc cliff nào bạn đã export. Trả `vested - claimed_amount`, cập nhật `claimed_amount` trước khi chuyển từ vault thông qua PDA signer, và từ chối các lần claim khi không có gì mới được vest.
+
+Bạn không cần phải thiết kế từ đầu. [Dự án token-vesting](https://github.com/solana-developers/developer-bootcamp-2024/tree/main/project-8-token-vesting) của bootcamp dành cho nhà phát triển Solana là một program Anchor có thể build được với đúng cấu trúc instruction này (tạo các account lịch trình, sau đó là claim dựa trên Clock có xử lý cliff), và [program token-vesting](https://github.com/Bonfida/token-vesting) của Bonfida là một bản triển khai đã được Kudelski kiểm toán và deploy trên mainnet. Nếu các lịch trình đã export của bạn có dạng cliff cộng tuyến tính tiêu chuẩn, hãy cân nhắc nạp chúng vào một sản phẩm vesting sẵn có như [Jupiter Lock](https://lock.jup.ag) hoặc [Streamflow](https://streamflow.finance) thay vì vận hành một program tùy chỉnh.
+
+Nếu các account vesting là một phần của migration token, bạn cũng có thể đưa chúng vào chính lần claim. Các leaf của Sentinel chứa một lượng thanh khoản, một lượng bị khóa và hash của lịch vesting. Tại thời điểm claim, program trả phần thanh khoản, kiểm tra lịch trình với hash, và mở một account vesting cho phần bị khóa, mà bất kỳ ai cũng có thể kích hoạt để giải phóng token đã mở khóa cho người thụ hưởng. Các lịch trình lớn được upload theo từng phần vào một buffer account trước, vì chúng không vừa trong một transaction.
+
+### Migration NFT
+
+Metadata CW721 gần với Solana hơn bạn nghĩ. Một token CW721 trỏ tới JSON off-chain thông qua `token_uri` (hoặc lưu các trường tương tự on-chain trong phần mở rộng metadata), và các trường đó tuân theo chuẩn kiểu OpenSea. [Metaplex JSON](https://www.metaplex.com/docs/smart-contracts/core/json-schema#json-schema-fields) dùng chung các trường cốt lõi, vì vậy `name`, `description`, `image`, `animation_url`, `external_url` và `attributes` thường được giữ nguyên; một `token_uri` hiện có đúng định dạng thường có thể dùng lại nguyên trạng.
+
+Hãy ánh xạ các điểm khác biệt một cách có chủ đích: Metaplex JSON còn yêu cầu `category` và mảng `properties.files` với URI và loại MIME cho mỗi file; cấu hình royalty chuyển ra khỏi JSON sang các thiết lập royalty onchain như Metaplex Core Royalties Plugin; và các trường chỉ có ở CW721 như `background_color` và `youtube_url` không có tương đương trực tiếp. Hãy host lại mọi metadata hoặc media mà bạn không kiểm soát lên nơi lưu trữ bền vững trước khi chain nguồn dừng.
+
+- Chọn [chuẩn NFT hoặc tài sản số của Solana](/developers/docs/tokens/metaplex) trước khi viết logic claim. Với các bộ sưu tập lớn, [NFT nén Bubblegum](https://www.metaplex.com/docs/smart-contracts/bubblegum-v2) giúp việc mint hàng loạt có chi phí hợp lý (khoảng 5 SOL tổng cộng cho một triệu tài sản), nhưng ví và marketplace đọc chúng thông qua các indexer DAS-API thay vì truy xuất account thông thường, vì vậy hãy xác nhận công cụ đích của bạn hỗ trợ chúng trước.
+- Giữ lại nguồn gốc và các định danh một cách có chủ đích ở những nơi các tích hợp bên ngoài phụ thuộc vào chúng.
+- Phân phối bằng cùng mẫu Merkle như trình claim token: snapshot quyền sở hữu CW721 thành các leaf `{contract, token_id, owner, solana_address}`, công bố root, và để mỗi chủ sở hữu claim một lần mint tài sản Solana tương ứng (với tài sản nén, instruction claim mint thông qua CPI vào Bubblegum).
+
+### Vị thế DeFi
+
+**Vị thế thanh khoản:** snapshot số dư LP và tỷ lệ tài sản bạn cần đảm bảo tại thời điểm migration. Quyết định xem người dùng sẽ nhận vị thế LP đã migrate, tài sản cơ sở, hay một mục chương trình thanh khoản mới trên Solana.
+
+**Cho vay và đi vay:** snapshot tài sản thế chấp, khoản nợ và trạng thái rủi ro. Xử lý nợ xấu và các ngoại lệ chính sách trước khi migration để không đưa tình trạng mất khả năng thanh toán vào một môi trường mới.
+
+**Ủy quyền và phần thưởng:** xác định cách staking, các khoản unbonding đang chờ và phần thưởng đã tích lũy được ánh xạ vào sản phẩm phía Solana.
+
+### Những gì thường không migrate 1:1
+
+- **Vận hành validator:** ứng dụng của bạn không còn sở hữu một tập validator riêng sau khi chuyển.
+- **Kênh IBC và trạng thái client:** những thứ này cần một kế hoạch tích hợp cross-chain mới thay vì port nguyên xi.
+- **Phần nội bộ module:** các tham số module Cosmos và bố cục store hiếm khi ánh xạ gọn gàng sang account layout của Solana.
+- **Giả định của indexer:** dashboard và công cụ hỗ trợ thường cần một read model mới xây dựng quanh các account và log của Solana.
+
+### Các ràng buộc của Solana cần lên kế hoạch
+
+- **Program không lưu trạng thái:** dữ liệu migration lâu dài phải nằm trong account, không nằm trong file thực thi.
+- **Cấp phát account có chi phí:** việc định kích thước account, rent và chiến lược resize ảnh hưởng đến cả thiết kế migration lẫn trải nghiệm người dùng.
+- **Transaction có giới hạn kích thước:** các claim lớn, payload proof hoặc job fan-out có thể cần được chia nhỏ qua nhiều instruction hoặc nhiều batch.
+- **Compute mỗi transaction là hữu hạn:** các luồng xác minh tốn kém hoặc nhiều program cần được lập ngân sách và profiling trước khi triển khai production.
+- **Các job vận hành phải có thể chạy lại:** các migration lớn nên giả định có retry, hoàn thành một phần và thực thi có thể tiếp tục.
+- **Read model thường chuyển sang off-chain:** dashboard, kiểm toán và công cụ hỗ trợ thường phụ thuộc vào dữ liệu account đã được index thay vì các entrypoint truy vấn on-chain.
+
+## Giai đoạn 5: Migration governance [#governance-migration]
+
+[Realms](https://realms.today) là giao diện quản lý DAO và treasury chính của Solana. Nó nằm trên [SPL Governance](https://github.com/solana-labs/solana-program-library/tree/master/governance), program governance của Solana, và cung cấp quy trình đề xuất, cấu hình bỏ phiếu, treasury DAO và thực thi có quản trị cho các hành động như chuyển treasury và [nâng cấp program](/developers/docs/core/programs/program-deployment).
+
+Nếu chain Cosmos của bạn dùng governance on-chain để biểu thị ý kiến, kiểm soát treasury hoặc phê duyệt nâng cấp, thì đích đến gốc Solana gần nhất thường là một Realm cùng một hoặc nhiều treasury có quản trị. Migration này không phải một-một: governance Cosmos kiểm soát trạng thái chain, còn governance Solana thường kiểm soát tài sản, authority của program và quy trình vận hành.
+
+| Mô hình Cosmos | Đích đến trên Solana |
+| --- | --- |
+| Đề xuất văn bản | Snapshot hoặc quy trình governance off-chain khác |
+| Thay đổi tham số | Program admin có quản trị hoặc program authority do multisig kiểm soát |
+| Đề xuất nâng cấp | Squads hoặc luồng upgrade authority được kiểm soát tương tự |
+| Community pool | Realms hoặc multisig treasury |
+
+### Realms so với Squads
+
+Cả hai đều được mô tả là quản lý treasury, nên rất dễ nhầm lẫn. Chúng giải quyết các vấn đề khác nhau:
+
+- **[Realms](https://realms.today) là governance theo trọng số token.** Quyền biểu quyết đến từ token cộng đồng (hoặc council) được gửi vào Realm, các đề xuất được chủ sở hữu token bỏ phiếu, và các đề xuất được thông qua sẽ thực thi các instruction của chúng on-chain. Đây là công cụ tương đồng nhất với module `x/gov` và community pool của Cosmos.
+- **[Squads](https://squads.xyz) là một multisig.** Một tập nhỏ các key thành viên có danh tính phê duyệt giao dịch theo ngưỡng M-of-N; không có bỏ phiếu bằng token. Đây là công cụ cho việc lưu ký vận hành: các hoạt động treasury hằng ngày, upgrade authority của program, và các authority mint hoặc freeze.
+
+Hầu hết các team cuối cùng dùng cả hai: các quyết định ở quy mô cộng đồng và treasury cộng đồng nằm trong một Realm, còn các authority vận hành và quỹ làm việc nằm trong một multisig Squads chịu trách nhiệm trước DAO.
+
+### Cách migrate governance một cách gọn gàng
+
+- Tạo DAO mới trong Realms trước hoặc cùng lúc với việc ra mắt token để quyền kiểm soát treasury và program authority không nằm trên một signer tạm thời lâu hơn mức cần thiết.
+- Quyết định xem quyền governance đến từ token cộng đồng đã migrate, một token council, hay cấu trúc kép trong đó một council nhỏ hơn xử lý các hoạt động khẩn cấp.
+- Chuyển tài sản treasury, mint authority, freeze authority và upgrade authority vào các account có quản trị một cách có chủ đích thay vì để chúng trên ví của deployer.
+- Viết lại các loại đề xuất Cosmos lặp lại thành các hành động Solana tường minh: chuyển treasury, cập nhật tham số thông qua các program admin, và nâng cấp program thông qua thực thi có quản trị.
+
+### Ánh xạ thực tế
+
+Upgrade authority là signer được phép thay thế mã thực thi của một program Solana có thể nâng cấp. Một đề xuất software-upgrade của Cosmos thường trở thành đề xuất nâng cấp program của Solana sau khi authority đó được chuyển vào governance. Các quyết định về treasury và community pool thường trở thành các đề xuất treasury trên Realms được thực thi bởi các ví có quản trị.
+
+Lựa chọn thiết kế chính là ai có thể đề xuất và ai có thể phủ quyết. Nhiều migration bắt đầu bằng một Realm do council kiểm soát để đảm bảo an toàn, rồi mở rộng dần sang bỏ phiếu token rộng hơn khi token, treasury và các program authority đã ổn định trên Solana.
+
+## Giai đoạn 6: Migration người dùng & truyền thông [#user-migration]
+
+### Kế hoạch truyền thông
+
+Đây là kế hoạch bạn đã soạn trong giai đoạn [lập kế hoạch và thông báo](#planning-announcement), nay chạy theo các ngày thực tế. Ngày 0 là ngày thông báo công khai.
+
+| Kênh | Thời điểm | Mục đích |
+| --- | --- | --- |
+| Bài blog | Ngày 0 | Lý do đầy đủ, mốc thời gian và cơ chế migration |
+| Discord, Telegram, X | Ngày 0 | Thông báo ngắn và nhịp nhắc nhở |
+| Email | Ngày 0 | Thông báo trực tiếp tới người dùng và đối tác đã biết |
+| Banner trên site, app và explorer | Từ ngày 0 đến halt | Đồng hồ đếm ngược thường trực và liên kết tới trang thông tin migration chính thức |
+| Liên hệ validator và sàn giao dịch | Trước khi ra mắt công khai | Thông báo trước về vận hành và phối hợp cutover |
+
+### Yêu cầu của cổng migration
+
+- Kết nối ví Cosmos và Solana trong cùng một luồng. Về phía Solana, [wallet-adapter](https://github.com/anza-xyz/wallet-adapter) là tích hợp React đã được thiết lập, còn [ví dụ react-app của @solana/kit](https://github.com/anza-xyz/kit/tree/main/examples/react-app) cho thấy một luồng kết nối và đăng nhập hoàn chỉnh xây dựng trên các hook wallet-standard mới hơn.
+- Hiển thị tư cách đủ điều kiện và số lượng có thể claim từ snapshot chính thức.
+- Hỗ trợ phương án liên kết địa chỉ bạn đã chọn: hiển thị các địa chỉ đích đã đăng ký trước, hoặc yêu cầu chữ ký ADR-036 từ ví Cosmos cho [claim bằng chữ ký](#address-linking).
+- Cung cấp theo dõi trạng thái, chữ ký transaction và một audit trail mà người dùng có thể xem.
+
+Cổng này là frontend của program claim trong [Kiến trúc migration token](#token-migration-architecture): nó tra cứu leaf của người dùng trong file claim đã công bố, lấy Merkle proof, gửi transaction claim và hiển thị chữ ký kết quả làm audit trail.
+
+### Phối hợp với sàn giao dịch
+
+Các nền tảng lưu ký cần địa chỉ mint mới, tỷ lệ quy đổi, ngày cutover, transaction thử nghiệm và một đầu mối kỹ thuật thực sự. Các sàn lớn thường cần được báo trước lâu hơn cộng đồng của bạn.
+
+## Giai đoạn 7: Ngừng vận hành hạ tầng Cosmos [#decommissioning]
+
+### Kiểm kê mọi thứ trước
+
+Trên Solana, các dịch vụ [RPC](/developers/docs/rpc) cung cấp dữ liệu account và transaction cho ví, indexer, dashboard và công cụ hỗ trợ. Hãy duy trì đủ hạ tầng Cosmos RPC, LCD, gRPC và explorer trực tuyến để người dùng kiểm chứng lịch sử trong khi sản phẩm phía Solana trở thành nguồn dữ liệu chuẩn.
+
+```text
+Validators:
+  - primary validator
+  - sentry nodes
+  - seed nodes
+
+API and RPC:
+  - public RPC
+  - LCD or REST
+  - gRPC
+  - websocket
+
+Indexers and explorers:
+  - Mintscan, Big Dipper, internal explorer
+
+Relayers:
+  - Hermes or Go Relayer instances
+
+Storage and DNS:
+  - databases
+  - snapshots
+  - subdomains
+```
+
+### Lưu trữ trước khi tắt
+
+```bash Terminal
+tar -czf chain-archive-final-$(date +%Y%m%d).tar.gz ~/.chain/
+aws s3 cp chain-archive-final-*.tar.gz s3://your-archive-bucket/
+
+chaind export --height=HALT_HEIGHT > final_state_archive.json
+gzip final_state_archive.json
+aws s3 cp final_state_archive.json.gz s3://your-archive-bucket/
+```
+
+Các bản lưu trữ này quan trọng cho hỗ trợ pháp lý, tranh chấp của người dùng, khả năng kiểm toán treasury và xác minh lịch sử.
+
+### Trình tự ngừng vận hành
+
+1. Dừng các relayer.
+2. Halt các validator và export trạng thái cuối cùng.
+3. Giữ các dịch vụ RPC hoặc LCD chỉ đọc hoạt động đủ lâu để người dùng và explorer truy vấn lịch sử.
+4. Chuyển hướng các domain ứng dụng cũ sang sản phẩm Solana mới.
+5. Chuyển hạ tầng cũ sang trạng thái lưu trữ hoặc ngừng hoạt động một cách rõ ràng thay vì lặng lẽ tắt đi.
+
+### Dọn dẹp registry và DNS
+
+- Cập nhật chain-registry và tài liệu công khai để đánh dấu chain đã ngừng hoạt động.
+- Thông báo cho các nhà vận hành relayer và đối tác.
+- Chuyển hướng hoặc ngừng các domain RPC, LCD và ứng dụng cũ theo một lịch trình đã biết.
+- Đánh dấu các định danh token cũ là đã lỗi thời trên các nền tảng dữ liệu thị trường nếu có thể.
+
+## Checklist migration đầy đủ [#full-migration-checklist]
+
+### Quyết định và lập kế hoạch
+
+- Thống nhất nội bộ về chain đích, phạm vi migration và khung thời gian halt.
+- Hoàn tất rà soát pháp lý và kiểm kê tài sản.
+- Phân loại contract và module thành migrate, thay thế hoặc ngừng sử dụng.
+- Kiểm tra các kênh IBC, relayer, đối tác, validator và các phụ thuộc vào sàn giao dịch.
+
+### Cộng đồng và truyền thông
+
+- Công bố lý do trên diễn đàn trước hành động governance có tính ràng buộc.
+- Phối hợp với sàn giao dịch, validator, relayer và đối tác trước khi người dùng đổ dồn vào.
+- Công bố lịch nhắc nhở lặp lại với ngày và height chính xác.
+
+### Tắt Cosmos
+
+- Đặt và xác minh halt height trên các validator.
+- Tạm dừng các relayer và gỡ IBC khi cần.
+- Export trạng thái cuối cùng và tạo ra sổ cái số dư và quyền lợi chuẩn.
+- Lưu trữ dữ liệu node và các artifact trạng thái vào nơi lưu trữ bền vững.
+
+### Ra mắt SPL và cơ chế migration
+
+- Tạo token mint, metadata, các account treasury và control plane multisig.
+- Xác nhận halt và claim là con đường đúng; so sánh nó với [IBC bridge](/developers/docs/migrate-to-solana/cosmos/app-chain/ibc-bridge).
+- Chọn phương án liên kết địa chỉ: đăng ký trước, claim bằng chữ ký, hoặc cả hai.
+- Xác định chính sách cho token chưa được claim trước khi ra mắt.
+- Deploy và diễn tập các program claim hoặc bridge.
+
+### Migration governance
+
+- Tạo Realm, council và các account treasury có quản trị mới trước khi bàn giao các authority quan trọng.
+- Chuyển mint authority, freeze authority, quyền kiểm soát treasury và upgrade authority của program vào hệ thống governance đã chọn.
+- Quyết định những hành động nào cần bỏ phiếu token, phê duyệt của council hoặc thực thi bằng multisig trong giai đoạn chuyển tiếp.
+
+### Migration program và sản phẩm
+
+- Tạo lại các nghĩa vụ có trạng thái như vesting, escrow và phần thưởng một cách có chủ đích.
+- Viết lại frontend và công cụ hỗ trợ cho ví Solana và ngữ nghĩa transaction.
+
+### Vận hành sau migration
+
+- Theo dõi tỷ lệ hoàn tất claim và hàng đợi hỗ trợ.
+- Công bố báo cáo sau migration với tổng số, thời hạn và chính sách cho phần còn lại.
+- Ngừng hoặc lưu trữ hạ tầng Cosmos còn lại theo một lịch trình công khai.
+
+## Học hỏi từ các team khác [#learn-from-others]
+
+#### Những gì đã hiệu quả trong các migration trước
+
+- Các cửa sổ migration một chiều với hạn chót công khai và phối hợp với sàn giao dịch đã tạo ra sự cấp bách và tỷ lệ hoàn tất cao.
+- Quy trình request-for-proposal hoặc đánh giá công khai mang lại cho cộng đồng một khung quyết định thực sự thay vì một thông báo mơ hồ.
+- Thời gian thông báo dài từ 60 đến 90 ngày giúp giảm số dư bị kẹt và sự hỗn loạn trong hỗ trợ.
+- Lưu trữ trạng thái chain giúp bảo toàn khả năng kiểm toán và dữ liệu hỗ trợ lịch sử.
+
+#### Những gì đã thất bại
+
+- Thời gian thông báo ngắn khiến một lượng cung đáng kể bị kẹt lại.
+- Bỏ qua việc phối hợp với sàn giao dịch khiến người dùng lưu ký bị bỏ lại phía sau.
+- Các team không lưu trữ trạng thái đã mất bản ghi có thẩm quyền về số dư và lịch sử giao thức.
+
+## Nghiên cứu điển hình: Sentinel [#case-study-sentinel]
+
+Sentinel vận hành một VPN phi tập trung trên chain Cosmos SDK riêng và đang chuyển nó sang Solana theo lộ trình này. Mã nguồn được mở trong [sentinel-solana](https://github.com/sentinel-official/sentinel-solana), một monorepo gồm các program, Go SDK, client, daemon và công cụ snapshot. Chưa có bản triển khai mainnet nào được công bố vào thời điểm viết hướng dẫn này, vì vậy hãy kiểm tra repository để biết trạng thái hiện tại.
+
+### Những gì họ đã xây dựng
+
+- **Một program dVPN** thay thế các module node, provider, plan và subscription của chain, với các kênh thanh toán escrow giữa người dùng và node.
+- **Một program distributor** chi trả snapshot cuối cùng từ một vault Token-2022, với claim bằng chữ ký, 128 Merkle root được chia shard, một claim bitmap cho mỗi shard, và vesting được mang trong các leaf.
+- **Một công cụ snapshot bằng Go** xác thực trạng thái halt với tập validator và đối soát mọi leaf với tổng cung.
+- **Một client Go** được tạo từ IDL của các program ở mỗi lần build, được SDK và daemon sử dụng thông qua solana-go.
+
+### Những lựa chọn thiết kế đáng học theo
+
+- **Không đăng ký trước.** Người nắm giữ ký bằng key Cosmos của mình sau snapshot, và chữ ký ấn định người thụ hưởng trên Solana, nên người khác có thể trả phí transaction.
+- **Một quy trình thiết lập tự kiểm tra.** Bước genesis cuối cùng từ chối chạy trừ khi các root khớp với commitment mong đợi, vault chứa đúng tổng số có thể claim, vault cộng treasury bằng nguồn cung mint, và các mint authority cùng freeze authority đã bị thu hồi.
+- **Chỉ được chỉnh sửa trước khi hoàn tất.** Tổng số và bitmap có thể được sửa
+  trong quá trình thiết lập. Sau bước cuối cùng, không có lệnh quản trị nào có thể thay đổi
+  các yêu cầu nhận. Quyền nâng cấp chương trình vẫn tồn tại, vì vậy hãy giữ quyền này trong một
+  multisig.

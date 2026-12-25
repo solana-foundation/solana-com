@@ -1,0 +1,305 @@
+---
+title: Doğrulama Araçları
+sidebarTitle: "Doğrulama araçları"
+description:
+  Gelen stablecoin ödemelerini doğrulayın ve siparişlerinizle mutabık hale getirin.
+---
+
+Tokenlar, bir işlem onaylandığı anda cüzdanınıza ulaşır. Alıcının herhangi bir
+işlem yapmasına gerek yoktur. Solana, alıcının token account bakiyesini atomik
+olarak artırır ve göndericinin bakiyesini azaltır. Bu rehberde, token account
+bakiyenizi anlamak ve gelen ödemeleri izlemek için bazı faydalı araçları ele
+alıyoruz.
+
+## Token Bakiyesini Sorgulama
+
+[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance) RPC yöntemini kullanarak stablecoin
+bakiyenizi kontrol edin:
+
+```typescript
+import {
+  createSolanaRpc,
+  address,
+  type Address,
+  type Signature
+} from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const USDC_MINT = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+async function getBalance(walletAddress: Address) {
+  // Derive the token account address
+  const [ata] = await findAssociatedTokenPda({
+    mint: USDC_MINT,
+    owner: walletAddress,
+    tokenProgram: TOKEN_PROGRAM_ADDRESS
+  });
+
+  // Query balance via RPC
+  const { value } = await rpc.getTokenAccountBalance(ata).send();
+
+  return {
+    raw: BigInt(value.amount), // "1000000" -> 1000000n
+    formatted: value.uiAmountString, // "1.00"
+    decimals: value.decimals // 6
+  };
+}
+```
+
+## Gelen Transferleri İzleme
+
+Gerçek zamanlı ödeme bildirimleri almak için `accountNotifications` RPC
+yöntemini kullanarak token account'unuza abone olun:
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  getBase64Codec,
+  type Address
+} from "@solana/kit";
+import { getTokenCodec } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const rpcSubscriptions = createSolanaRpcSubscriptions(
+  "wss://api.mainnet.solana.com"
+);
+
+async function watchPayments(
+  tokenAccountAddress: Address,
+  onPayment: (amount: bigint) => void
+) {
+  const abortController = new AbortController();
+
+  // Start from the current balance, so the first notification reports only
+  // the new transfer and not the whole balance
+  const { value } = await rpc
+    .getTokenAccountBalance(tokenAccountAddress, { commitment: "confirmed" })
+    .send();
+  let previousBalance = BigInt(value.amount);
+
+  const subscription = await rpcSubscriptions
+    .accountNotifications(tokenAccountAddress, {
+      commitment: "confirmed",
+      encoding: "base64"
+    })
+    .subscribe({ abortSignal: abortController.signal });
+
+  for await (const notification of subscription) {
+    const [data] = notification.value.data;
+    const dataBytes = getBase64Codec().encode(data);
+    const token = getTokenCodec().decode(dataBytes);
+    if (token.amount > previousBalance) {
+      const received = token.amount - previousBalance;
+      onPayment(received);
+    }
+    previousBalance = token.amount;
+  }
+  abortController.abort();
+}
+```
+
+Burada Solana ağına RPC Subscriptions ve bir websocket bağlantısı
+kullandığımıza dikkat edin.
+
+Her bildirim, token account verisinin base64 ile kodlanmış bir dizesini içerir.
+Baktığımız hesabın bir token account olduğunu bildiğimiz için, veriyi
+`@solana-program/token` paketindeki `getTokenCodec` yöntemiyle çözebiliriz.
+
+Fonksiyon, abone olmadan önce mevcut bakiyeyi okur; böylece her ödeme, hesabın
+toplam bakiyesi değil, önceki bakiyeye göre oluşan farktır. Bakiye değişimi
+fonların geldiğini söyler, ancak kimin gönderdiğini veya hangi siparişin
+ödemesi olduğunu söylemez; ayrıca birbirine yakın gerçekleşen iki transfer tek
+bir değişiklik olarak görünebilir. Her ödemeyi bir siparişle eşleştirmek için,
+aşağıdaki [İşlem Geçmişini Ayrıştırma](#parsing-transaction-history) bölümünde olduğu gibi ilgili
+işlemi okuyun.
+
+Üretim ortamındaki uygulamalar için daha sağlam bir akış çözümü düşünmeniz
+gerektiğini unutmayın. Bazı seçenekler şunlardır:
+
+- [Alchemy](https://docs.alchemy.com/reference/subscription-api)
+- [Triton](https://docs.triton.one/chains/solana/streaming)
+- [Helius](https://www.helius.dev/docs/data-streaming)
+- [QuickNode](https://www.quicknode.com/docs/solana/subscriptions)
+- [Carbium](https://carbium.sh/docs/websocket)
+
+## İşlem Geçmişini Ayrıştırma
+
+Solana, bir hesabın işlem geçmişini getirmenize
+([`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress)) ve bir işlemin ayrıntılarını almanıza
+([`getTransaction`](/developers/docs/rpc/http/gettransaction)) olanak tanıyan RPC yöntemleri sunar. İşlem geçmişini
+ayrıştırmak için token account'umuzun son imzalarını getirir, ardından her
+işlemin işlem öncesi/sonrası token bakiyelerini alırız. ATA'mızın bakiyesini her
+işlemden önce ve sonra karşılaştırarak ödeme tutarını ve yönünü (gelen veya
+giden) belirleyebiliriz.
+
+```typescript
+type Payment = {
+  signature: Signature;
+  timestamp: bigint | null;
+  amount: bigint;
+  type: "incoming" | "outgoing";
+};
+
+async function getRecentPayments(
+  tokenAccountAddress: Address,
+  limit = 100
+): Promise<Payment[]> {
+  const signatures = await rpc
+    .getSignaturesForAddress(tokenAccountAddress, { limit })
+    .send();
+  const payments: Payment[] = [];
+
+  for (const sig of signatures) {
+    const tx = await rpc
+      .getTransaction(sig.signature, {
+        maxSupportedTransactionVersion: 1,
+        encoding: "json"
+      })
+      .send();
+
+    if (!tx?.meta?.preTokenBalances || !tx?.meta?.postTokenBalances) continue;
+
+    // Find our ATA's index in the transaction
+    const accountKeys = tx.transaction.message.accountKeys;
+    const ataIndex = accountKeys.findIndex((key) => key === tokenAccountAddress);
+    if (ataIndex === -1) continue;
+
+    // Compare pre/post balances for our ATA
+    const pre = tx.meta.preTokenBalances.find(
+      (b) => b.accountIndex === ataIndex && b.mint === USDC_MINT
+    );
+    const post = tx.meta.postTokenBalances.find(
+      (b) => b.accountIndex === ataIndex && b.mint === USDC_MINT
+    );
+
+    const preAmount = BigInt(pre?.uiTokenAmount.amount ?? "0");
+    const postAmount = BigInt(post?.uiTokenAmount.amount ?? "0");
+    const diff = postAmount - preAmount;
+
+    if (diff !== 0n) {
+      payments.push({
+        signature: sig.signature,
+        timestamp: tx.blockTime,
+        amount: diff > 0n ? diff : -diff,
+        type: diff > 0n ? "incoming" : "outgoing"
+      });
+    }
+  }
+
+  return payments;
+}
+```
+
+Karşı tarafı belirlemek için, işlemin token bakiyelerinde bakiyesi ters yönde
+değişmiş başka bir hesap arayabilirsiniz; fon aldıysanız, bakiyesi aynı tutarda
+azalmış bir hesap arayın.
+
+SPL token transferleri yalnızca kullanıcılar arasındaki ödemelerden ibaret
+olmadığı için bu yaklaşım, ödeme olmayan bazı işlemleri de döndürebilir. Burada
+iyi bir alternatif Memo kullanmaktır.
+
+### İşlem Öncesi/Sonrası Bakiye Ayrıştırmanın Sınırlamaları
+
+Yukarıdaki yaklaşım basit ödeme akışlarında iyi çalışır. Ancak ödemeleri geniş
+ölçekte işleyen şirketlerin çoğu zaman daha ayrıntılı ve gerçek zamanlı verilere
+ihtiyacı olur:
+
+- **Talimat bazında döküm:** Tek bir işlem birden fazla transfer içerebilir.
+  İşlem öncesi/sonrası bakiyeler yalnızca net değişimi gösterir, tek tek
+  transferleri göstermez.
+- **Çok taraflı işlemler:** Karmaşık işlemler (takaslar, toplu ödemeler) birden
+  fazla hesabı içerir. Bakiye farkları fonların tam akışını ortaya koymaz.
+- **Denetim gereksinimleri:** Finansal uyumluluk genellikle yalnızca nihai
+  bakiyelerin değil, tam transfer sıralarının yeniden oluşturulmasını gerektirir.
+
+Yüksek hacimleri işleyen üretim sistemleri için, tek tek transfer talimatlarını
+ayrıştıran ve işlem düzeyinde ayrıntı sunan özel
+[indeksleme çözümlerini](/developers/docs/payments/accept-payments/indexing) değerlendirin.
+
+## Ödemeleri Memo'larla Mutabık Hale Getirme
+
+Göndericiler memo (fatura kimlikleri, sipariş numaraları) eklediğinde, bunları
+`getTransaction` RPC yöntemini ve `jsonParsed` kodlamasını kullanarak işlemin
+mesajından çıkarabilirsiniz. RPC, memo'ları yalnızca bazı Memo program
+sürümlerinden ayrıştırır. `@solana-program/memo` paketinin kullandığı program gibi
+diğerlerinde talimat yalnızca `programId` ve base58 `data` taşır; bu nedenle
+program kimliğine göre eşleştirip veriyi kendiniz çözün:
+
+```typescript
+import { getBase58Encoder, getUtf8Decoder } from "@solana/kit";
+import { SUPPORTED_MEMO_PROGRAM_ADDRESSES } from "@solana-program/memo";
+
+// SUPPORTED_MEMO_PROGRAM_ADDRESSES lists the current Memo program (used by
+// @solana-program/memo) and the legacy v1 and v3 programs
+
+// `transaction` is a getTransaction response with jsonParsed encoding
+function extractMemos(transaction: any): string {
+  const { instructions } = transaction.transaction.message;
+  let memos = "";
+  for (const instruction of instructions) {
+    if (instruction.program === "spl-memo") {
+      // The RPC parsed the instruction for us
+      memos += instruction.parsed + "; ";
+    } else if (
+      SUPPORTED_MEMO_PROGRAM_ADDRESSES.includes(instruction.programId) &&
+      instruction.data
+    ) {
+      // Not parsed by the RPC: decode the base58 instruction data as UTF-8
+      const bytes = getBase58Encoder().encode(instruction.data);
+      memos += getUtf8Decoder().decode(bytes) + "; ";
+    }
+  }
+  return memos;
+}
+
+async function getTransactionMemo(
+  signature: Signature
+): Promise<string | null> {
+  const tx = await rpc
+    .getTransaction(signature, {
+      maxSupportedTransactionVersion: 1,
+      encoding: "jsonParsed"
+    })
+    .send();
+  if (!tx) return null;
+  return extractMemos(tx);
+}
+```
+
+## Korumalar
+
+Kaçınmanız gereken birkaç hata senaryosu var. Ödeme sayfası eğitimindeki
+[Ödemeleri arka uçtan onaylayın](/developers/docs/payments/checkout/backend) adımı, bunların tümünü tek bir onay
+uç noktasında uygular; [canlıya geçiş adımı](/developers/docs/payments/checkout/go-live) ise gerçek müşterilerin
+karşılaştığı uç durumları ele alır.
+
+- **Ön yüze güvenmek.** Bir ödeme sayfası "ödeme tamamlandı" der, ama işlem
+  gerçekten zincire girdi mi? Her zaman RPC'yi sorgulayarak sunucu tarafında
+  doğrulayın. Ön yüz onayları taklit edilebilir.
+
+- **"Processed" durumuna göre işlem yapmak.** Solana işlemleri üç aşamadan geçer:
+  processed → confirmed → finalized. "Processed" durumundaki bir işlem, bloğu
+  atlanırsa yine de düşürülebilir. Bir siparişi yalnızca ödemesi `finalized`
+  olduğunda karşılayın. Mainnet'te bu yaklaşık 150 milisaniye sürer ve
+  `confirmed` aynı bloğu bildirir; dolayısıyla `confirmed` durumunu kontrol eden
+  kod (ödeme sayfası eğitiminde olduğu gibi) da aynı derecede güvenlidir. Bkz.
+  [takas ve kesinlik](/developers/docs/defi/finality).
+
+- **Mint'i göz ardı etmek.** Herkes "USDC" adında bir token oluşturabilir.
+  Yalnızca token adına değil, token account'un mint'inin gerçek stablecoin mint
+  adresiyle ve token programıyla eşleştiğini doğrulayın.
+
+- **Çifte teslimat.** Webhook'unuz tetiklenir, siparişi gönderirsiniz. Ağda bir
+  aksaklık olur, webhook tekrar tetiklenir. Artık iki kez göndermiş olursunuz.
+  İşlenmiş işlem imzalarını saklayın ve siparişi karşılamadan önce kontrol edin.
+
+- **Yalnızca tutara göre eşleştirmek.** İşlemler herkese açıktır; bu nedenle
+  adresinize doğru tutarda yapılmış bir ödemeyi gören herkes onu kendi siparişi
+  için sahiplenebilir. Her ödemeyi tutara göre değil, benzersiz bir
+  [referansla](/developers/docs/tools/solana-pay/specification/version1-1#reference) (transfere salt okunur hesap olarak eklenen yeni bir adres)
+  siparişiyle eşleştirin.

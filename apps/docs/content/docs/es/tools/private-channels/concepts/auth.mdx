@@ -1,0 +1,325 @@
+---
+title: Autenticación y roles
+description:
+  Autenticación con JWT y control de acceso basado en roles en Private Channels
+---
+
+## Descripción general
+
+Private Channels incluye un Auth Service opcional que restringe el acceso al gateway
+mediante autenticación con JWT y control de acceso basado en roles (RBAC). Cuando
+la autenticación está deshabilitada, el gateway acepta todas las conexiones. Cuando está habilitada,
+los clientes deben presentar un JWT válido en cada solicitud.
+
+Esta página está dirigida a ambos públicos:
+
+- **Desarrolladores**: registro, inicio de sesión, verificación de wallets y envío de
+  solicitudes autenticadas
+- **Operadores**: habilitar el servicio de autenticación, configurar `JWT_SECRET` y
+  aprovisionar el rol `operator`
+
+## Habilitar la autenticación
+
+La autenticación se habilita configurando `JWT_SECRET` (no vacío) tanto en el
+gateway como en el Auth Service. El Auth Service también requiere
+`AUTH_DATABASE_URL`.
+
+Cuando `JWT_SECRET` no está configurado, el gateway funciona en modo abierto; no se
+requiere ningún token.
+
+> **Docker Compose:** el servicio de autenticación es un perfil de Docker Compose y **no se
+> inicia de forma predeterminada**. Para incluirlo, pasa `--profile auth` a tu
+> comando `docker compose`, e incluye `--env-file .env` para que secretos como
+> `JWT_SECRET` y `POSTGRES_PASSWORD` se resuelvan correctamente (Compose deshabilita su
+> carga automática de `.env` en cuanto se pasa cualquier indicador `--env-file`):
+>
+> ```bash
+> docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+> ```
+
+## API del Auth Service
+
+Todos los endpoints están bajo `/auth`. El servicio de autenticación escucha en `AUTH_PORT`
+(por defecto `8903`).
+
+### `POST /auth/register`
+
+Crea una cuenta nueva. Todos los usuarios se registran con el rol `user`.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+- Nombre de usuario: de 5 a 32 caracteres, alfanuméricos más `_` y `-`
+- Contraseña: de 6 a 128 caracteres
+- Devuelve el usuario creado; la contraseña nunca se devuelve
+
+### `POST /auth/login`
+
+Autentica y recibe un JWT firmado válido durante 24 horas.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+Devuelve `{ "token": "<jwt>" }`. Tanto un nombre de usuario incorrecto como una contraseña incorrecta devuelven
+`401` para evitar la enumeración de nombres de usuario.
+
+### `POST /auth/challenge-wallet`
+
+Solicita un desafío de firma para demostrar la propiedad de una wallet de Solana. Requiere un
+JWT válido; la solicitud no tiene cuerpo.
+
+Devuelve un mensaje, un nonce y una fecha de expiración. El desafío expira en 10 minutos. Firma
+el `message` exactamente como se devuelve; incluye el id del usuario y el nonce:
+
+```json
+{
+  "message": "PrivateChannel wallet verification\nuser: <uuid>\nnonce: <uuid>\nexpires: <unix>",
+  "nonce": "<uuid>",
+  "expires_at": "<iso8601>"
+}
+```
+
+### `POST /auth/verify-wallet`
+
+Envía el desafío firmado para registrar una wallet como verificada. Requiere un
+JWT válido.
+
+```json
+{
+  "pubkey": "<base58 pubkey>",
+  "nonce": "<uuid from challenge>",
+  "signature": "<base58 Ed25519 signature>"
+}
+```
+
+El servicio reconstruye el mensaje del desafío, verifica la firma Ed25519
+y almacena la wallet. Cada nonce solo se puede consumir una vez; las repeticiones se
+rechazan con `400 invalid or expired challenge`.
+
+Devuelve `{ "pubkey": "<base58>", "created_at": "<iso8601>" }`.
+
+### `GET /auth/wallets`
+
+Lista todas las wallets verificadas del usuario autenticado. Requiere un JWT válido.
+
+### `DELETE /auth/wallets/{pubkey}`
+
+Elimina una wallet verificada de la cuenta del usuario autenticado. Requiere un
+JWT válido. Devuelve `204` si se realiza correctamente, o `400 wallet not associated with this user` si
+la wallet no está vinculada al usuario.
+
+### `GET /health`
+
+Comprobación de actividad (liveness). Devuelve `200` con un cuerpo vacío. No requiere autenticación.
+
+## Estructura del JWT
+
+Los tokens usan el algoritmo HS256 y expiran 24 horas después de su emisión.
+
+| Claim  | Valor                           |
+| ------ | ------------------------------- |
+| `sub`  | UUID del usuario                       |
+| `role` | `"user"` u `"operator"`        |
+| `iss`  | `"private-channel-auth"`        |
+| `aud`  | `"private-channel-gateway"`     |
+| `exp`  | Marca de tiempo Unix (24 h desde la emisión) |
+
+> `iss` y `aud` están presentes en el payload del JWT, pero los valida la
+> configuración JWT del gateway; no se deserializan en el struct de claims de la
+> aplicación. El código de la capa de aplicación solo tiene acceso a `sub`, `role` y `exp`.
+
+Pasa el token en el encabezado `Authorization`:
+
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+## Roles
+
+### user
+
+Rol predeterminado al registrarse.
+
+- El acceso está restringido a las wallets verificadas del propio usuario
+- Bloqueado en: `getBlock`, `getTransaction`, `simulateTransaction`
+- Puede: llamar a `Deposit` en el Escrow Program e iniciar retiros mediante
+  `WithdrawFunds`
+
+### operator
+
+Rol con privilegios elevados. Debe aprovisionarse directamente; no existe una vía de autoservicio para
+escalar de `user` a `operator`.
+
+**Otorga el rol** con la Admin CLI (`auth-admin`, instalada en la imagen de Docker
+de los servicios). Lee la URL de la base de datos de autenticación de `AUTH_DATABASE_URL` e
+identifica a los usuarios por su nombre de usuario:
+
+```bash
+export AUTH_DATABASE_URL=postgres://<user>:<password>@<host>/<db>
+
+auth-admin set-role --username alice --role operator
+```
+
+También funciona con SQL directo:
+
+<Warning>
+  Esta es una operación privilegiada sobre la base de datos. Restringe el acceso a la base de datos
+  del Auth Service en consecuencia y audita cualquier cambio de rol.
+</Warning>
+
+```sql
+UPDATE private_channel_auth.users SET role = 'operator' WHERE username = 'alice';
+```
+
+**Registrar una wallet sin el flujo de autoverificación (Admin CLI, `auth-admin`,
+las mismas variables de entorno que arriba):**
+
+```bash
+auth-admin attach-wallet --username alice --pubkey <base58-pubkey>
+```
+
+Esto inserta una wallet verificada directamente en la tabla `verified_wallets`,
+omitiendo el flujo de desafío/verificación. Aplica una restricción de unicidad sobre
+`(user_id, pubkey)`. **No** otorga el rol `operator` por sí mismo; usa
+`set-role` o la actualización SQL anterior para eso. Este comando sirve para vincular una
+wallet a una cuenta (por ejemplo, una cuenta de servicio) sin necesidad del flujo
+interactivo de desafío/verificación.
+
+**Capacidades:**
+
+- Omite todas las comprobaciones de propiedad de wallets
+- Acceso completo a todos los métodos RPC del gateway, incluidos `getBlock`,
+  `getTransaction` y `simulateTransaction`
+- Requerido para: `ReleaseFunds`, `ResetSmtRoot` (`RotateBitmap` en `main` upstream)
+
+## Flujo de autenticación completo
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Auth as Auth Service
+
+    Client->>Auth: POST /auth/register { username, password }
+    Auth-->>Client: created user (role: "user")
+
+    Client->>Auth: POST /auth/login { username, password }
+    Auth-->>Client: { token: "<jwt>" }
+
+    Note over Client: Include JWT in subsequent requests:<br/>Authorization: Bearer <token>
+
+    Client->>Auth: POST /auth/challenge-wallet
+    Auth-->>Client: { message, nonce, expires_at }
+
+    Note over Client: Sign message with wallet private key (Ed25519)
+
+    Client->>Auth: POST /auth/verify-wallet { pubkey, nonce, signature }
+    Auth-->>Client: { pubkey, created_at }
+
+    Note over Client: Wallet verified - gateway now allows access<br/>to accounts owned by this wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a738ffd1c227">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm.svg" alt="Full Authentication Flow diagram" />
+</div>
+
+## Realizar solicitudes autenticadas
+
+Envía el token con cada solicitud al gateway. Este ejemplo lee el saldo de
+la token account del canal del usuario, que el rol `user` puede consultar porque el
+propietario de la cuenta es una de las wallets verificadas del usuario:
+
+```typescript
+import { address } from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(walletAddress),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const response = await fetch("http://localhost:8899/", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${jwtToken}`
+  },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTokenAccountBalance",
+    params: [channelAta]
+  })
+});
+const data = await response.json();
+```
+
+El RPC del canal solo sirve los métodos de la
+[matriz de acceso](#rpc-method-access-matrix) que aparece a continuación. No tiene `getBalance`, así que
+lee los saldos de tokens con `getTokenAccountBalance`.
+
+## Endpoints del gateway
+
+Estos endpoints no requieren autenticación:
+
+| Endpoint  | Método | Descripción                               | Éxito                  | Fallo                     |
+| --------- | ------ | ----------------------------------------- | ------------------------ | --------------------------- |
+| `/health` | GET    | Comprobación de actividad (liveness)                            | `200 {"status":"ok"}`    | -                           |
+| `/ready`  | GET    | Comprobación de disponibilidad profunda; sondea los nodos de escritura y de lectura | `200 {"status":"ready"}` | `503 {"status":"degraded"}` |
+
+Para consultar la referencia de `JWT_SECRET` y de las variables de entorno del gateway, consulta la
+[referencia de configuración](/developers/docs/tools/private-channels/operators/configuration).
+
+## Matriz de acceso a métodos RPC
+
+El gateway reconoce los siguientes métodos. Cuando `JWT_SECRET` está configurado,
+el acceso depende del rol del JWT:
+
+| Método                        | Ruta      | Sin JWT | `user`           | `operator` |
+| ----------------------------- | ---------- | ------ | ---------------- | ---------- |
+| `sendTransaction`             | Nodo de escritura | ✓      | ✓                | ✓          |
+| `getLatestBlockhash`          | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getSlot`                     | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getRecentBlockhash`          | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getSignatureStatuses`        | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getTransactionCount`         | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getFirstAvailableBlock`      | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getBlocks`                   | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getBlocksWithLimit`²         | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getBlockHeight`²             | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getEpochInfo`                | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getEpochSchedule`            | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getRecentPerformanceSamples` | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getBlockTime`                | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getVoteAccounts`             | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getSupply`                   | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getSlotLeaders`              | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `isBlockhashValid`            | Nodo de lectura  | ✓      | ✓                | ✓          |
+| `getAccountInfo`              | Nodo de lectura  | 401    | restringido por propiedad¹ | ✓          |
+| `getTokenAccountBalance`      | Nodo de lectura  | 401    | restringido por propiedad¹ | ✓          |
+| `getSignaturesForAddress`     | Nodo de lectura  | 401    | restringido por propiedad¹ | ✓          |
+| `getBlock`                    | Nodo de lectura  | 401    | 403              | ✓          |
+| `getTransaction`              | Nodo de lectura  | 401    | 403              | ✓          |
+| `simulateTransaction`         | Nodo de lectura  | 401    | 403              | ✓          |
+
+¹ **Restringido por propiedad**: para una SPL Token account (el campo owner es `TokenkegQ...`
+o `TokenzQ...`, con datos de al menos 165 bytes), el gateway comprueba que el
+campo `owner` o `delegate` coincida con una de las wallets verificadas del
+usuario autenticado. Para cualquier otro tipo de cuenta (una wallet del System Program o un
+PDA desconocido), comprueba en cambio si el pubkey consultado es en sí mismo una de las
+wallets verificadas del usuario, ya que esas cuentas no tienen un campo owner/delegate que inspeccionar.
+Si cualquiera de las comprobaciones falla, se devuelve 403.
+
+² No se sirve en el commit `c9e2240`, la versión a la que se orienta esta documentación; el
+`main` upstream lo añade.

@@ -1,27 +1,38 @@
 import {
   chartDefinitions,
+  normalizeProviderName,
   type ChartDefinition,
   type DashboardTab,
+  type DefaultOffProviders,
   type ProviderName,
   type RpcLatencyInfra,
   type RpcLatencyMethod,
-  type RpcLatencyRegion,
+  type RpcRegionSelection,
   type RpcTimeframe,
 } from "./data-config";
 import { type DashboardRange } from "./date-range";
 import { getProviderScope, updateProvidersParam } from "./dashboard-providers";
 import type { QueryUpdates } from "./dashboard-types";
+import type { GrpcStream, GrpcCommitment } from "./grpc-config";
+import {
+  defaultGrpcSortDirection,
+  defaultGrpcSortKey,
+  getGrpcSortParam,
+} from "./grpc-provider-metrics";
 
 export function applyQueryUpdates(
   params: URLSearchParams,
   updates: QueryUpdates,
   availableProviders: readonly ProviderName[],
+  defaultProviders: readonly ProviderName[] = availableProviders,
 ) {
   if (updates.tab) {
     const currentTab = parseTab(params.get("tab"));
 
-    if (getProviderScope(currentTab) !== getProviderScope(updates.tab)) {
+    if (currentTab !== updates.tab) {
       params.delete("providers");
+      params.delete("sort");
+      params.delete("dir");
     }
 
     params.set("tab", updates.tab);
@@ -48,7 +59,12 @@ export function applyQueryUpdates(
   }
 
   if (updates.providers) {
-    updateProvidersParam(params, updates.providers, availableProviders);
+    updateProvidersParam(
+      params,
+      updates.providers,
+      availableProviders,
+      defaultProviders,
+    );
   }
 
   if (updates.region) {
@@ -57,6 +73,28 @@ export function applyQueryUpdates(
 
   if (updates.timeframe) {
     params.set("timeframe", updates.timeframe);
+  }
+  if (updates.grpcRegion) params.set("region", updates.grpcRegion);
+  if (updates.grpcCloudProvider) params.set("cloud", updates.grpcCloudProvider);
+  if (updates.grpcStream) params.set("stream", updates.grpcStream);
+  if (updates.grpcCommitment) params.set("commitment", updates.grpcCommitment);
+
+  // The table's own order needs no parameters, so a link only carries a sort it
+  // was actually given: ?sort=p50 opens on median lag.
+  if (updates.grpcSort) {
+    const sort = getGrpcSortParam(updates.grpcSort);
+    const direction = updates.grpcSortDirection ?? defaultGrpcSortDirection;
+    const isDefault =
+      updates.grpcSort === defaultGrpcSortKey &&
+      direction === defaultGrpcSortDirection;
+
+    if (isDefault || !sort) {
+      params.delete("sort");
+      params.delete("dir");
+    } else {
+      params.set("sort", sort);
+      params.set("dir", direction === "descending" ? "desc" : "asc");
+    }
   }
 }
 
@@ -122,14 +160,33 @@ export function getDashboardDataUrl({
   rpcMethod,
   rpcRegion,
   rpcTimeframe,
+  grpcRegion = "all",
+  grpcCloudProvider = "all",
+  grpcStream = "all",
+  grpcCommitment = "processed",
 }: {
   activeTab: DashboardTab;
   range: DashboardRange;
   rpcInfra: RpcLatencyInfra;
   rpcMethod: RpcLatencyMethod;
-  rpcRegion: RpcLatencyRegion;
+  rpcRegion: RpcRegionSelection;
   rpcTimeframe: RpcTimeframe;
+  grpcRegion?: string;
+  grpcCloudProvider?: string;
+  grpcStream?: GrpcStream;
+  grpcCommitment?: GrpcCommitment;
 }) {
+  if (activeTab === "grpc") {
+    const params = new URLSearchParams({
+      region: grpcRegion,
+      cloud: grpcCloudProvider,
+      stream: grpcStream,
+      commitment: grpcCommitment,
+      timeframe: rpcTimeframe,
+    });
+    params.set("connections", "1");
+    return `/api/grpc/data?${params.toString()}`;
+  }
   if (activeTab !== "rpc" && activeTab !== "senders") {
     const params = new URLSearchParams(
       range.kind === "custom"
@@ -158,6 +215,29 @@ export function getDashboardDataUrl({
   return `/api/rpc/data?${params.toString()}`;
 }
 
+/**
+ * Maps data-api's `defaultOff` (warehouse tab names like "DeFi", raw provider
+ * names) onto dashboard tabs and display provider names. Tabs the dashboard
+ * doesn't have are dropped rather than falling back to Overview.
+ */
+export function mapDefaultOff(
+  defaultOff: Record<string, readonly string[]>,
+): DefaultOffProviders {
+  const mapped: DefaultOffProviders = {};
+
+  for (const [warehouseTab, providers] of Object.entries(defaultOff)) {
+    const tab = warehouseTab.toLowerCase();
+
+    if (parseTab(tab) !== tab) {
+      continue;
+    }
+
+    mapped[tab as DashboardTab] = providers.map(normalizeProviderName);
+  }
+
+  return mapped;
+}
+
 export function parseTab(value: string | null): DashboardTab {
   return value === "network" ||
     value === "stablecoins" ||
@@ -165,6 +245,7 @@ export function parseTab(value: string | null): DashboardTab {
     value === "lending" ||
     value === "perps" ||
     value === "rpc" ||
+    value === "grpc" ||
     value === "senders"
     ? value
     : "overview";

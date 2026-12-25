@@ -36,6 +36,7 @@ describe("formatMetricValue", () => {
     expect(formatMetricValue(2.5, "count", "en", true)).toBe("2.5");
     expect(formatMetricValue(8, "count", "en")).toBe("8");
     expect(formatMetricValue(200, "ms", "en")).toBe("200ms");
+    expect(formatMetricValue(1, "min", "en")).toBe("1 min");
     expect(formatMetricValue(37, "percent", "en")).toBe("37%");
     expect(formatMetricValue(11_500_000, "count", "en", true)).toBe("11M");
     expect(formatMetricValue(11_500_000, "count", "en")).toBe("12M");

@@ -1,0 +1,261 @@
+---
+title: "ERC4626 على سولانا: الخزائن المرمّزة"
+sidebarTitle: "ERC4626: الخزائن المرمّزة"
+description: "أنشئ خزينة بنمط ERC4626 على سولانا باستخدام برنامج، وtoken account يملكه PDA، وmint للحصص. يشمل خريطة الدوال، وحسابات الحصص، والمزالق الشائعة."
+type: guide
+---
+
+يوحّد ERC4626 معيار الخزائن: تودع أصلًا، وتتلقى حصصًا، ثم تستردّ الحصص
+مقابل مقدار متناسب من الأصل. لا يوجد معيار للخزائن في سولانا. أنت تبني
+النموذج نفسه من برنامج، وtoken account يتحكم فيه البرنامج، وmint للحصص.
+يعرض هذا الدليل المكوّنات والعمليات الحسابية.
+
+## ما الذي يحدده ERC4626 [#what-erc4626-defines]
+
+خزينة ERC4626 هي عقد ERC20 يحتفظ برمز أساسي واحد. يتلقى المودعون رموز حصص،
+وتحدد نسبة إجمالي الأصول إلى إجمالي الحصص سعر الحصة الواحدة. يثبّت المعيار
+الواجهة، لذلك تدمج المجمِّعات والواجهات الأمامية أي خزينة بالطريقة نفسها،
+مهما كانت الاستراتيجية التي تعمل خلفها.
+
+تضم دورة الحياة أربع نقاط دخول: تنقل `deposit` و`mint` الأصول إلى الخزينة،
+وتنقلها `withdraw` و`redeem` إلى الخارج. وتتيح دوال العرض مثل `convertToShares`
+و`previewDeposit` للعملاء حساب المبالغ قبل إرسال المعاملة.
+
+## الحسابات الكامنة وراء خزينة سولانا [#vault-accounts]
+
+عقد ERC4626 هو الخزينة والأمين على الأصول ورمز الحصص في آنٍ واحد. أما في
+سولانا، فهذه حسابات منفصلة يتحكم فيها برنامج واحد عبر
+[PDA](/developers/docs/core/pda):
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">يمكن لبرنامج خزينة واحد أن يخدم عدة خزائن. وكل خزينة هي مجموعة من الحسابات.</p>
+
+| المكوّن | الحساب | الغرض |
+| --- | --- | --- |
+| الأصل الأساسي | mint موجود مسبقًا | الرمز الذي تقبله الخزينة، مثل USDC |
+| الحصص | mint جديد يكون PDA هو سلطة السك فيه | يتتبع الملكية النسبية للخزينة |
+| الحفظ | token account يملكه PDA | يحتفظ بالأصول المودعة |
+| حالة الخزينة | حساب بيانات صغير | يخزّن mint الحصص، وإجمالي الأصول، وقيمة PDA bump، والإعدادات |
+| السلطة | PDA مشتق من عنوان حالة الخزينة | يوقّع على التحويلات الخارجة من الخزينة وعلى سك الحصص |
+
+## دوال ERC4626 على سولانا [#function-map]
+
+تتحول الدوال التي تغيّر الحالة إلى تعليمات (instructions) في برنامجك. أما دوال
+العرض فتصبح قراءات للحسابات على جانب العميل.
+
+| ERC4626 | سولانا | كيف تتطابق |
+| --- | --- | --- |
+| `asset()` | عنوان mint الأصل الأساسي | اقرأه من token account الخاص بالخزينة أو من حالة الخزينة. |
+| `totalAssets()` | حقل في حالة الخزينة | اقرأ الإجمالي الذي يتتبعه البرنامج في حالة الخزينة. يمكن لأي شخص يرسل رموزًا إلى الخزينة أن يغيّر رصيد الرموز الفعلي. |
+| `totalSupply()` | المعروض من mint الحصص | اقرأ `supply` من mint الحصص. |
+| `deposit()`، `mint()` | تعليمة إيداع | حوّل الأصول إلى الخزينة واسكّ الحصص للمودع. يقرّب المتغير `mint` الذي يحدد عدد الحصص بدقة مقدار الأصول إلى الأعلى. |
+| `withdraw()`، `redeem()` | تعليمة استرداد | احرق حصص الحامل وحوّل الأصول إلى الخارج، بتوقيع من PDA. يقرّب المتغير `withdraw` الذي يحدد مقدار الأصول بدقة عدد الحصص إلى الأعلى. |
+| `convertTo*`، `preview*` | حسابات أو محاكاة على جانب العميل | احسب انطلاقًا من الرصيدين، أو حاكِ المعاملة لترى التغيرات الدقيقة في الأرصدة قبل التوقيع. |
+| تحويلات رمز الحصص | تحويلات Token Program | الحصص رمز عادي. تتعامل معها المحافظ والبرامج الأخرى كما تتعامل مع أي mint. |
+| الاسترداد لصالح مالك آخر | مفوَّض (delegate) على حساب الحصص | يوافق حامل الحصص على مفوَّض، ثم يوقّع هذا المفوَّض على الاسترداد. |
+
+## الإيداع والاسترداد [#deposit-and-redeem]
+
+الإيداع تعليمة واحدة تجري عمليتَي Cross Program Invocation (CPIs) إلى
+Token Program. يتلقى المودع الأول الحصص بنسبة واحد إلى واحد. أما المودعون
+اللاحقون فيتلقون `assets × share supply ÷ total assets`. يحسب المثال
+انطلاقًا من الإجمالي الذي تتتبعه الخزينة في حالتها، لذلك لا يمكن للرموز
+المرسلة مباشرة إلى الخزينة أن تغيّر سعر الحصة.
+
+<Steps>
+<Step title="يستدعي المستخدم الإيداع">
+
+تسرد المعاملة حسابات الرموز الخاصة بالمستخدم، وtoken account الخاص بالخزينة،
+وmint الحصص، وحالة الخزينة.
+
+</Step>
+<Step title="حساب الحصص">
+
+يقرأ البرنامج المعروض من الحصص وإجمالي الأصول المتتبَّع، ثم يحسب الحصص
+المراد سكّها.
+
+</Step>
+<Step title="تحويل الأصول إلى الخزينة">
+
+تنقل عملية CPI الأصول من المستخدم إلى الخزينة. ويصرّح بها توقيع المستخدم.
+
+</Step>
+<Step title="سك الحصص">
+
+تسكّ عملية CPI حصصًا للمستخدم. يوقّع PDA بصفته سلطة السك، ويضيف البرنامج
+الإيداع إلى الإجمالي المتتبَّع.
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+يجري الاسترداد في الاتجاه المعاكس. يتلقى الحامل `shares × total
+assets ÷ share supply`.
+
+<Steps>
+<Step title="يستدعي المستخدم الاسترداد">
+
+تسرد المعاملة الحسابات نفسها المستخدمة في الإيداع.
+
+</Step>
+<Step title="حساب الأصول">
+
+يحسب البرنامج الأصول المستحقة مقابل الحصص.
+
+</Step>
+<Step title="حرق الحصص">
+
+تحرق عملية CPI الحصص من حساب الحصص الخاص بالمستخدم.
+
+</Step>
+<Step title="تحويل الأصول إلى الخارج">
+
+تنقل عملية CPI الأصول إلى المستخدم. ويوقّع PDA نيابةً عن token account الخاص بالخزينة.
+
+</Step>
+</Steps>
+
+## اختلافات التصميم [#design-differences]
+
+<Columns cols={2}>
+<Card title="خزينة ERC4626">
+
+- عقد واحد هو الخزينة ورمز الحصص معًا.
+- تضيف خزائن كثيرة حارس `nonReentrant` إلى الإيداع والاسترداد.
+- تعيد دوال العرض في العقد قيم المعاينة.
+- كل خزينة هي عملية نشر لعقد جديد.
+
+</Card>
+<Card title="خزينة سولانا">
+
+- رمز الحصص هو mint منفصل يتحكم فيه PDA الخاص بالخزينة.
+- تمنع بيئة التشغيل إعادة الدخول (reentrancy) من Token Program إلى برنامجك.
+- تُسرد كل الحسابات مسبقًا، لذلك تحاكي المحافظ المعاملة وتعرض
+  التغيرات في الأرصدة.
+- يمكن لبرنامج واحد إنشاء أي عدد من الخزائن في صورة حسابات جديدة.
+
+</Card>
+</Columns>
+
+## مزالق يجب التحقق منها [#pitfalls]
+
+عادةً ما تكون أخطاء الخزائن أخطاء في الحسابات الرياضية أو في التحقق من الحسابات.
+تحقق من كل بند قبل النشر.
+
+- احسب الحصص قبل تحويل الرموز. لا تُحدَّث بيانات الحساب التي حمّلتها سابقًا
+  بعد عملية CPI ما لم تُعد تحميلها.
+- قرّب لصالح الخزينة: قرّب الحصص إلى الأسفل عند الإيداع والأصول إلى الأسفل عند
+  الاسترداد. أما المتغيرات التي تحدد المخرجات بدقة فتقرّب في الاتجاه المعاكس،
+  فتقرّب الحصص إلى الأعلى عند السحب (withdraw) والأصول إلى الأعلى عند السك (mint).
+- تتبّع إجمالي الأصول في حالة الخزينة كما يفعل المثال. الخزينة التي تقرأ رصيدها
+  الفعلي من الرموز تتيح لمهاجم التبرع برموز لخزينة فارغة
+  وتضخيم سعر الحصة.
+- أجرِ الحسابات باستخدام `u128` مع عمليات مفحوصة (checked operations)، وأعد خطأً عند حدوث
+  تجاوز سعة أو قسمة على صفر، وارفض الإيداعات التي ستسك صفرًا من الحصص.
+- تحقق من أن token account الخاص بالخزينة، وmint الحصص، وبذور PDA تطابق
+  حالة الخزينة. فالمستدعون هم من يختارون الحسابات التي يمررونها.
+- اشتق PDA الخاص بسلطة الخزينة من عنوان حالة الخزينة. أما PDA واحد
+  مشترك بين كل الخزائن فسيمتلك السلطة على جميعها.
+- إذا كان mint الأصل الأساسي يستخدم Token Extensions مع رسوم تحويل، فإن الخزينة
+  تتلقى أقل من المبلغ المرسل. أعد تحميل token account الخاص بالخزينة بعد
+  التحويل واحتسب الفرق.
+
+## الخطوات التالية [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 على سولانا" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+راجع الـ mints وحسابات token account والمفوَّضين.
+
+</Card>
+<Card title="عمليات CPI للرموز" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+حوّل واسكّ واحرق الرموز من برنامجك الخاص.
+
+</Card>
+<Card title="قائمة التحقق الأمني" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+تحقق من صحة الحسابات وعمليات CPI قبل النشر.
+
+</Card>
+</Columns>

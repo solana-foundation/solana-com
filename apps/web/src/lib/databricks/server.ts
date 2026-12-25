@@ -23,8 +23,12 @@ export type DataApiMetricRow = {
   value: number;
 };
 
+/** Warehouse tab name -> providers that are off by default on that tab. */
+export type DataApiDefaultOff = Record<string, string[]>;
+
 type MetricsResponse = {
   data?: {
+    defaultOff?: unknown;
     generatedAt?: string;
     rows?: unknown[];
   };
@@ -56,6 +60,7 @@ export async function getDataApiMetricRows(config: DataApiConfig) {
   const data = await fetchDataApiMetrics(config);
 
   return {
+    defaultOff: parseDefaultOff(data.defaultOff),
     generatedAt: normalizeGeneratedAt(data.generatedAt),
     rows: data.rows.flatMap((record) => {
       const row = toMetricRow(record);
@@ -93,7 +98,37 @@ async function fetchDataApiMetrics(config: DataApiConfig) {
     );
   }
 
-  return payload.data as { generatedAt?: string; rows: unknown[] };
+  return payload.data as {
+    defaultOff?: unknown;
+    generatedAt?: string;
+    rows: unknown[];
+  };
+}
+
+/**
+ * Keeps only `{ tab: string[] }` entries. A missing or malformed value means
+ * every provider is on by default, so the dashboard still renders.
+ */
+export function parseDefaultOff(value: unknown): DataApiDefaultOff {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {};
+  }
+
+  const defaultOff: DataApiDefaultOff = {};
+
+  for (const [tab, providers] of Object.entries(value)) {
+    if (Array.isArray(providers)) {
+      const names = providers.filter(
+        (provider): provider is string => typeof provider === "string",
+      );
+
+      if (names.length > 0) {
+        defaultOff[tab] = names;
+      }
+    }
+  }
+
+  return defaultOff;
 }
 
 function normalizeGeneratedAt(value: string | undefined) {

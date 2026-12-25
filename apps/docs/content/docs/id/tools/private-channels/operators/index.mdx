@@ -1,0 +1,451 @@
+---
+title: Operator
+description: Deploy dan operasikan instans Private Channels dengan Docker Compose
+anchorAliases:
+  set-up-the-admin-ui: set-up-instance-management-tooling
+---
+
+## Apa Itu Operator Private Channels?
+
+Operator adalah entitas tepercaya dengan izin onchain yang menjembatani Solana
+Mainnet dan jaringan private channel. Operator disiapkan oleh admin instans
+melalui `AddOperator`, yang membuat PDA `Operator` onchain; tanpa ini, tidak
+ada pihak yang dapat memanggil `ReleaseFunds`. Dalam praktiknya, operator
+adalah organisasi atau tim yang menjalankan layanan untuk memantau deposit,
+mencetak token di sisi channel, mendeteksi penarikan, dan menyelesaikan dana
+kembali ke Mainnet. Menjalankan instans memberi pengguna Anda transfer privat
+bervolume tinggi yang tidak muncul di Solana Mainnet, throughput instan tanpa
+biaya yang melampaui TPS native Solana, serta akses terkontrol melalui RBAC.
+
+<Info>
+  Jika Anda developer yang melakukan integrasi dengan instans Private Channels
+  yang sudah ada, bukan men-deploy instans baru, mulailah dengan
+  [Quickstart](/developers/docs/tools/private-channels/quickstart/installation).
+</Info>
+
+## Sebelum Memulai
+
+<Info>
+  Panduan ini menargetkan commit solana-private-channels `c9e2240`, yaitu sumber
+  program escrow yang di-deploy ke devnet di
+  `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`. Upstream `main` sudah
+  berkembang: mengganti nama `ESCROW_INSTANCE_ID` menjadi
+  `COMMON_ESCROW_INSTANCE_ID`, memerlukan kunci permanent-delegate dan lebih
+  banyak secret, menambahkan argumen pada `allow_mint`, dan mengganti Sparse
+  Merkle Tree dengan bitmap penarikan onchain. Program di devnet masih
+  menjalankan kode `c9e2240`, jadi ikuti panduan ini dari checkout `c9e2240`.
+</Info>
+
+### Prasyarat
+
+Kunci versi berikut pada host agar sesuai dengan image Docker:
+
+- Docker Engine 26+ (macOS Apple Silicon: aktifkan "Docker VMM" di Settings ->
+  Virtual Machine Options)
+- Node.js **24** dan pnpm **10.15.1**, versi yang digunakan oleh Dockerfile dan
+  `versions.env` di repositori
+- Solana CLI **3.1.13** (Agave)
+- Rust **1.91.0**
+- Endpoint Yellowstone gRPC untuk Devnet (tersedia dari Helius, Triton,
+  QuickNode)
+
+Untuk persyaratan jaringan dan penetapan port default, lihat
+[`docs/TECHNICAL_REQUIREMENTS.md`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/TECHNICAL_REQUIREMENTS.md)
+di repositori.
+
+Clone repositori pada commit yang ditargetkan panduan ini, lalu instal toolchain
+Solana yang telah dikunci versinya dan siapkan cache SBF:
+
+```bash
+git clone https://github.com/solana-foundation/solana-private-channels.git
+cd solana-private-channels
+git checkout c9e2240
+make install-toolchain
+```
+
+### Layanan
+
+Menjalankan instans Private Channels berarti memiliki lima tanggung jawab
+berkelanjutan, masing-masing ditangani oleh container khusus dalam stack Docker
+Compose:
+
+1. **Mengindeks Mainnet untuk deposit** - `indexer-solana` memantau Solana Mainnet
+   untuk event `Deposit` melalui Yellowstone gRPC; `operator-solana` mengambil
+   deposit yang telah terkonfirmasi dan mencetak saldo token yang setara di
+   jaringan channel
+2. **Mengindeks channel untuk penarikan** - `indexer-private-channel` melakukan
+   polling ke channel setiap detik untuk event burn `WithdrawFunds` dan menulis
+   catatan penarikan tertunda ke database
+3. **Merilis dana di Mainnet** - `operator-private-channel` mengambil catatan
+   tertunda dan memanggil `ReleaseFunds` pada Escrow Program dengan bukti
+   eksklusi [Sparse Merkle Tree](/developers/docs/tools/private-channels/concepts/smt)
+   untuk nonce penarikan tersebut
+4. **Merotasi Sparse Merkle Tree** - ketika 65.536 nonce pada sebuah tree telah
+   digunakan, `operator-private-channel` memanggil `ResetSmtRoot` untuk memulai
+   tree baru; pemeriksaan bukti onchain, yang merilis setiap nonce paling
+   banyak satu kali, adalah garis pertahanan terakhir terhadap penarikan yang
+   diputar ulang (replay)
+5. **Menjalankan gateway dan layanan auth** - gateway adalah satu-satunya endpoint
+   publik untuk semua lalu lintas klien; layanan auth (opsional) menerapkan
+   JWT/RBAC ketika `JWT_SECRET` diatur
+
+Untuk inventaris layanan lengkap dan penetapan port, lihat
+[Referensi konfigurasi](/developers/docs/tools/private-channels/operators/configuration).
+
+> **Catatan keamanan:** Port write-node dan read-node hanya di-bind ke loopback
+> (`127.0.0.1`), tetapi beberapa layanan lain (gateway, auth, metrik operator,
+> Grafana, Prometheus, cAdvisor) dipublikasikan ke semua antarmuka jaringan
+> secara default. Lihat
+> [Referensi konfigurasi](/developers/docs/tools/private-channels/operators/configuration#service-port-reference)
+> untuk tabel port lengkap dan pasang firewall pada port-port ini sebelum
+> deployment yang menghadap publik. RBAC hanya mencakup metode JSON-RPC milik
+> gateway, bukan layanan-layanan lain ini.
+
+### Kontrol Akses: Terbuka vs. RBAC
+
+Secara default gateway menerima semua koneksi; tidak perlu token. Untuk
+mengaktifkan RBAC berbasis JWT, atur `JWT_SECRET` dan jalankan stack dengan
+`--profile auth`. Lihat **[Autentikasi & Peran](/developers/docs/tools/private-channels/concepts/auth)** untuk referensi
+konfigurasi lengkap, termasuk cara menyiapkan peran `operator` dan
+mendaftarkan wallet pengguna.
+
+Jika mengaktifkan auth, tambahkan ini ke environment Anda sebelum menjalankan
+stack:
+
+```bash
+JWT_SECRET=<openssl rand -hex 32>   # must match on gateway and auth service
+AUTH_PORT=8903
+```
+
+## Penyiapan Environment
+
+`.env.devnet` sudah dilacak di repositori dengan nilai default khusus devnet
+yang telah terisi; edit langsung file tersebut alih-alih membuatnya ulang dari
+`.env.example`, yang akan menimpa nilai default itu.
+
+Isi nilai yang tersisa saat Anda menjalankan langkah-langkah deploy di bawah
+ini; beberapa hanya tersedia di tengah proses deployment. Secret disimpan di
+file `.env` yang di-gitignore; variabel non-secret disimpan di `.env.devnet`.
+
+**Secret - atur segera:**
+
+```bash
+POSTGRES_PASSWORD=<openssl rand -hex 32>
+POSTGRES_REPLICATION_PASSWORD=<openssl rand -hex 32>
+GF_ADMIN_PASSWORD=<openssl rand -hex 16>
+```
+
+`make docker-devnet-up` menolak berjalan tanpa kedua kata sandi PostgreSQL.
+`GF_ADMIN_PASSWORD` tidak diperiksa, tetapi `.env.devnet` mengaturnya ke
+`admin`, jadi timpa nilainya di sini.
+
+**Variabel yang diperoleh selama deployment:**
+
+```bash
+ESCROW_INSTANCE_ID=<instance address - from Step 3>
+ADMIN_PRIVATE_KEY=<operator keypair as u8 array or base58 - from Step 4>
+DEVNET_RPC_URL=https://api.devnet.solana.com
+DEVNET_YELLOWSTONE_ENDPOINT=<your Yellowstone gRPC endpoint>
+INDEXER_YELLOWSTONE_TOKEN=<your Yellowstone auth token>
+```
+
+<Warning>
+  `ADMIN_PRIVATE_KEY` adalah penandatangan fee-payer wajib milik layanan offchain,
+  dan tidak terkait dengan admin instans onchain dari Langkah 3. Panduan ini
+  memasukkan keypair **operator** yang dibuat pada Langkah 4 di bawah ke
+  `ADMIN_PRIVATE_KEY` dan membiarkan `OPERATOR_PRIVATE_KEY` yang opsional tidak
+  diatur, sehingga penandatangan operator menggunakan kunci yang sama. Jangan
+  pernah memasukkan keypair admin instans tingkat protokol dari Langkah 3 ke
+  salah satu variabel tersebut.
+</Warning>
+
+Untuk referensi lengkap variabel environment, lihat
+**[Konfigurasi](/developers/docs/tools/private-channels/operators/configuration)**.
+
+## Deploy
+
+<Steps titleSize="h3">
+
+<Step title="Bangun image">
+
+```bash
+make docker-devnet-build
+```
+
+Langkah ini mengompilasi semua layanan Rust ke dalam satu image Docker bersama.
+Build pertama memakan waktu 30 menit hingga satu jam.
+
+</Step>
+
+<Step title="Siapkan tooling pengelolaan instans">
+
+Anda membuat dan mengonfigurasi instans escrow (`CreateInstance`, `AllowMint`,
+`AddOperator`) dengan binary CLI di
+[`scripts/devnet`](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/scripts/devnet),
+yang dijalankan dari root repositori. Binary tersebut membaca penandatangannya
+dari file keypair, jadi buat file-file itu terlebih dahulu:
+
+```bash
+mkdir -p keypairs
+# Escrow admin (Instance.admin): signs create_instance, allow_mint, add_operator
+solana-keygen new -o ./keypairs/escrow-admin.json -s --no-bip39-passphrase
+# User: holds the whitelisted token, signs deposit and withdraw
+solana-keygen new -o ./keypairs/user.json -s --no-bip39-passphrase
+```
+
+Binary dikompilasi terhadap klien escrow dan withdraw yang dihasilkan oleh
+Codama, yang tidak disertakan di repositori. Instal dependensi program dan
+hasilkan klien sebelum `cargo run` pertama:
+
+```bash
+make install
+make generate-clients
+```
+
+Skrip menyusun instruksinya dari source program yang Anda checkout, jadi program
+escrow yang mereka panggil harus sesuai dengannya. Pada `c9e2240`, program hanya
+berbeda dari source deploy devnet pada baris `declare_id!` (dialihkan ke
+`9tgHa1`), sehingga program yang sudah di-deploy masih terkini untuk commit ini.
+Untuk memastikan program belum di-deploy ulang sejak 23 Juni 2026:
+
+```bash
+solana program show 9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU --url devnet   # note "Last Deployed In Slot"
+solana block-time <LAST_DEPLOYED_SLOT> --url devnet
+```
+
+Jika program di-deploy ulang dari commit yang lebih baru, atau Anda mengubah
+source program, skrip dan program menjadi tidak sesuai dan `create_instance`
+dapat gagal (misalnya dengan `NotEnoughAccountKeys`). Deploy ulang program dari
+checkout Anda seperti dijelaskan di
+[Langkah 0 pada quickstart devnet](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/DEVNET_QUICKSTART.md#step-0-check-the-on-chain-programs-are-current-upgrade-if-stale).
+
+</Step>
+
+<Step title="Buat instans escrow">
+
+Pastikan keypair admin escrow memiliki SOL Devnet untuk biaya (gunakan
+[Solana Faucet](https://faucet.solana.com/) jika perlu), lalu jalankan skrip CLI dari
+`scripts/devnet`, yang membuat instans dan mencetak alamatnya
+(`escrow_instance_id`). Atur alamat tersebut sebagai `ESCROW_INSTANCE_ID` di
+`.env.devnet`.
+
+```bash
+cargo run --bin create_instance -- \
+  https://api.devnet.solana.com \
+  ./keypairs/escrow-admin.json
+```
+
+</Step>
+
+<Step title="Buat keypair operator">
+
+```bash
+solana-keygen new -o operator-keypair.json -s --no-bip39-passphrase
+solana-keygen pubkey operator-keypair.json
+```
+
+Atur isi keypair sebagai `ADMIN_PRIVATE_KEY` di environment Anda. Kunci publik
+bukan variabel environment; Anda akan meneruskannya langsung sebagai pubkey
+operator pada langkah "Konfigurasi instans" di bawah.
+
+</Step>
+
+<Step title="Finalisasi variabel environment">
+
+Perbarui `.env.devnet` dengan `ESCROW_INSTANCE_ID`, `DEVNET_RPC_URL`,
+`DEVNET_YELLOWSTONE_ENDPOINT`, dan `INDEXER_YELLOWSTONE_TOKEN`. Simpan secret
+(`POSTGRES_PASSWORD`, `POSTGRES_REPLICATION_PASSWORD`, `GF_ADMIN_PASSWORD`,
+`ADMIN_PRIVATE_KEY`) di file `.env` yang di-gitignore.
+
+Jika Anda memutuskan untuk mengaktifkan RBAC
+([Kontrol Akses: Terbuka vs. RBAC](#access-control-open-vs-rbac)), tambahkan juga
+`JWT_SECRET` dan `AUTH_PORT` sekarang.
+
+</Step>
+
+<Step title="Jalankan semua layanan">
+
+Tanpa auth:
+
+```bash
+make docker-devnet-up
+```
+
+Dengan auth:
+
+```bash
+docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+```
+
+Compose menonaktifkan pemuatan otomatis `.env` begitu flag `--env-file` apa pun
+diberikan, jadi `--env-file .env` di bagian akhir wajib ada. Tanpanya,
+`POSTGRES_PASSWORD`, `ADMIN_PRIVATE_KEY`, dan `JWT_SECRET` (yang Anda simpan di
+`.env` di atas) akan bernilai kosong dan stack gagal berjalan dengan benar.
+
+> Jalankan layanan sebelum mengonfigurasi instans. Indexer melakukan streaming
+> event secara real time, jadi menjalankan stack lebih dulu memastikan
+> `AllowMint` dan deposit pertama Anda terindeks secara berurutan tanpa perlu
+> backfill.
+
+</Step>
+
+<Step title="Konfigurasi instans">
+
+Setelah stack berjalan, whitelist sebuah token mint dan tambahkan operator Anda
+menggunakan binary cargo `scripts/devnet`.
+
+1. **Allow Mint**: whitelist token mint yang ingin Anda dukung (misalnya
+   USDC Devnet, `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`):
+
+   ```bash
+   cargo run --bin allow_mint -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <MINT_ADDRESS>
+   ```
+
+2. **Add Operator**: daftarkan kunci publik operator dari langkah "Buat keypair
+   operator":
+
+   ```bash
+   cargo run --bin add_operator -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <OPERATOR_PUBKEY>
+   ```
+
+</Step>
+
+</Steps>
+
+<Warning>
+
+Panduan ini menargetkan Solana devnet. Untuk Mainnet:
+
+- Program ID dikompilasi melalui `declare_id!()`: pastikan Anda menggunakan ID
+  Mainnet yang benar dari repositori
+- Endpoint Yellowstone gRPC memerlukan paket Mainnet; endpoint devnet tidak akan
+  melakukan streaming event Mainnet
+- Wallet operator membayar biaya SOL untuk setiap panggilan `ReleaseFunds`, jadi
+  sesuaikan saldo SOL dengan perkiraan volume penarikan Anda
+- Ubah semua kredensial default (Grafana, PostgreSQL) sebelum deployment yang
+  menghadap publik
+
+</Warning>
+
+## Operasional
+
+### Administrasi Instans
+
+Keypair admin escrow mengelola instans setelah penyiapan. Pada `c9e2240`,
+`scripts/devnet` hanya memiliki perintah penyiapan di atas ditambah perintah
+uji `deposit` dan `withdraw`. Pemblokiran mint, pencabutan operator, dan
+pemindahan peran admin tidak memiliki skrip CLI; kirim instruksi
+[BlockMint](/developers/docs/tools/private-channels/instructions/block-mint),
+[RemoveOperator](/developers/docs/tools/private-channels/instructions/remove-operator)
+dan [SetNewAdmin](/developers/docs/tools/private-channels/instructions/set-new-admin)
+dengan [klien program escrow](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/private-channel-escrow-program/clients) yang dihasilkan.
+`BlockMint` menutup akun `AllowedMint` milik mint tersebut. Deposit baru untuk
+mint itu akan gagal, begitu pula `ReleaseFunds`, yang membaca akun yang sama:
+penarikan mint tersebut tidak dapat diselesaikan sampai Anda menjalankan
+`allow_mint` untuknya lagi.
+
+### Perintah yang Berguna
+
+```bash
+# View logs (all services)
+make docker-devnet-logs
+
+# View logs (specific service)
+docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana
+
+# Stop services
+make docker-devnet-down
+
+# Stop and wipe all state (volumes)
+make docker-devnet-clean
+```
+
+### Observabilitas
+
+Stack ini menyertakan Prometheus, Grafana, dan cAdvisor untuk metrik dan
+pemantauan container. Grafana berada di port `37429`, dipublikasikan di semua
+antarmuka jaringan.
+
+<Warning>
+  `.env.devnet` mengatur kata sandi admin Grafana (`GF_ADMIN_PASSWORD`) ke
+  `admin`. Timpa nilainya di `.env` sebelum Anda menjalankan stack, dan pasang
+  firewall pada port 37429 dari jaringan di luar localhost.
+</Warning>
+
+## Pemecahan Masalah
+
+### Saldo channel tidak diperbarui setelah deposit
+
+1. Pastikan transaksi deposit Mainnet telah masuk di explorer Mainnet
+2. Pastikan `indexer-solana` berjalan:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana`
+3. Pastikan `operator-solana` berjalan:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-solana`
+4. Periksa bahwa endpoint Yellowstone gRPC Anda dapat dijangkau dan token valid
+   (`DEVNET_YELLOWSTONE_ENDPOINT`, `INDEXER_YELLOWSTONE_TOKEN`)
+5. Tunggu hingga 30 detik setelah konfirmasi onchain, karena indexer menerapkan
+   jeda pengaman finalitas sebelum mengkreditkan saldo
+
+### Penarikan tidak diselesaikan ke Mainnet
+
+1. Pastikan `indexer-private-channel` berjalan:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-private-channel`
+2. Pastikan `operator-private-channel` berjalan:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-private-channel`
+3. Pastikan keypair operator di `ADMIN_PRIVATE_KEY` sesuai dengan kunci yang
+   didaftarkan melalui `AddOperator` secara onchain
+4. Jika `operator-private-channel` keluar saat startup dengan `SMT root mismatch`
+   di lognya, berarti root SMT yang dibangun ulang dari database tidak cocok
+   dengan `withdrawal_transactions_root` onchain. Ikuti
+   [runbook penghentian pipeline penarikan](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/runbooks/withdrawal_pipeline_halt_runbook.md)
+   di repositori sebelum memulai ulang
+
+### Kegagalan autentikasi JWT (401 pada semua permintaan)
+
+1. Pastikan `JWT_SECRET` identik pada container gateway dan layanan auth
+2. Pastikan stack dijalankan dengan `--profile auth`
+3. Token kedaluwarsa setelah 24 jam; lakukan autentikasi ulang untuk mendapatkan
+   token baru
+
+### Build pertama memakan waktu terlalu lama
+
+Ini normal. `make docker-devnet-build` pertama mengompilasi semua layanan Rust
+dan dapat memakan waktu 30-60 menit pada perangkat keras umum. Build berikutnya
+menggunakan cache layer Docker dan jauh lebih cepat.
+
+## Langkah Berikutnya
+
+<Columns cols={2}>
+  <Card
+    title="Quickstart"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    Uji deployment Anda: deposit, transfer, dan tarik dana di devnet.
+  </Card>
+  <Card
+    title="Konfigurasi"
+    href="/developers/docs/tools/private-channels/operators/configuration"
+  >
+    Referensi lengkap variabel environment untuk semua layanan.
+  </Card>
+  <Card
+    title="Autentikasi & Peran"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    Konfigurasikan autentikasi JWT dan siapkan pengguna dengan peran operator.
+  </Card>
+  <Card
+    title="Instruksi"
+    href="/developers/docs/tools/private-channels/instructions/create-instance"
+  >
+    Referensi lengkap untuk semua instruksi onchain.
+  </Card>
+</Columns>

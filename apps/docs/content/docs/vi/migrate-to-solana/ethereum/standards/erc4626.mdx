@@ -1,0 +1,263 @@
+---
+title: "ERC4626 trên Solana: Vault được token hóa"
+sidebarTitle: "ERC4626: Vault được token hóa"
+description: "Xây dựng vault kiểu ERC4626 trên Solana với một program, một token account do PDA sở hữu và một share mint. Bao gồm bản đồ hàm, phép tính share và các lỗi thường gặp."
+type: guide
+---
+
+ERC4626 chuẩn hóa vault: bạn gửi một tài sản, nhận về share, và đổi share
+lấy một lượng tài sản tương ứng theo tỷ lệ. Solana không có chuẩn vault. Bạn xây
+dựng cùng mô hình đó từ một program, một token account do program kiểm soát và
+một share mint. Hướng dẫn này trình bày các thành phần và phép tính.
+
+## ERC4626 định nghĩa những gì [#what-erc4626-defines]
+
+Vault ERC4626 là một contract ERC20 nắm giữ một token cơ sở. Người gửi nhận
+được share token, và tỷ lệ giữa tổng tài sản và tổng share quyết định giá của
+một share. Chuẩn này cố định interface, nên các aggregator và front end tích hợp
+mọi vault theo cùng một cách, bất kể chiến lược chạy phía sau là gì.
+
+Vòng đời có bốn điểm vào: `deposit` và `mint` đưa tài sản vào, còn `withdraw`
+và `redeem` đưa tài sản ra. Các view function như `convertToShares` và
+`previewDeposit` cho phép client tính toán số lượng trước khi gửi transaction.
+
+## Các account phía sau một vault Solana [#vault-accounts]
+
+Một contract ERC4626 đồng thời là vault, bên lưu ký và share token. Trên Solana,
+đây là các account riêng biệt do một program kiểm soát thông qua một
+[PDA](/developers/docs/core/pda):
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">Một vault program có thể phục vụ nhiều vault. Mỗi vault là một tập hợp các account.</p>
+
+| Thành phần | Account | Mục đích |
+| --- | --- | --- |
+| Tài sản cơ sở | Một mint có sẵn | Token mà vault chấp nhận, chẳng hạn USDC |
+| Share | Một mint mới với PDA làm mint authority | Theo dõi quyền sở hữu theo tỷ lệ của vault |
+| Lưu ký | Một token account do PDA sở hữu | Giữ các tài sản đã gửi |
+| Trạng thái vault | Một data account nhỏ | Lưu share mint, tổng tài sản, PDA bump và các thiết lập |
+| Authority | Một PDA được dẫn xuất từ địa chỉ trạng thái vault | Ký các lệnh chuyển tài sản ra khỏi vault và các lệnh mint share |
+
+## Các hàm ERC4626 trên Solana [#function-map]
+
+Các hàm thay đổi trạng thái trở thành các instruction của program. Các view
+function trở thành thao tác đọc account ở phía client.
+
+| ERC4626 | Solana | Cách ánh xạ |
+| --- | --- | --- |
+| `asset()` | Địa chỉ mint của tài sản cơ sở | Đọc từ token account của vault hoặc từ trạng thái vault. |
+| `totalAssets()` | Trường trong trạng thái vault | Đọc tổng mà program theo dõi trong trạng thái vault. Số dư token thực tế có thể bị thay đổi bởi bất kỳ ai gửi token vào vault. |
+| `totalSupply()` | Supply của share mint | Đọc `supply` từ share mint. |
+| `deposit()`, `mint()` | Một instruction deposit | Chuyển tài sản vào vault và mint share cho người gửi. Biến thể `mint` với số share chính xác sẽ làm tròn lên số tài sản. |
+| `withdraw()`, `redeem()` | Một instruction redeem | Burn share của người nắm giữ và chuyển tài sản ra, do PDA ký. Biến thể `withdraw` với số tài sản chính xác sẽ làm tròn lên số share. |
+| `convertTo*`, `preview*` | Tính toán hoặc mô phỏng phía client | Tính từ hai số dư, hoặc mô phỏng transaction để xem chính xác các thay đổi số dư trước khi ký. |
+| Chuyển share token | Các lệnh chuyển của Token Program | Share là một token thông thường. Ví và các program khác xử lý chúng như mọi mint khác. |
+| Redeem cho chủ sở hữu khác | Một delegate trên share account | Người nắm giữ share phê duyệt một delegate, sau đó delegate này ký lệnh redeem. |
+
+## Deposit và redeem [#deposit-and-redeem]
+
+Một lệnh deposit là một instruction thực hiện hai Cross Program Invocation (CPI)
+tới Token Program. Người gửi đầu tiên nhận share theo tỷ lệ một-một. Những người
+gửi sau nhận `assets × share supply ÷ total assets`. Ví dụ tính toán dựa trên
+tổng mà vault theo dõi trong trạng thái của nó, nên các token gửi thẳng vào
+vault không thể làm thay đổi giá share.
+
+<Steps>
+<Step title="Người dùng gọi deposit">
+
+Transaction liệt kê các token account của người dùng, token account của vault,
+share mint và trạng thái vault.
+
+</Step>
+<Step title="Tính số share">
+
+Program đọc supply của share và tổng tài sản được theo dõi, rồi tính số share
+cần mint.
+
+</Step>
+<Step title="Chuyển tài sản vào">
+
+Một CPI chuyển tài sản từ người dùng vào vault. Chữ ký của người dùng cho phép
+thao tác này.
+
+</Step>
+<Step title="Mint share">
+
+Một CPI mint share cho người dùng. PDA ký với vai trò mint authority, và program
+cộng khoản gửi vào tổng được theo dõi.
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+Lệnh redeem chạy theo chiều ngược lại. Người nắm giữ nhận được `shares × total
+assets ÷ share supply`.
+
+<Steps>
+<Step title="Người dùng gọi redeem">
+
+Transaction liệt kê các account giống như khi deposit.
+
+</Step>
+<Step title="Tính số tài sản">
+
+Program tính số tài sản phải trả tương ứng với số share.
+
+</Step>
+<Step title="Burn share">
+
+Một CPI burn các share từ share account của người dùng.
+
+</Step>
+<Step title="Chuyển tài sản ra">
+
+Một CPI chuyển tài sản cho người dùng. PDA ký thay cho token account của vault.
+
+</Step>
+</Steps>
+
+## Khác biệt về thiết kế [#design-differences]
+
+<Columns cols={2}>
+<Card title="Vault ERC4626">
+
+- Một contract vừa là vault vừa là share token.
+- Nhiều vault thêm guard `nonReentrant` vào deposit và redeem.
+- Các view function trên contract trả về kết quả xem trước.
+- Mỗi vault là một lần triển khai contract mới.
+
+</Card>
+<Card title="Vault Solana">
+
+- Share token là một mint riêng do PDA của vault kiểm soát.
+- Runtime chặn reentrancy từ Token Program quay ngược lại program của bạn.
+- Mọi account đều được liệt kê trước, nên ví có thể mô phỏng transaction và hiển thị
+  các thay đổi số dư.
+- Một program có thể tạo bất kỳ số lượng vault nào dưới dạng các account mới.
+
+</Card>
+</Columns>
+
+## Những lỗi cần kiểm tra [#pitfalls]
+
+Lỗi của vault thường là lỗi về phép tính hoặc xác thực account. Hãy kiểm tra từng
+mục trước khi triển khai.
+
+- Tính số share trước khi chuyển token. Dữ liệu account bạn đã tải trước đó sẽ
+  không tự cập nhật sau một CPI trừ khi bạn tải lại.
+- Làm tròn theo hướng có lợi cho vault: làm tròn xuống số share khi deposit và
+  làm tròn xuống số tài sản khi redeem. Các biến thể có đầu ra chính xác làm tròn
+  theo chiều ngược lại, làm tròn lên số share khi withdraw và làm tròn lên số
+  tài sản khi mint.
+- Theo dõi tổng tài sản trong trạng thái vault, như ví dụ đã làm. Một vault đọc số
+  dư token thực tế sẽ cho phép kẻ tấn công donate token vào một vault trống và
+  làm tăng giá share.
+- Thực hiện phép tính bằng `u128` với các phép toán có kiểm tra, trả về lỗi khi
+  tràn số hoặc chia cho không, và từ chối các khoản gửi sẽ mint ra số share bằng không.
+- Xác thực rằng token account của vault, share mint và các PDA seed khớp với
+  trạng thái vault. Người gọi tự chọn các account mà họ truyền vào.
+- Dẫn xuất authority PDA của vault từ địa chỉ trạng thái vault. Một PDA duy nhất
+  dùng chung cho mọi vault sẽ nắm quyền authority trên tất cả các vault đó.
+- Nếu mint cơ sở dùng Token Extensions với phí chuyển, vault sẽ nhận được ít hơn
+  số lượng đã gửi. Hãy tải lại token account của vault sau khi chuyển và ghi có
+  phần chênh lệch.
+
+## Các bước tiếp theo [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 trên Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Ôn lại về mint, token account và delegate.
+
+</Card>
+<Card title="CPI của Token" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+Chuyển, mint và burn từ chính program của bạn.
+
+</Card>
+<Card title="Danh sách kiểm tra bảo mật" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+Kiểm tra việc xác thực account và CPI trước khi triển khai.
+
+</Card>
+</Columns>

@@ -1,7 +1,9 @@
+import type { Product } from "@/components/solutions/products.v2";
 import { VideoBadge } from "@/components/solutions/video-grid.v2";
 import type { SolutionNewsQuery } from "@/lib/media/solution-news";
 import { getCompanyLogoSrc } from "@workspace/ecosystem-data";
 import { BadgeCheck } from "@boxicons/react/BadgeCheck";
+import { Bank } from "@boxicons/react/Bank";
 import { Candlestick as CandlestickChart } from "@boxicons/react/Candlestick";
 import { Database as DatabaseZap } from "@boxicons/react/Database";
 import { Gem } from "@boxicons/react/Gem";
@@ -102,7 +104,7 @@ export const LOGOS = [
   },
 ];
 
-export const PRODUCTS = [
+export const PRODUCTS: Product[] = [
   {
     key: "equities",
     Icon: CandlestickChart,
@@ -122,6 +124,14 @@ export const PRODUCTS = [
     key: "treasuries",
     Icon: Landmark,
     href: "/news/wisdomtree-tokenization-solana",
+  },
+  {
+    // The money market fund page, which leads to the in-browser demo. It
+    // opens in the same tab.
+    key: "moneyMarketFunds",
+    Icon: Bank,
+    href: "/tokenized-fund",
+    external: false,
   },
   {
     key: "marketData",

@@ -1,0 +1,90 @@
+---
+title: 部分签名
+sidebarTitle: "部分签名"
+description:
+  构建一条不可变的 Solana 交易消息,从各自独立的签名者处收集签名,验证并合并后提交交易。
+type: guide
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/signing-in-production
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/transactions/versioned-transactions
+---
+
+import PartialSigning from "/snippets/examples/cookbook/transactions/partial-signing/partial-signing.mdx";
+
+部分签名允许多方在不同时间或不同设备上对同一笔交易进行签名。协调方构建消息,每个必需的签名者对序列化后的完整消息字节进行签名,协调方在提交前验证并合并这些签名。
+
+<Warning>
+  **签名授权的是字节,而非意图**
+
+  更改手续费支付方、blockhash、指令顺序、账户列表或任何 instruction data,都会生成不同的消息,并使已收集的所有签名失效。
+</Warning>
+
+## 部分签名流程
+
+1. 就交易指令以及由谁支付手续费达成一致。
+2. 设置交易有效期和手续费支付方。
+3. 仅序列化一次消息,并将这些字节视为不可变。
+4. 将消息字节和便于人工阅读的摘要分发给每位签名者。
+5. 收集每个 Ed25519 签名,并针对同一消息字节逐一验证。
+6. 将签名附加到其对应的必需签名者地址上。
+7. 确认所有必需的签名均已具备且有效,然后提交。
+
+## 完整示例
+
+下方的手续费支付方和 SOL 发送方各自独立签名。协调方验证两个签名并将其合并,然后提交完成签名的交易。
+
+<PartialSigning />
+
+该示例使用原始 Ed25519 签名,以明确区分协调方与各签名者之间的边界。只要对完全相同的消息字节进行签名,钱包、硬件设备、托管服务或离线签名者都可以替代任一本地 keypair。
+
+## 签名前冻结消息
+
+每个签名都覆盖序列化后的交易消息。该消息包含以下所有内容:
+
+- 手续费支付方
+- 最近的 blockhash 或 durable nonce
+- 每个程序和账户地址
+- 账户的签名者权限和可写权限
+- 指令顺序和 instruction data
+
+先构建这些字段,仅序列化一次消息,并将该字节数组分发给每位签名者。建议在每个签名请求旁保存消息摘要,以便协调方拒绝针对其他消息返回的签名。
+
+不要反序列化消息、修改后再期望之前收集的签名仍然有效。即使是看似属于运维层面的更改,例如替换已过期的 blockhash 或更改手续费支付方,也需要所有签名者重新签名。
+
+## 协调手续费支付方
+
+手续费支付方始终是必需的签名者,必须在冻结消息之前确定。请确认该账户有足够的 SOL 来支付基础手续费和任何优先费。如果由赞助方或后端支付手续费,请在收集用户签名之前将该地址放入消息中;之后再添加赞助方会改变已签名的字节。
+
+协调方应验证传入的签名属于某个被列为必需签名者的地址。切勿接受任意公钥并将其追加到交易中。
+
+<Security title="Check what your fee payer signs">
+  手续费支付方对整条消息签名,因此消息中的任何指令都可以使用手续费支付方的签名。如果赞助方对客户端发送的任何内容都进行签名,其 SOL 可能会被将手续费支付方指定为转出来源的指令转走。在后端以手续费支付方身份签名之前:
+
+  - 解码消息,仅允许你的应用所使用的程序和指令。
+  - 拒绝在其他任何角色中使用手续费支付方地址的指令,除非你有意同时承担该费用,例如新账户的 rent。
+  - 限制 compute unit 价格和 compute unit 上限。
+  - 按用户或 API 密钥限制请求频率。
+
+  [Kora](/developers/docs/tools/kora/operators/fees) 通过其手续费支付方策略和验证设置来应用这些检查。
+</Security>
+
+## 管理交易有效期
+
+使用最近 blockhash 的交易,仅在其 blockhash 仍位于 validator 的最近 blockhash 队列中时才有效。在启动多方签名流程之前,请估算所有签名者能否在 `lastValidBlockHeight` 之前完成响应。
+
+如果 blockhash 已过期,请使用新的 blockhash 构建新消息,并重新收集所有签名。对于可能耗时更长或包含离线签名者的工作流,请使用 [durable nonce](/developers/docs/core/transactions/durable-nonces)。durable nonce 可避开最近 blockhash 的时间窗口,但推进或以其他方式消耗该 nonce 仍会使待处理的交易失效。
+
+## 提交前验证
+
+对于每个返回的签名:
+
+1. 根据冻结的消息字节和预期签名者的公钥验证签名。
+2. 将其附加到交易签名数组中该签名者对应的位置。
+3. 验证组装完成的交易包含每位必需签名者的有效签名。
+4. 直接提交序列化后的交易,不要重新构建其消息。
+
+提交后,请使用已签名消息中包含的相同有效期信息来确认交易。如果确认结果显示 blockhash 已过期或 nonce 已被消耗,请不要使用修改后的交易重试,而应重新开始签名流程。

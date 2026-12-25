@@ -1,0 +1,215 @@
+---
+title: Sürümlü İşlemler
+sidebarTitle: "Sürümlü işlemler"
+description:
+  Solana'daki legacy, v0 ve v1 işlem formatları; Adres Arama Tabloları (ALT'ler), sürüm algılama, v1 işlem yapılandırması ve kaynak limitleri dahil.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/accounts/account-types
+---
+
+import VersionedTransactionAlt from "/snippets/examples/cookbook/transactions/versioned-transaction-alt/versioned-transaction-alt.mdx";
+import V1TransactionsBuild from "/snippets/examples/cookbook/transactions/v1-transactions/build.mdx";
+import V1TransactionsEstimate from "/snippets/examples/cookbook/transactions/v1-transactions/estimate.mdx";
+import V1TransactionsRead from "/snippets/examples/cookbook/transactions/v1-transactions/read.mdx";
+
+<Info>
+  **Özet**
+
+  Solana'da üç işlem formatı vardır: legacy, v0 ve v1. **v0**, hesaplara 1 baytlık indekslerle başvurmak için Adres Arama Tablolarını (ALT) ekler. **v1** boyut sınırını 4.096 bayta çıkarır, kaynak limitlerini mesajın kendisine taşır ve ALT'leri kaldırır.
+</Info>
+
+Solana üç işlem formatını destekler: **legacy**, **v0** ve **v1**. Her biri aşağıda aynı üç başlık altında açıklanır: baytları ağ üzerinde nasıl düzenlediği, hesaplara nasıl başvurduğu ve kaynak limitlerinin nereden geldiği.
+
+<Warning>
+  **v1 etkinleştirme durumu**
+
+  [v1 formatı](https://solana.com/upgrades/larger-transaction-sizes) mainnet, devnet ve testnet üzerinde etkindir. İşlemleri okumak geriye dönük uyumsuz bir değişikliktir: v1'i etkinleştirmeyen istemciler v1 işlemlerinde hata verir. Mevcut uygulamalar [v1'e hazırlanma](#preparing-for-v1) bölümünü incelemelidir.
+</Warning>
+
+## Format karşılaştırması
+
+| Limit                 | legacy                     | v0                         | v1                                                                                 |
+| --------------------- | -------------------------- | -------------------------- | ---------------------------------------------------------------------------------- |
+| Maksimum işlem boyutu  | 1.232 bayt                | 1.232 bayt                | **4.096 bayt**                                                                    |
+| Hesap adresleri     | ~32, boyutla sınırlı            | 64, arama tabloları aracılığıyla      | **64, satır içi** ([SIMD-0596](https://solana.com/upgrades/v1-account-limit) ile 96) |
+| Adres arama tabloları | desteklenmez              | desteklenir                  | **desteklenmez**                                                                  |
+| Kaynak limitleri       | ComputeBudget talimatları | ComputeBudget talimatları | **mesaj yapılandırması**                                                                 |
+
+Şuraya git: [Legacy](#legacy-format) · [v0](#v0-format) · [v1](#v1-format)
+
+## Legacy formatı
+
+Orijinal formattır ve hâlâ çoğu araçta varsayılandır. Hiç sürüm öneki yoktur: işlemin ilk baytı imza dizisinin compact-u16 sayısıdır, mesajın ilk baytı ise yüksek biti her zaman ayarlanmamış olan `num_required_signatures` alanıdır.
+
+### Legacy ağ (wire) düzeni
+
+| Alan              | Boyut                          | Açıklama                                      |
+| ------------------ | ----------------------------- | ------------------------------------------------ |
+| `num_signatures`   | compact-u16                   | İmza sayısı                             |
+| `signatures`       | `num_signatures` x 64 bayt   | Ed25519 imzaları                               |
+| `header`           | 3 bayt                       | MessageHeader — ilk baytta sürüm biti ayarlanmamıştır |
+| `num_account_keys` | compact-u16                   | Hesap anahtarı sayısı                           |
+| `account_keys`     | `num_account_keys` x 32 bayt | Açık anahtarlar, hepsi satır içi                          |
+| `recent_blockhash` | 32 bayt                      | Geçerlilik süresi belirleyicisi                               |
+| `num_instructions` | compact-u16                   | Talimat sayısı                           |
+| `instructions`     | değişken                      | Her talimat art arda serileştirilir         |
+
+Her değişken uzunluklu dizinin başına bir compact-u16 uzunluk değeri eklenir: 0–127 arası değerler için 1 bayt, daha büyük değerler için 2–3 bayt. Talimat başına düzen ve örnek bir boyut hesabı için [işlem ikili formatı](/developers/docs/core/transactions/transaction-structure#transaction-binary-format) sayfasına bakın.
+
+### Legacy'de hesaplar
+
+Her hesap, `account_keys` içinde tam 32 baytlık bir açık anahtar olarak yazılır ve talimatlar bu diziye 1 baytlık indeksle başvurur. İşlemde açıkça yazılmamış bir hesaba başvurmanın yolu yoktur; bu da legacy işlemi, 1.232 baytı dolmadan yaklaşık 32 hesapla sınırlar.
+
+### Legacy'de kaynak limitleri
+
+Hesaplama birimi limiti, yüklenen hesap verisi boyutu limiti, heap boyutu ve öncelik ücretinin tümü, işleme [ComputeBudget program talimatları](/developers/docs/core/fees/compute-budget) eklenerek talep edilir. Her biri bir talimat yuvasına ve 150 hesaplama birimine mal olur. Bunları atlamak güvenlidir: çalışma zamanı varsayılanlara döner; talimat başına 200.000 CU (en fazla 1,4 M ile sınırlı), 64 MiB veri boyutu limiti, 32 KiB heap ve sıfır öncelik ücreti.
+
+## V0 formatı
+
+v0, bir legacy mesajına iki şeyin eklenmiş hâlidir: `0x80` sürüm öneki baytı ve talimatlardan sonra eklenen bir `address_table_lookups` dizisi. Bunlardan önceki her şey legacy ile bayt bayt aynıdır.
+
+### V0 ağ (wire) düzeni
+
+| Alan                   | Boyut                          | Açıklama                                     |
+| ----------------------- | ----------------------------- | ----------------------------------------------- |
+| `num_signatures`        | compact-u16                   | İmza sayısı                            |
+| `signatures`            | `num_signatures` x 64 bayt   | Ed25519 imzaları                              |
+| `0x80`                  | 1 bayt                        | Sürüm öneki baytı — mesajın ilk baytı |
+| `header`                | 3 bayt                       | MessageHeader (legacy ile aynı)                  |
+| `num_account_keys`      | compact-u16                   | Statik hesap anahtarı sayısı                   |
+| `static_account_keys`   | `num_account_keys` x 32 bayt | İşlemde doğrudan yer alan anahtarlar   |
+| `recent_blockhash`      | 32 bayt                      | Geçerlilik süresi belirleyicisi                              |
+| `num_instructions`      | compact-u16                   | Talimat sayısı                          |
+| `instructions`          | değişken                      | Legacy ile aynı format                           |
+| `address_table_lookups` | compact-u16 + değişken        | ALT referansları (aşağıya bakın)                      |
+
+Her adres tablosu arama girdisi şunları içerir:
+
+| Alan              | Boyut                     | Açıklama                                 |
+| ------------------ | ------------------------ | ------------------------------------------- |
+| `account_key`      | 32 bayt                 | ALT hesabının açık anahtarı                |
+| `writable_indexes` | compact-u16 + N x 1 bayt | Yazılabilir hesaplar için ALT içindeki indeksler  |
+| `readonly_indexes` | compact-u16 + N x 1 bayt | Salt okunur hesaplar için ALT içindeki indeksler |
+
+### Adres arama tabloları
+
+ALT, 256'ya kadar açık anahtar depolayan zincir üstü bir hesaptır. Bir ALT'ye başvurarak işlem, 32 baytlık açık anahtarlar yerine 1 baytlık indekslerle ek hesaplar içerebilir; bu da hesap başına yükü önemli ölçüde azaltır.
+
+Çalışma zamanında, yürütme başlamadan önce validator tüm ALT referanslarını tam açık anahtarlara çözümler. Çözümlenen adresler statik hesap anahtarlarına eklenerek tam hesap anahtarı listesi oluşturulur. ALT ile çözümlenen hesaplar statik hesaplarla aynı sıralamayı izler: yazılabilir aramalar salt okunur aramalardan önce gelir.
+
+<Note>
+  Adres arama tabloları yalnızca hesaplara ağ üzerindeki işlemde nasıl başvurulduğunu etkiler. Yürütme sırasında çalışma zamanı tüm indeksleri tam hesap adreslerine çözümler. ALT ile çözümlenen hesaplar yalnızca yazılabilir veya salt okunur (imzalayan olmayan) olabilir; imzalayan olamazlar.
+</Note>
+
+### Adres arama tablosu oluşturma ve kullanma
+
+Bu örnek bir arama tablosu oluşturur, tabloya bir adres ekler ve tabloyu kullanarak bir v0 işlemini derleyip gönderir.
+
+<VersionedTransactionAlt />
+
+Bir arama tablosundan yalnızca imzalayan olmayan hesaplar yüklenebilir. Ücret ödeyen ve gerekli tüm imzalayanlar mesajın statik hesap listesinde kalır. Ayrıca bir adres, eklendiği slot içinde aranamaz; bu nedenle örnek, v0 mesajını derlemeden önce bir sonraki onaylanmış slot'u bekler.
+
+### V0'da kaynak limitleri
+
+Legacy ile aynıdır: ComputeBudget talimatları; atlandıklarında aynı varsayılanlar geçerlidir.
+
+## V1 formatı
+
+v1, boyut sınırını 4.096 bayta çıkarır ve mesajı bir **işlem yapılandırması** etrafında yeniden düzenler: kaynak limitleri ComputeBudget talimatlarından çıkıp mesajın kendisindeki sabit konumlu alanlara taşınır. Bu sayede ağ, talimat listesini tarayıp serileştirmeden çıkarmak yerine tek bir sabit ofset okumasıyla bir işlemi öncelik ücretine göre sıralayabilir.
+
+### V1 ağ (wire) düzeni
+
+| Alan                  | Boyut         | Açıklama                                                                        |
+| ---------------------- | ------------ | ---------------------------------------------------------------------------------- |
+| `0x81`                 | 1 bayt       | Sürüm öneki baytı — işlemin ilk baytı                            |
+| `header`               | 3 bayt      | MessageHeader (legacy ile aynı)                                                     |
+| `config_mask`          | 4 bayt      | Hangi yapılandırma değerlerinin mevcut olduğunu işaretleyen `u32` LE bit maskesi                           |
+| `recent_blockhash`     | 32 bayt     | Geçerlilik süresi belirleyicisi                                                                 |
+| `num_instructions`     | 1 bayt       | Sabit genişlikli sayı, en fazla 64                                                          |
+| `num_addresses`        | 1 bayt       | Sabit genişlikli sayı, en fazla 64 (SIMD-0596 ile 96)                                      |
+| `addresses`            | N x 32 bayt | Hesap adresleri, hepsi satır içi — arama tablosu referansı yok                         |
+| `config_values`        | 0–20 bayt   | Ayarlanan her maske biti için bir değer, bit sırasıyla (aşağıya bakın)                               |
+| `instruction_headers`  | N x 4 bayt  | Talimat başına: `program_id_index` (u8), `num_accounts` (u8), `data_len` (u16 LE) |
+| `instruction_payloads` | değişken     | Talimat başına: hesap indeksleri, ardından instruction data                            |
+| `signatures`           | N x 64 bayt | Sonda, uzunluk öneki olmadan — sayı başlıktan gelir               |
+
+Bir çözücü yazarken legacy ve v0'dan iki yapısal farkı not etmekte fayda var. Sayılar compact-u16 yerine sabit genişlikli `u8` alanlarıdır ve talimatlar, her talimatın art arda gelmesi yerine iki bloğa ayrılır: önce tüm sabit boyutlu başlıklar, ardından tüm değişken uzunluklu yükler.
+
+### V1'de hesaplar: adres arama tablosu yok
+
+v1 ALT desteğini bilerek kaldırır. 64 ham adres 2.048 bayttır ve [SIMD-0596](https://solana.com/upgrades/v1-account-limit) sonrasında izin verilen 96 adres 3.072 bayttır; ikisi de 4.096 baytlık sınırın rahatça içindedir, dolayısıyla her adres legacy'de olduğu gibi satır içidir. Uygulamanız arama tablolarına bağımlıysa v1'e geçmek, bu adreslerin satır içine alınması anlamına gelir.
+
+### V1'de kaynak limitleri: işlem yapılandırması
+
+Yapılandırma, bir `u32` bit maskesi ve ardından biti ayarlı her alan için sabit genişlikli değerlerden oluşur:
+
+| Bit(ler) | Alan                           | Genişlik | Notlar                                       |
+| ------ | ------------------------------- | ----- | ------------------------------------------- |
+| 0–1    | Öncelik ücreti                    | u64   | **Toplam lamport** — iki bit birlikte ayarlanır |
+| 2      | Hesaplama birimi limiti              | u32   |                                             |
+| 3      | Yüklenen hesap verisi boyutu limiti | u32   |                                             |
+| 4      | İstenen heap boyutu             | u32   |                                             |
+
+Bilinmeyen bitler reddedilir. Mesaj imzalandığı için tanınmayan yapılandırma alanları sessizce atlanamaz.
+
+<Warning>
+  **Öncelik ücreti toplam lamport'tur, fiyat değil**
+
+  Legacy ve v0'da öncelik ücreti `SetComputeUnitPrice` ile **hesaplama birimi başına mikro-lamport** olarak ayarlanır ve hesaplama birimi limitiyle çarpılır. v1'de ise **lamport cinsinden mutlak bir toplamdır** — çarpma yok, yuvarlama yok. CU başına aritmetiği buraya taşımayın. Toplam ücret formülü bunun dışında değişmez: `(signatures × lamports_per_signature) + priority_fee`.
+</Warning>
+
+#### V1'de ComputeBudget talimatları işlevsizdir
+
+v1 işlemi ComputeBudget talimatlarını reddetmez — yapılandırma amacıyla onları **yok sayar**. Bunlar yine de başarılı, etkisiz talimatlar olarak yürütülür; 150 hesaplama birimi ve 64 talimat yuvasından birini tüketirken bütçe üzerinde hiçbir etkisi olmaz. v1 işlemleri oluştururken bunları çıkarın ve v1 işlemlerini okurken bunları aramayı bırakın: değerler mesaj yapılandırmasında yer alır.
+
+#### Yapılandırma alanları açıkça ayarlanmalıdır
+
+Gönderenler için en önemli davranış değişikliği: legacy ve v0'ın aksine v1 işlemleri, hesaplama birimi limitini ve yüklenen hesap verisi boyutu limitini açıkça ayarlamalıdır; aksi hâlde işleminiz başarısız olur.
+
+| Ayarlanmamış alan               | legacy / v0                    | v1          | Atlanırsa belirti                                              |
+| ------------------------- | ------------------------------ | ----------- | --------------------------------------------------------------- |
+| Hesaplama birimi limiti        | Talimat başına 200 bin, en fazla 1,4 M | **0 CU**    | Bütçe yetersizliğiyle anında başarısız olur                                |
+| Yüklenen hesap verisi boyutu | 64 MiB                         | **0 bayt** | Yüklenen ilk hesapta `MaxLoadedAccountsDataSizeExceeded` |
+| Öncelik ücreti              | 0                              | 0           | —                                                               |
+| Heap boyutu                 | 32 KiB                         | 32 KiB      | —                                                               |
+
+Önerilen yaklaşım, her iki limit de en üst düzeye ayarlanmış olarak bir kez simülasyon yapmak, ardından dönen `unitsConsumed` ve `loadedAccountsDataSize` değerlerini yapılandırmaya geri yazmaktır; veri boyutunu pay bırakmak için bir sonraki 32 KiB sayfaya yukarı yuvarlayın (blok maliyet modeli 32 KiB'lik sayfalar üzerinden ücretlendirdiği için bir sonraki sayfa sınırına kadar olan pay ücretsizdir).
+
+### V1 işlemi oluşturma
+
+v1 mesajı, legacy veya v0 mesajıyla aynı işlem hattından geçirilerek oluşturulur. Fark `setTransactionMessageConfig` çağrısındadır: kaynak limitleri mesajın bir özelliğidir, dolayısıyla talimat listesi yalnızca program talimatlarını içerir.
+
+<V1TransactionsBuild />
+
+Kit ayrıca her yapılandırma alanı için ayrı bir ayarlayıcı sunar — `setTransactionMessagePriorityFeeLamports`, `setTransactionMessageComputeUnitLimit`, `setTransactionMessageLoadedAccountsDataSizeLimit` ve `setTransactionMessageHeapSize` — bunlarla alanlar tek tek ayarlanabilir.
+
+### Limitleri simülasyonla boyutlandırma
+
+Zorunlu iki limiti tahmin etmek yerine ölçün. Simülasyon, her iki limit de çalışma zamanı maksimumuna yükseltilerek çalışır; bu nedenle ölçtüğü kaynakların yetersizliğinden başarısız olamaz. Dönen değer, simüle edilen tek bir çalıştırmanın tam maliyetidir; güvenmeden önce bir pay ekleyin.
+
+<V1TransactionsEstimate />
+
+## V1'e hazırlanma
+
+v1, işlemleri yalnızca göndermeyi değil **okumayı** da değiştirir. Etkinleştirme yapmadan `getTransaction` veya `getBlock` çağıran her istemci v1 işlemlerinde hata verir:
+
+- [`getTransaction`](/developers/docs/rpc/http/gettransaction) ve [`getBlock`](/developers/docs/rpc/http/getblock) çağrılarına `maxSupportedTransactionVersion: 1` değerini verin — JSON **tamsayısı** `1`, `"1"` dizesi değil. `0` vermek, parametreyi atlamak gibi v1 işlemlerinde hata verir; dolayısıyla v0 geçişi sırasında güncellenen bir kod tabanında da bu değerin değiştirilmesi gerekir.
+- `getTransaction`, bir v1 işleminde `-32015` hatasıyla başarısız olur ve tek bir v1 işlemi, aynı hatayla **tüm** `getBlock` yanıtını başarısız kılar — kısmi sonuç yoktur.
+- [`blockSubscribe`](/developers/docs/rpc/websocket/blocksubscribe) `block: null` yayar ve ilerlemeyi durdurur; bunu boş blok olarak yorumlayan bir tüketici, ilk v1 slot'undan itibaren sessizce geride kalır.
+- `getSignaturesForAddress` işlem gövdelerini hiç incelemez, bu nedenle v1 imzaları normal şekilde listelenir.
+- Etkinleştirilmiş yanıtlar, v1 işlemleri için mesajda bir `transactionConfig` nesnesi içerir (legacy ve v0 için hiç bulunmaz). Öncelik ücretlerini veya hesaplama limitlerini ComputeBudget talimatlarını tarayarak türeten işlem hatları, her v1 işlemi için sessizce **sıfır** bildirir.
+- İşlemleri istemci tarafında çözerken ve 1.232 baytı aşan işlemlerle `sendTransaction`/`simulateTransaction` kullanırken `encoding: 'base64'` kullanın — base58 kodlaması eski boyutla sınırlı kalmaya devam eder.
+- İstemci kitaplığı desteği güncel sürümler gerektirir: `@solana/kit` 8.0+, Agave 4.2.x nesli Rust crate'leri veya web3.js v3. web3.js v1, v1 işlemlerini 1.99.0 sürümünden itibaren okuyabilir ancak oluşturamaz veya gönderemez.
+
+### V1 işlemi okuma
+
+Etkinleştirme için JSON tamsayısı `1` yeterlidir. Dönen baytları çözmek sürümü ve kaynak limitlerinin bulunduğu yapılandırmayı verir — talimat listesinde ComputeBudget talimatlarını aramak hiçbir şey bulamaz.
+
+<V1TransactionsRead />
+
+İstemci kitaplığı desteği, akış (Geyser/gRPC) sürüm algılama ve simülasyon davranışı dahil tam geçiş kılavuzu için [İşlem Formatı v1 yükseltme sayfasına](https://solana.com/upgrades/larger-transaction-sizes) bakın. TypeScript, Rust, Python ve Go ile çalıştırılabilir örnekler [solana-foundation/upgrades-examples](https://github.com/solana-foundation/upgrades-examples/tree/main/transaction-v1) deposunda yer alır.

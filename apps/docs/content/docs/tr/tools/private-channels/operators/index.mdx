@@ -1,0 +1,442 @@
+---
+title: Operatörler
+description: Docker Compose ile bir Private Channels örneği dağıtın ve işletin
+anchorAliases:
+  set-up-the-admin-ui: set-up-instance-management-tooling
+---
+
+## Private Channels Operatörü Nedir?
+
+Operatör, Solana Mainnet ile özel kanal ağı arasında köprü kuran, zincir üzerinde
+yetkilendirilmiş güvenilir bir varlıktır. Operatörler, örnek yöneticisi (instance admin)
+tarafından `AddOperator` ile tanımlanır; bu işlem zincir üzerinde bir `Operator` PDA
+oluşturur. Bu olmadan hiçbir taraf `ReleaseFunds` çağıramaz. Uygulamada operatör;
+para yatırma işlemlerini izleyen, kanal tarafı tokenları basan, para çekme işlemlerini
+tespit eden ve fonları Mainnet'e geri aktaran servisleri çalıştıran bir kuruluş veya
+ekiptir. Bir örnek çalıştırmak, kullanıcılarınıza Solana Mainnet'te görünmeyen özel ve
+yüksek hacimli transferler, yerel Solana TPS değerinin ötesinde anlık ve ücretsiz işlem
+hacmi ve RBAC ile kontrollü erişim sağlar.
+
+<Info>
+  Yeni bir örnek dağıtmak yerine mevcut bir Private Channels örneğiyle entegrasyon
+  geliştiren bir geliştiriciyseniz, bunun yerine
+  [Hızlı Başlangıç](/developers/docs/tools/private-channels/quickstart/installation) bölümüyle başlayın.
+</Info>
+
+## Başlamadan Önce
+
+<Info>
+  Bu kılavuz, solana-private-channels deposunun `c9e2240` commit'ini hedefler; bu,
+  devnet'e `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU` adresinde dağıtılan escrow
+  programının kaynağıdır. Upstream `main` dalı ilerledi: `ESCROW_INSTANCE_ID` adını
+  `COMMON_ESCROW_INSTANCE_ID` olarak değiştirdi, kalıcı delegate anahtarları ve daha
+  fazla gizli bilgi gerektiriyor, `allow_mint` işlevine argümanlar ekledi ve Sparse
+  Merkle Tree'yi zincir üzerindeki bir çekim bitmap'iyle değiştirdi. Devnet programı
+  hâlâ `c9e2240` kodunu çalıştırıyor, bu yüzden bu kılavuzu bir `c9e2240` checkout'undan
+  izleyin.
+</Info>
+
+### Ön Koşullar
+
+Docker imajlarıyla eşleşmesi için ana makinede şu sürümleri sabitleyin:
+
+- Docker Engine 26+ (macOS Apple Silicon: Settings -> Virtual Machine Options
+  bölümünde "Docker VMM" seçeneğini etkinleştirin)
+- Node.js **24** ve pnpm **10.15.1**; deponun Dockerfile ve `versions.env`
+  dosyalarının kullandığı sürümler
+- Solana CLI **3.1.13** (Agave)
+- Rust **1.91.0**
+- Devnet için bir Yellowstone gRPC uç noktası (Helius, Triton, QuickNode üzerinden
+  edinilebilir)
+
+Ağ gereksinimleri ve varsayılan port atamaları için depodaki
+[`docs/TECHNICAL_REQUIREMENTS.md`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/TECHNICAL_REQUIREMENTS.md)
+dosyasına bakın.
+
+Depoyu bu kılavuzun hedeflediği commit'te klonlayın, ardından sabitlenmiş Solana
+araç zincirini kurun ve SBF önbelleğini ısıtın:
+
+```bash
+git clone https://github.com/solana-foundation/solana-private-channels.git
+cd solana-private-channels
+git checkout c9e2240
+make install-toolchain
+```
+
+### Servisler
+
+Bir Private Channels örneği çalıştırmak, her biri Docker Compose yığınındaki özel
+konteynerler tarafından yürütülen beş sürekli sorumluluğu üstlenmek demektir:
+
+1. **Mainnet'te para yatırma işlemlerini indeksleyin** - `indexer-solana`, Yellowstone
+   gRPC üzerinden Solana Mainnet'te `Deposit` olaylarını izler; `operator-solana`
+   onaylanmış para yatırma işlemlerini alır ve kanal ağında eşdeğer token bakiyesini basar
+2. **Para çekme işlemleri için kanalı indeksleyin** - `indexer-private-channel`, kanalı
+   her saniye `WithdrawFunds` yakma olayları için sorgular ve bekleyen çekim kayıtlarını
+   veritabanına yazar
+3. **Mainnet'te fonları serbest bırakın** - `operator-private-channel` bekleyen kayıtları
+   alır ve çekimin nonce değeri için bir
+   [Sparse Merkle Tree](/developers/docs/tools/private-channels/concepts/smt)
+   dışlama kanıtıyla Escrow Program üzerinde `ReleaseFunds` çağırır
+4. **Sparse Merkle Tree'yi döndürün** - bir ağacın 65.536 nonce değeri kullanıldığında
+   `operator-private-channel` yeni bir ağaç başlatmak için `ResetSmtRoot` çağırır; her
+   nonce'u en fazla bir kez serbest bırakan zincir üzerindeki kanıt kontrolü, tekrar
+   oynatılan çekimlere karşı son savunma hattıdır
+5. **Gateway ve auth servisini çalıştırın** - gateway, tüm istemci trafiği için tek genel
+   uç noktadır; auth servisi (isteğe bağlı) `JWT_SECRET` ayarlandığında JWT/RBAC uygular
+
+Tam servis envanteri ve port atamaları için
+[Yapılandırma referansına](/developers/docs/tools/private-channels/operators/configuration) bakın.
+
+> **Güvenlik notu:** Write-node ve read-node portları yalnızca loopback
+> (`127.0.0.1`) adresine bağlıdır, ancak diğer birçok servis (gateway, auth, operatör
+> metrikleri, Grafana, Prometheus, cAdvisor) varsayılan olarak tüm ağ
+> arayüzlerinde yayımlanır. Tam port tablosu için
+> [Yapılandırma referansına](/developers/docs/tools/private-channels/operators/configuration#service-port-reference)
+> bakın ve herhangi bir genel erişime açık dağıtımdan önce bunlara güvenlik duvarı uygulayın.
+> RBAC yalnızca gateway'in kendi JSON-RPC metotlarını kapsar, diğer servisleri kapsamaz.
+
+### Erişim Kontrolü: Açık ve RBAC
+
+Varsayılan olarak gateway tüm bağlantıları kabul eder; token gerekmez. JWT tabanlı
+RBAC'yi etkinleştirmek için `JWT_SECRET` ayarlayın ve yığını `--profile auth` ile
+başlatın. `operator` rolünü sağlama ve kullanıcı cüzdanlarını kaydetme dahil tam
+yapılandırma referansı için **[Kimlik Doğrulama & Roller](/developers/docs/tools/private-channels/concepts/auth)** bölümüne bakın.
+
+Kimlik doğrulamayı etkinleştiriyorsanız, yığını başlatmadan önce bunları ortamınıza ekleyin:
+
+```bash
+JWT_SECRET=<openssl rand -hex 32>   # must match on gateway and auth service
+AUTH_PORT=8903
+```
+
+## Ortam Kurulumu
+
+`.env.devnet`, devnet'e özgü varsayılan değerler doldurulmuş hâlde depoda zaten
+izleniyor; bu varsayılanların üzerine yazacağı için `.env.example` dosyasından yeniden
+oluşturmak yerine doğrudan düzenleyin.
+
+Aşağıdaki dağıtım adımlarını izlerken kalan değerleri doldurun; bazıları yalnızca
+dağıtımın ortasında elde edilebilir. Gizli bilgiler gitignore'lanmış `.env` dosyasına,
+gizli olmayan değişkenler ise `.env.devnet` dosyasına girer.
+
+**Gizli bilgiler - bunları hemen ayarlayın:**
+
+```bash
+POSTGRES_PASSWORD=<openssl rand -hex 32>
+POSTGRES_REPLICATION_PASSWORD=<openssl rand -hex 32>
+GF_ADMIN_PASSWORD=<openssl rand -hex 16>
+```
+
+`make docker-devnet-up`, iki PostgreSQL parolası olmadan başlamayı reddeder.
+`GF_ADMIN_PASSWORD` kontrol edilmez, ancak `.env.devnet` bunu `admin` olarak ayarlar;
+bu yüzden burada geçersiz kılın.
+
+**Dağıtım sırasında elde edilen değişkenler:**
+
+```bash
+ESCROW_INSTANCE_ID=<instance address - from Step 3>
+ADMIN_PRIVATE_KEY=<operator keypair as u8 array or base58 - from Step 4>
+DEVNET_RPC_URL=https://api.devnet.solana.com
+DEVNET_YELLOWSTONE_ENDPOINT=<your Yellowstone gRPC endpoint>
+INDEXER_YELLOWSTONE_TOKEN=<your Yellowstone auth token>
+```
+
+<Warning>
+  `ADMIN_PRIVATE_KEY`, zincir dışı servislerin gerektirdiği kendi ücret ödeyen
+  imzalayıcısıdır ve 3. Adım'daki zincir üzerindeki örnek yöneticisiyle ilgisi yoktur.
+  Bu kılavuz, aşağıdaki 4. Adım'da oluşturulan **operatör** keypair'ini
+  `ADMIN_PRIVATE_KEY` içine koyar ve isteğe bağlı `OPERATOR_PRIVATE_KEY` değişkenini
+  ayarlanmamış bırakır; böylece operatör imzalayıcısı aynı anahtara geri döner.
+  3. Adım'daki protokol düzeyindeki örnek yöneticisi keypair'ini asla bu değişkenlerden
+  hiçbirine koymayın.
+</Warning>
+
+Ortam değişkenlerinin tam referansı için
+**[Yapılandırma](/developers/docs/tools/private-channels/operators/configuration)** bölümüne bakın.
+
+## Dağıtım
+
+<Steps titleSize="h3">
+
+<Step title="İmajları derleyin">
+
+```bash
+make docker-devnet-build
+```
+
+Bu işlem tüm Rust servislerini paylaşılan bir Docker imajında derler. İlk derleme
+30 dakika ile bir saat arasında sürer.
+
+</Step>
+
+<Step title="Örnek yönetim araçlarını kurun">
+
+Escrow örneğini (`CreateInstance`, `AllowMint`, `AddOperator`), depo kök dizininden
+çalıştırılan [`scripts/devnet`](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/scripts/devnet) içindeki CLI ikili dosyalarıyla oluşturur ve
+yapılandırırsınız. Bu dosyalar imzalayıcılarını keypair dosyalarından okur, bu yüzden
+önce onları oluşturun:
+
+```bash
+mkdir -p keypairs
+# Escrow admin (Instance.admin): signs create_instance, allow_mint, add_operator
+solana-keygen new -o ./keypairs/escrow-admin.json -s --no-bip39-passphrase
+# User: holds the whitelisted token, signs deposit and withdraw
+solana-keygen new -o ./keypairs/user.json -s --no-bip39-passphrase
+```
+
+İkili dosyalar, depoya dahil edilmeyen Codama ile üretilmiş escrow ve withdraw
+istemcilerine karşı derlenir. İlk `cargo run` öncesinde program bağımlılıklarını kurun
+ve istemcileri üretin:
+
+```bash
+make install
+make generate-clients
+```
+
+Betikler talimatlarını checkout ettiğiniz program kaynağından oluşturur, bu yüzden
+çağırdıkları escrow programı onunla eşleşmelidir. `c9e2240` sürümünde program,
+devnet dağıtımının kaynağından yalnızca `declare_id!` satırında (`9tgHa1` adresine
+yeniden yönlendirme) farklıdır, dolayısıyla dağıtılmış program bu commit için günceldir.
+23 Haziran 2026'dan beri yeniden dağıtılmadığını doğrulamak için:
+
+```bash
+solana program show 9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU --url devnet   # note "Last Deployed In Slot"
+solana block-time <LAST_DEPLOYED_SLOT> --url devnet
+```
+
+Program daha yeni bir commit'ten yeniden dağıtıldıysa veya program kaynağını
+değiştirirseniz, betikler ve program uyuşmaz ve `create_instance` başarısız olabilir
+(örneğin `NotEnoughAccountKeys` ile). Programları checkout'unuzdan,
+[devnet hızlı başlangıcının 0. Adımı](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/DEVNET_QUICKSTART.md#step-0-check-the-on-chain-programs-are-current-upgrade-if-stale)'nda açıklandığı gibi yeniden dağıtın.
+
+</Step>
+
+<Step title="Bir escrow örneği oluşturun">
+
+Escrow admin keypair'inin ücretler için Devnet SOL bakiyesi olduğundan emin olun
+(gerekirse [Solana Faucet](https://faucet.solana.com/) kullanın), ardından `scripts/devnet` içinden CLI
+betiğini çalıştırın; bu betik örneği oluşturur ve adresini (`escrow_instance_id`)
+yazdırır. Bu adresi `.env.devnet` içinde `ESCROW_INSTANCE_ID` olarak ayarlayın.
+
+```bash
+cargo run --bin create_instance -- \
+  https://api.devnet.solana.com \
+  ./keypairs/escrow-admin.json
+```
+
+</Step>
+
+<Step title="Bir operatör keypair'i oluşturun">
+
+```bash
+solana-keygen new -o operator-keypair.json -s --no-bip39-passphrase
+solana-keygen pubkey operator-keypair.json
+```
+
+Keypair içeriğini ortamınızda `ADMIN_PRIVATE_KEY` olarak ayarlayın. Genel anahtar bir
+ortam değişkeni değildir; aşağıdaki "Örneği yapılandırın" adımında operatör
+pubkey'i olarak doğrudan ileteceksiniz.
+
+</Step>
+
+<Step title="Ortam değişkenlerini kesinleştirin">
+
+`.env.devnet` dosyasını `ESCROW_INSTANCE_ID`, `DEVNET_RPC_URL`,
+`DEVNET_YELLOWSTONE_ENDPOINT` ve `INDEXER_YELLOWSTONE_TOKEN` ile güncelleyin. Gizli
+bilgileri (`POSTGRES_PASSWORD`, `POSTGRES_REPLICATION_PASSWORD`, `GF_ADMIN_PASSWORD`,
+`ADMIN_PRIVATE_KEY`) gitignore'lanmış `.env` dosyasına koyun.
+
+RBAC'yi etkinleştirmeye karar verdiyseniz
+([Erişim Kontrolü: Açık ve RBAC](#access-control-open-vs-rbac)), şimdi
+`JWT_SECRET` ve `AUTH_PORT` değerlerini de ekleyin.
+
+</Step>
+
+<Step title="Tüm servisleri başlatın">
+
+Kimlik doğrulama olmadan:
+
+```bash
+make docker-devnet-up
+```
+
+Kimlik doğrulama ile:
+
+```bash
+docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+```
+
+Compose, herhangi bir `--env-file` bayrağı verildiğinde otomatik `.env` yüklemesini
+devre dışı bırakır, bu yüzden sondaki `--env-file .env` gereklidir. Bu olmadan,
+(yukarıda `.env` içine koyduğunuz) `POSTGRES_PASSWORD`, `ADMIN_PRIVATE_KEY` ve
+`JWT_SECRET` boş çözümlenir ve yığın doğru şekilde başlamaz.
+
+> Örneği yapılandırmadan önce servisleri başlatın. İndeksleyici olayları gerçek
+> zamanlı olarak akıttığı için yığını önce ayağa kaldırmak, `AllowMint` ve ilk para
+> yatırma işleminizin geriye dönük doldurma (backfill) gerekmeden sırayla
+> indekslenmesini sağlar.
+
+</Step>
+
+<Step title="Örneği yapılandırın">
+
+Yığın çalışırken, `scripts/devnet` cargo ikili dosyalarını kullanarak bir token mint'ini
+izin listesine ekleyin ve operatörünüzü ekleyin.
+
+1. **Allow Mint**: desteklemek istediğiniz token mint'ini izin listesine ekleyin (örneğin
+   Devnet USDC, `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`):
+
+   ```bash
+   cargo run --bin allow_mint -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <MINT_ADDRESS>
+   ```
+
+2. **Add Operator**: "Bir operatör keypair'i oluşturun" adımındaki operatör genel
+   anahtarını kaydedin:
+
+   ```bash
+   cargo run --bin add_operator -- \
+     https://api.devnet.solana.com \
+     ./keypairs/escrow-admin.json \
+     <INSTANCE_ID> \
+     <OPERATOR_PUBKEY>
+   ```
+
+</Step>
+
+</Steps>
+
+<Warning>
+
+Bu kılavuz Solana devnet'i hedefler. Mainnet için:
+
+- Program ID'leri `declare_id!()` ile derleme sırasında gömülür: depodaki doğru
+  Mainnet ID'lerini kullandığınızı doğrulayın
+- Yellowstone gRPC uç noktaları bir Mainnet planı gerektirir; devnet uç noktaları
+  Mainnet olaylarını akıtmaz
+- Operatör cüzdanı her `ReleaseFunds` çağrısı için SOL ücreti öder, bu yüzden SOL
+  bakiyesini beklenen çekim hacminize göre belirleyin
+- Genel erişime açık herhangi bir dağıtımdan önce tüm varsayılan kimlik bilgilerini
+  (Grafana, PostgreSQL) değiştirin
+
+</Warning>
+
+## Operasyonlar
+
+### Örnek Yönetimi
+
+Escrow admin keypair'i, kurulumdan sonra örneği yönetir. `c9e2240` sürümünde
+`scripts/devnet` yalnızca yukarıdaki kurulum komutlarını ve test amaçlı `deposit` ile
+`withdraw` komutlarını içerir. Bir mint'i engelleme, bir operatörün yetkisini kaldırma
+ve yönetici rolünü devretme için CLI betiği yoktur; oluşturulan
+[escrow program istemcileriyle](https://github.com/solana-foundation/solana-private-channels/tree/c9e2240/private-channel-escrow-program/clients)
+[BlockMint](/developers/docs/tools/private-channels/instructions/block-mint),
+[RemoveOperator](/developers/docs/tools/private-channels/instructions/remove-operator)
+ve [SetNewAdmin](/developers/docs/tools/private-channels/instructions/set-new-admin)
+talimatlarını gönderin.
+`BlockMint`, mint'in `AllowedMint` hesabını kapatır. O mint'in yeni para yatırma
+işlemleri başarısız olur; aynı hesabı okuyan `ReleaseFunds` da başarısız olur: o
+mint'in çekimleri, onun için `allow_mint` komutunu yeniden çalıştırana kadar
+tamamlanamaz.
+
+### Faydalı Komutlar
+
+```bash
+# View logs (all services)
+make docker-devnet-logs
+
+# View logs (specific service)
+docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana
+
+# Stop services
+make docker-devnet-down
+
+# Stop and wipe all state (volumes)
+make docker-devnet-clean
+```
+
+### Gözlemlenebilirlik
+
+Yığın, metrikler ve konteyner izleme için Prometheus, Grafana ve cAdvisor içerir.
+Grafana `37429` portundadır ve tüm ağ arayüzlerinde yayımlanır.
+
+<Warning>
+  `.env.devnet`, Grafana yönetici parolasını (`GF_ADMIN_PASSWORD`) `admin` olarak
+  ayarlar. Yığını başlatmadan önce bunu `.env` içinde geçersiz kılın ve 37429 portunu
+  localhost dışındaki ağlara karşı güvenlik duvarıyla koruyun.
+</Warning>
+
+## Sorun Giderme
+
+### Para yatırma sonrasında kanal bakiyesi güncellenmiyor
+
+1. Mainnet para yatırma işleminin bir Mainnet explorer'da gerçekleştiğini doğrulayın
+2. `indexer-solana` servisinin çalıştığını doğrulayın:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-solana`
+3. `operator-solana` servisinin çalıştığını doğrulayın:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-solana`
+4. Yellowstone gRPC uç noktanıza erişilebildiğini ve token'ın geçerli olduğunu kontrol
+   edin (`DEVNET_YELLOWSTONE_ENDPOINT`, `INDEXER_YELLOWSTONE_TOKEN`)
+5. İndeksleyici bakiyeyi yansıtmadan önce bir kesinleşme güvenlik gecikmesi uyguladığı
+   için zincir üzerindeki onaydan sonra 30 saniyeye kadar bekleyin
+
+### Çekim Mainnet'e yansımıyor
+
+1. `indexer-private-channel` servisinin çalıştığını doğrulayın:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f indexer-private-channel`
+2. `operator-private-channel` servisinin çalıştığını doğrulayın:
+   `docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet logs -f operator-private-channel`
+3. `ADMIN_PRIVATE_KEY` içindeki operatör keypair'inin, zincir üzerinde `AddOperator` ile
+   kaydedilen anahtarla eşleştiğini doğrulayın
+4. `operator-private-channel` başlangıçta günlüklerinde `SMT root mismatch` ile
+   çıkıyorsa, veritabanından yeniden oluşturulan SMT kökü zincir üzerindeki
+   `withdrawal_transactions_root` ile eşleşmiyor demektir. Yeniden başlatmadan önce
+   deponun
+   [çekim hattı durdurma runbook'unu](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/docs/runbooks/withdrawal_pipeline_halt_runbook.md)
+   izleyin
+
+### JWT kimlik doğrulama hataları (tüm isteklerde 401)
+
+1. `JWT_SECRET` değerinin hem gateway hem de auth servisi konteynerlerinde aynı
+   olduğunu doğrulayın
+2. Yığının `--profile auth` ile başlatıldığını doğrulayın
+3. Tokenlar 24 saat sonra sona erer; yeni bir token almak için yeniden kimlik doğrulaması yapın
+
+### İlk derleme çok uzun sürüyor
+
+Beklenen bir durum. İlk `make docker-devnet-build` tüm Rust servislerini derler ve
+tipik donanımlarda 30-60 dakika sürebilir. Sonraki derlemeler Docker katman
+önbelleğini kullanır ve belirgin şekilde daha hızlıdır.
+
+## Sonraki Adımlar
+
+<Columns cols={2}>
+  <Card
+    title="Hızlı Başlangıç"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    Dağıtımınızı test edin: devnet'te para yatırın, transfer edin ve çekin.
+  </Card>
+  <Card
+    title="Yapılandırma"
+    href="/developers/docs/tools/private-channels/operators/configuration"
+  >
+    Tüm servisler için ortam değişkenlerinin tam referansı.
+  </Card>
+  <Card
+    title="Kimlik Doğrulama ve Roller"
+    href="/developers/docs/tools/private-channels/concepts/auth"
+  >
+    JWT kimlik doğrulamasını yapılandırın ve operatör rolündeki kullanıcıları tanımlayın.
+  </Card>
+  <Card
+    title="Talimatlar"
+    href="/developers/docs/tools/private-channels/instructions/create-instance"
+  >
+    Tüm zincir üzerindeki talimatların tam referansı.
+  </Card>
+</Columns>

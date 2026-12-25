@@ -1,0 +1,161 @@
+---
+title: Довідник щодо комісій
+description: Повний довідник щодо розрахунку комісій Kora.
+---
+
+_Останнє оновлення: 2025-10-31_
+
+Kora оцінює комісії за транзакції під час виконання RPC-методів `estimate_transaction_fee` та
+`sign_transaction`. Щоб оцінити комісії, Kora обчислює загальну вартість
+виконання транзакцій у Solana, включно з комісіями мережі, витратами на створення
+акаунтів та необов’язковими комісіями за обробку платежів. Цей посібник розбирає кожен
+компонент розрахунку комісії.
+
+## Формула розрахунку комісії
+
+Комісія визначається моделлю ціноутворення, налаштованою в `kora.toml`:
+
+- `PriceModel::Free` — спонсорує всі комісії за транзакції (загальна комісія = 0)
+- `PriceModel::Fixed` — стягує фіксовану суму в певному токені (незалежно
+  від комісій мережі)
+- `PriceModel::Margin` — додає відсоткову маржу до загальних комісій.
+
+Основна точка входу для оцінки загальної комісії, що використовується в `PriceModel::Margin`, —
+`FeeConfigUtil::estimate_kora_fee()` у
+[`crates/lib/src/fee/fee.rs`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/fee/fee.rs).
+Вона використовує таку узагальнену формулу:
+
+```
+Total Fee = Base Fee
+          + Account Creation Fee
+          + Kora Signature Fee
+          + Fee Payer Outflow
+          + Payment Instruction Fee
+          + Transfer Fee Amount
+          + Margin Adjustment
+```
+
+## Компоненти комісії
+
+| Компонент                   | Опис                                                                               | Метод розрахунку                                                                                                                         | Коли застосовується                                             |
+| --------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| **Базова комісія**                | Основна комісія за транзакцію в Solana, що покриває перевірку підписів та обробку транзакції    | `RpcClient.get_fee_for_message()` — використовує розрахунок комісій Solana на основі обчислювальних одиниць і пріоритетних комісій                                 | Завжди                                                   |
+| **Комісія за створення акаунта**    | Мінімальний баланс для звільнення від rent під час створення нових Associated Token Accounts (ATAs)             | `Rent::default().minimum_balance(account_size)` — обчислює rent на основі розміру даних акаунта (165–355 байтів залежно від Token Extensions) | Коли транзакція створює нові ATAs                        |
+| **Комісія за підпис Kora**      | Додаткова комісія, коли Kora підписує як платник комісії, що не є учасником транзакції                             | Фіксована: 5 000 lamports (`LAMPORTS_PER_SIGNATURE`)                                                                                           | Коли платник комісії ще не є підписантом транзакції       |
+| **Вихідні кошти платника комісії**       | Загальна сума SOL, яку платник комісії відправляє в межах транзакції (перекази, створення акаунтів тощо) | Сума: переказів System Program від платника комісії, CreateAccount, профінансованих платником комісії, виведень Nonce з рахунку платника комісії                               | Коли платник комісії виконує операції System Program        |
+| **Комісія за платіжну інструкцію** | Орієнтовна вартість пріоритетних комісій за додавання платіжної інструкції для транзакцій без gas     | Фіксована оцінка: 50 lamports (`ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION`)                                                                 | Коли платіж потрібен, але не включений у транзакцію |
+| **Комісія за переказ**            | Комісії за переказ Token2022, налаштовані для mint (наприклад, 1% від суми переказу)              | `Token2022Mint.calculate_transfer_fee(amount, epoch)` — на основі конфігурації комісії за переказ для mint                                         | Лише для переказів Token2022 на платіжну адресу Kora     |
+| **Коригування маржі**       | Націнка/коригування за моделлю ціноутворення Kora                                                    | Налаштована маржа в `validation.price` — може додавати націнку як % від загальної комісії                                                           | Коли в kora.toml указано `[validation.price]`       |
+
+## Моделі ціноутворення та вихідні кошти платника комісії
+
+Kora підтримує три моделі ціноутворення, які визначають, як користувачам
+нараховуються комісії за транзакції:
+
+### Ціноутворення з маржею (за замовчуванням)
+
+- **Формула:** `Total Fee = (Base + Outflow + Other Components) × (1 + margin)`
+- **Враховує вихідні кошти платника комісії:** Так
+- **Найкраще підходить для:** продакшн-розгортань, де комісії мають відображати реальні витрати
+  з доданою операційною маржею
+
+### Фіксоване ціноутворення
+
+- **Формула:** `Total Fee = Fixed Amount (in specified token)`
+- **Враховує вихідні кошти платника комісії:** Ні
+- **Найкраще підходить для:** спрощеного UX із передбачуваними цінами в контрольованих
+  середовищах
+
+### Безкоштовне ціноутворення
+
+- **Формула:** `Total Fee = 0`
+- **Враховує вихідні кошти платника комісії:** Ні (оператор покриває всі витрати)
+- **Найкраще підходить для:** рекламних кампаній, тестування або повністю спонсорованих застосунків
+
+---
+
+## ⚠️ Попередження щодо безпеки: моделі фіксованого/безкоштовного ціноутворення
+
+**КРИТИЧНО:** моделі фіксованого/безкоштовного ціноутворення **НЕ** включають вихідні кошти платника комісії
+у стягувану суму. Це створює значний ризик для безпеки, якщо налаштування
+виконано неправильно. Якщо політика платника комісії дозволяє перекази або інші
+операції з виведенням коштів, зловмисники можуть скористатися цим, щоб спустошити акаунт платника комісії.
+
+### Необхідні засоби безпеки
+
+Під час використання фіксованого/безкоштовного ціноутворення ви **ПОВИННІ** налаштувати обмежувальні політики
+платника комісії, щоб заблокувати ВСІ грошові операції та операції зі зміною повноважень. Kora 2.0.5
+потребує кожного ключа в кожній підсекції, яку ви додаєте (часткова підсекція не
+завантажується й видає помилку, наприклад `missing field allow_initialize`), тому в цьому блоці
+для всіх них встановлено `false`:
+
+```toml
+[validation.fee_payer_policy.system]
+allow_transfer = false              # Block SOL transfers
+allow_assign = false                # Block account ownership changes
+allow_create_account = false        # Block account creation with lamports
+allow_allocate = false              # Block space allocation
+
+[validation.fee_payer_policy.system.nonce]
+allow_initialize = false
+allow_advance = false
+allow_authorize = false
+allow_withdraw = false              # Block nonce account withdrawals
+
+[validation.fee_payer_policy.spl_token]
+allow_transfer = false              # Block SPL transfers
+allow_burn = false                  # Block SPL token burning
+allow_close_account = false         # Block SPL token account closures (returns rent)
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false               # Block unauthorized SPL token minting
+allow_initialize_mint = false
+allow_initialize_account = false    # Block account initialization
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+
+[validation.fee_payer_policy.token_2022]
+allow_transfer = false
+allow_burn = false
+allow_close_account = false
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false
+allow_initialize_mint = false
+allow_initialize_account = false
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+```
+
+### Додаткові засоби захисту
+
+1. **Увімкніть автентифікацію:** завжди вимагайте автентифікацію за API-ключем або HMAC
+   разом із фіксованим/безкоштовним ціноутворенням
+2. **Установіть низькі ліміти:** використовуйте обережні значення `max_allowed_lamports`
+3. **Відстежуйте використання:** стежте за незвичними шаблонами транзакцій із великими вихідними коштами
+4. **Розгляньте ціноутворення з маржею:** ціноутворення з маржею автоматично включає витрати на
+   вихідні кошти в комісії
+
+### Попередження валідації
+
+Валідатор конфігурації Kora попередить вас про небезпечні конфігурації:
+
+```bash
+kora --config kora.toml config validate
+```
+
+Очікувані попередження для вразливих конфігурацій:
+
+```
+⚠️  SECURITY: Fee payer policy allows System transfers (allow_transfer).
+    Risk: Users can make the fee payer transfer arbitrary SOL amounts.
+    This can drain your fee payer account.
+    Consider setting [validation.fee_payer_policy.system] allow_transfer=false to prevent abuse.
+⚠️  SECURITY: Fixed pricing with NO authentication enabled.
+    Without authentication, anyone can spam transactions at your expense.
+    Consider enabling api_key or hmac_secret in [kora.auth].
+```

@@ -1,0 +1,232 @@
+---
+title: "ERC721 на Solana: NFT без контракту"
+sidebarTitle: "ERC721: невзаємозамінні токени"
+description: "Зіставлення ERC721 з NFT на Solana: адреси mint замість ID токенів, метадані Metaplex, стандарти NFT, перекази та приклади @solana/kit."
+type: guide
+---
+
+Колекція ERC721 — це контракт, який відстежує, кому належить кожен ID токена. NFT на Solana
+— це власний набір акаунтів, що ідентифікується власною адресою, а контракту колекції
+не існує. Цей посібник зіставляє кожне поняття ERC721 з його еквівалентом на Solana.
+
+## Як працюють NFT на Solana [#how-nfts-work]
+
+В оригінальній моделі NFT на Solana NFT — це токен із supply, що дорівнює одиниці.
+[Token Program](/developers/docs/tokens) володіє mint account і token account власника,
+а акаунт метаданих додає назву, символ і URI. ID токена не існує:
+кожен NFT має власну адресу mint.
+
+Якщо ви ще не читали [посібник
+з ERC20](/developers/docs/migrate-to-solana/ethereum/standards/erc20), почніть із нього.
+Він пояснює mint account і token account, які NFT використовують повторно.
+
+| Елемент | ERC721 | Solana |
+| --- | --- | --- |
+| Ідентифікатор | Адреса контракту плюс `tokenId` | Адреса mint цього NFT |
+| Володіння | Мапінг власників у контракті | Власник token account, що містить єдину одиницю |
+| Метадані | `tokenURI()` у контракті | Акаунт метаданих з назвою, символом і URI |
+| Колекція | Контракт | NFT колекції, на який посилається кожен елемент і який верифікує authority колекції |
+| Обмеження емісії | Логіка контракту | Supply 1 з 0 знаків після коми. Акаунт master edition утримує mint authority, тому більше викарбувати не можна. |
+| Роялті | ERC2981, необов’язково для маркетплейсів | Комісія продавця (seller fee) у метаданих. Деякі стандарти обмежують перекази програмами, які її сплачують. |
+
+## Оберіть стандарт NFT [#standards]
+
+ERC721 — це один інтерфейс. На Solana є кілька стандартів NFT, і вони різняться
+підтримкою гаманців, вартістю та можливостями:
+
+<Columns cols={2}>
+<Card title="Metaplex Token Metadata" href="/developers/docs/tokens/metaplex" arrow>
+
+Mint у Token Program із supply 1, а також акаунти метаданих і edition.
+Широко підтримується гаманцями та маркетплейсами.
+
+</Card>
+<Card title="Metaplex Core" href="https://www.metaplex.com/docs/smart-contracts/core">
+
+Один акаунт на NFT із плагінами для роялті, заморожування й атрибутів.
+Карбування дешевше, бо створюється менше акаунтів.
+
+</Card>
+<Card title="Стиснуті NFT" href="https://www.metaplex.com/docs/smart-contracts/bubblegum-v2">
+
+Ончейн зберігається лише хеш кожного NFT — в акаунті дерева Меркла, яким керує
+Metaplex Bubblegum. Дані NFT надають індексатори. Підходить для колекцій із
+дуже великою кількістю елементів.
+
+</Card>
+<Card title="Token Extensions" href="/developers/docs/tokens/extensions/dynamic-metadata-nft" arrow>
+
+Mint у Token Extensions, що зберігає свої метадані безпосередньо в mint, без окремої
+програми метаданих.
+
+</Card>
+</Columns>
+
+Решта цього посібника використовує Metaplex Token Metadata — найближчий варіант до того,
+як розробники ERC721 уявляють mint і перекази. Core та стиснуті NFT використовують
+власні інструкції для тих самих операцій.
+
+## Функції ERC721 на Solana [#function-map]
+
+У Token Metadata функції ERC721 відповідають читанню акаунтів та інструкціям
+Token Program.
+
+| ERC721 | Solana | Як відповідає |
+| --- | --- | --- |
+| `name()`, `symbol()` | Поля метаданих | Прочитайте `name` і `symbol` з акаунта метаданих NFT. |
+| `tokenURI()` | `uri` метаданих | Прочитайте `uri` з акаунта метаданих. Він вказує на офчейн JSON із зображенням і атрибутами. |
+| `ownerOf()` | Власник token account | Знайдіть token account, що містить єдину одиницю NFT, і прочитайте його власника. |
+| `balanceOf()` | Запит до індексатора | Отримайте список NFT гаманця через RPC-провайдера, що підтримує Digital Asset Standard (DAS) API. |
+| `transferFrom()` | `TransferChecked` | Перекажіть 1 одиницю з 0 знаків після коми на token account отримувача. |
+| `safeTransferFrom()` | Немає еквівалента | На Solana немає зворотного виклику отримувача. Переказ надходить на token account, який уже має існувати, але ніщо не перевіряє, чи може його власник переміщувати NFT, тож перевіряйте адресу отримувача самостійно. |
+| `approve()` | Делегат | Схваліть одного делегата на token account цього NFT. |
+| `setApprovalForAll()` | Немає еквівалента | Делегування діє на рівні окремого token account. Жоден оператор не може переміщувати всі NFT гаманця. |
+
+## Карбування NFT [#mint-an-nft]
+
+Карбування токена ERC721 — це виклик функції контракту колекції. Карбування
+за допомогою Token Metadata створює акаунти NFT в одній транзакції. SDK формують
+ці інструкції за вас, а наведені кроки показують, що саме вони роблять:
+
+<Steps>
+<Step title="Створіть mint">
+
+Створіть mint account з 0 знаків після коми. Його адреса ідентифікує NFT.
+
+</Step>
+<Step title="Викарбуйте одну одиницю">
+
+Викарбуйте рівно 1 токен на token account першого власника.
+
+</Step>
+<Step title="Прикріпіть метадані">
+
+Створіть акаунт метаданих з назвою, символом і URI, що вказує на офчейн JSON.
+Задайте колекцію — це адреса mint NFT колекції. Потім authority колекції
+верифікує елемент, а застосунки довіряють лише верифікованим посиланням на колекцію.
+
+</Step>
+<Step title="Створіть master edition">
+
+Акаунт master edition перебирає mint authority, тож supply залишається
+рівним 1.
+
+</Step>
+</Steps>
+
+## Читання даних NFT [#read-nft-data]
+
+Отримайте акаунт метаданих, щоб дізнатися назву, символ і URI. Щоб знайти власника,
+знайдіть token account, що містить NFT, і прочитайте його поле `owner`. Цей
+пошук викликає `getTokenLargestAccounts`, який публічні RPC-ендпоїнти відхиляють
+із помилкою перевищення ліміту запитів, тому в прикладі використано URL RPC-провайдера:
+
+```ts
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchToken } from "@solana-program/token";
+import { fetchMetadataFromSeeds } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+const rpc = createSolanaRpc("<RPC_PROVIDER_URL>");
+const mint = address("<NFT_MINT_ADDRESS>");
+
+// name(), symbol(), and tokenURI()
+const metadata = await fetchMetadataFromSeeds(rpc, { mint });
+console.log(metadata.data.name, metadata.data.symbol, metadata.data.uri);
+
+// ownerOf(): the owner of the token account that holds the single unit
+const { value } = await rpc.getTokenLargestAccounts(mint).send();
+const [largest] = value;
+if (largest?.amount !== "1") throw new Error("No token account holds this NFT");
+const tokenAccount = await fetchToken(rpc, largest.address);
+console.log(tokenAccount.data.owner);
+```
+
+<Note>
+
+**Використовуйте індексатор для запитів про власника та колекцію**
+
+Питання на кшталт того, хто володіє NFT, які NFT є в гаманці або які NFT
+належать до колекції, охоплюють багато акаунтів. RPC-провайдери відповідають на них через
+[Digital Asset Standard API](https://www.metaplex.com/docs/dev-tools/das-api),
+який також охоплює Core і стиснуті NFT.
+
+</Note>
+
+## Переказ і схвалення [#transfer]
+
+Переказ NFT — це той самий [переказ
+токена](/developers/docs/migrate-to-solana/ethereum/standards/erc20#transfer), що й для
+взаємозамінного токена, із кількістю 1 і 0 знаків після коми. Створіть
+associated token account отримувача в тій самій транзакції, якщо його не існує.
+
+```ts
+getTransferCheckedInstruction({
+  source, // the current holder's token account
+  mint,
+  destination, // the recipient's token account
+  authority: holder,
+  amount: 1n,
+  decimals: 0,
+});
+```
+
+<Warning>
+
+**Деякі NFT не використовують звичайний переказ токена**
+
+[Programmable
+NFT](https://www.metaplex.com/docs/smart-contracts/token-metadata/pnfts) переказуються
+через програму Token Metadata, щоб діяли правила роялті. Core
+і стиснуті NFT мають власні інструкції переказу. Перевірте стандарт,
+перш ніж формувати транзакцію.
+
+</Warning>
+
+Маркетплейси в Ethereum запитують `setApprovalForAll`. Маркетплейси Solana працюють
+для кожного NFT окремо: власник схвалює PDA програми маркетплейсу як
+[делегата](/developers/docs/tokens/basics/approve-delegate) на token
+account цього NFT або переміщує NFT на escrow-акаунт, яким керує програма.
+
+## Компроміси [#tradeoffs]
+
+<Columns cols={2}>
+<Card title="ERC721: контракт на кожну колекцію">
+
+- Кожна колекція може налаштовувати логіку карбування та переказу.
+- ID токенів існують усередині одного контракту, тож події цього контракту та необов’язкові
+  функції перелічення охоплюють усю колекцію.
+- Кожна колекція — це окреме розгортання, яке потребує власної перевірки.
+- Роялті залежать від того, чи дотримується кожен маркетплейс ERC2981.
+
+</Card>
+<Card title="NFT на Solana: спільні програми, одна адреса на NFT">
+
+- Карбування — це транзакція до аудитованих програм.
+- Кожен NFT — це окремий набір акаунтів, тож для запитів про колекції потрібен індексатор.
+- Існує кілька стандартів, і гаманці та маркетплейси мають підтримувати той,
+  який ви оберете.
+- Programmable NFT і плагіни Core можуть обмежувати перекази програмами, що сплачують
+  роялті.
+
+</Card>
+</Columns>
+
+## Наступні кроки [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 на Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Дізнайтеся про mint account, token account і перекази.
+
+</Card>
+<Card title="Метадані Metaplex" href="/developers/docs/tokens/metaplex" arrow>
+
+Створіть і оновіть акаунт метаданих токена.
+
+</Card>
+<Card title="Повний посібник" href="/developers/docs/migrate-to-solana/ethereum/complete-guide">
+
+Огляньте акаунти, програми та PDA.
+
+</Card>
+</Columns>

@@ -1,0 +1,388 @@
+---
+date: 2024-04-25T00:00:00Z
+difficulty: intermediate
+title: Dynamische metadata-NFT's met Token Extensions
+description:
+  Met de metadata token extension kun je dynamische metadata, zoals level en XP, rechtstreeks opslaan in de mint van een NFT.
+tags:
+  - games
+  - anchor
+  - program
+  - web3js
+  - token extensions
+  - token 2022
+  - NFTs
+  - rust
+keywords:
+  - tutorial
+  - blockchainontwikkelaar
+  - blockchaintutorial
+  - web3-ontwikkelaar
+  - anchor
+  - games
+  - voorbeeld
+  - NFT's
+  - metadata
+  - token extensions
+  - token 2022
+anchorAliases:
+  quickstart-example: run-the-example
+  anchor-program: build-and-test-the-program
+  run-this-example-locally: build-and-test-the-program
+---
+
+Met het [Token Extension program](/developers/docs/tokens/extensions) kun je NFT's
+en digitale assets maken met behulp van de metadata-extensies. Samen ([metadata pointer en token metadata](/developers/docs/tokens/extensions/metadata)) stellen
+deze extensies je in staat om alle gewenste metadata native onchain te zetten. Dit alles binnen een aanpasbare
+key-value-gegevensopslag direct op het mint account van het token, wat kosten en
+complexiteit verlaagt.
+
+Dit is vooral geweldig voor [web3-games](https://solana.com/solutions/games-tooling), omdat
+we nu deze "extra metadatavelden" kunnen hebben in een onchain key-value-opslag,
+waardoor games unieke status kunnen opslaan en raadplegen in de NFT zelf (zoals
+voor de stats of de inventaris van een gamepersonage).
+
+## Het onchain programma bouwen
+
+In deze ontwikkelaarsgids laten we zien hoe je deze op Token Extension
+gebaseerde NFT's en aangepaste metadata bouwt met een
+[Anchor-programma](https://www.anchor-lang.com/docs). Dit programma slaat het
+level en de verzamelde resources van een gamespeler op in een NFT.
+
+Deze NFT wordt door het Anchor-programma aangemaakt, waardoor het heel eenvoudig is om te minten vanuit
+de JavaScript-client. Elke NFT heeft een basisstructuur die wordt geleverd via de
+Token Metadata-interface:
+
+- standaard onchain velden - `name`, `symbol` en `uri`
+  - de `uri` is een link naar een offchain json-bestand dat de offchain
+    metadata van de NFT bevat
+- daarnaast hebben we ook aangepaste "extra velden" die we zelf definiëren
+
+Al deze velden worden opgeslagen met de metadata-extensie, die wijst naar
+het mint account van de NFT, waardoor ze toegankelijk zijn voor iedereen en elk programma.
+
+<Note>
+
+**Video en broncode**
+
+Je vindt een videowalkthrough van dit voorbeeld op het YouTube-kanaal van de Solana Foundation:
+
+- [Videowalkthrough](https://www.youtube.com/watch?v=n-ym1utpzhk)
+- [Volledige broncode](https://github.com/solana-foundation/program-examples/tree/main/tokens/token-2022/nft-meta-data-pointer/anchor)
+
+</Note>
+
+### Andere toepassingen binnen games
+
+Dit soort NFT's met aanpasbare onchain metadata biedt veel interessante
+mogelijkheden voor gameontwikkelaars. Zeker omdat deze metadata
+rechtstreeks kan worden gebruikt of beheerd door een
+[onchain programma](/developers/docs/core/programs).
+
+Enkele van deze gamegerelateerde toepassingen zijn:
+
+- het level en de XP van de speler opslaan
+- het huidige wapen en de huidige bepantsering
+- de huidige quest
+- en meer.
+
+## De NFT minten
+
+Om de NFT aan te maken voert het programma de volgende stappen uit:
+
+1. Een mint account aanmaken
+2. Het mint account initialiseren
+3. Een metadata pointer-account aanmaken
+4. Het metadata pointer-account initialiseren
+5. Het metadata-account aanmaken
+6. Het metadata-account initialiseren
+7. Het associated token account aanmaken
+8. Het token minten naar het associated token account
+9. De mint authority verwijderen (instellen op `None`) zodat er geen tokens meer kunnen worden gemint
+
+### Rust-programmacode
+
+Hier is de Rust-code waarmee de NFT wordt gemint met het Token Extension program:
+
+```rust Program
+// calculate the space need for the mint account with the desired extensions
+let space = ExtensionType::try_calculate_account_len::<Mint>(
+    &[ExtensionType::MetadataPointer])
+    .unwrap();
+
+// This is the space required for the metadata account.
+// We put the metadata into the mint account at the end so we
+// don't need to create and additional account.
+// Then the metadata pointer points back to the mint account.
+// Using this technique, only one account is needed for both the mint
+// information and the metadata.
+
+let meta_data_space = 250;
+
+let lamports_required = (Rent::get()?).minimum_balance(space + meta_data_space);
+
+msg!(
+    "Create Mint and metadata account size and cost: {} lamports: {}",
+    space as u64,
+    lamports_required
+);
+
+system_program::create_account(
+    CpiContext::new(
+        ctx.accounts.token_program.key(),
+        system_program::CreateAccount {
+            from: ctx.accounts.signer.to_account_info(),
+            to: ctx.accounts.mint.to_account_info(),
+        },
+    ),
+    lamports_required,
+    space as u64,
+    &ctx.accounts.token_program.key(),
+)?;
+
+// Assign the mint to the token program
+system_program::assign(
+    CpiContext::new(
+        ctx.accounts.token_program.key(),
+        system_program::Assign {
+            account_to_assign: ctx.accounts.mint.to_account_info(),
+        },
+    ),
+    &token_2022::ID,
+)?;
+
+// Initialize the metadata pointer (Need to do this before initializing the mint)
+let init_meta_data_pointer_ix =
+spl_token_2022::extension::metadata_pointer::instruction::initialize(
+    &Token2022::id(),
+    &ctx.accounts.mint.key(),
+    Some(ctx.accounts.nft_authority.key()),
+    Some(ctx.accounts.mint.key()),
+)
+.unwrap();
+
+invoke(
+    &init_meta_data_pointer_ix,
+    &[
+        ctx.accounts.mint.to_account_info(),
+        ctx.accounts.nft_authority.to_account_info()
+    ],
+)?;
+
+// Initialize the mint cpi
+let mint_cpi_ix = CpiContext::new(
+    ctx.accounts.token_program.key(),
+    token_2022::InitializeMint2 {
+        mint: ctx.accounts.mint.to_account_info(),
+    },
+);
+
+token_2022::initialize_mint2(
+    mint_cpi_ix,
+    0,
+    &ctx.accounts.nft_authority.key(),
+    None).unwrap();
+
+// We use a PDA as a mint authority for the metadata account because
+// we want to be able to update the NFT from the program.
+let seeds = b"nft_authority";
+let bump = ctx.bumps.nft_authority;
+let signer: &[&[&[u8]]] = &[&[seeds, &[bump]]];
+
+msg!("Init metadata {0}", ctx.accounts.nft_authority.to_account_info().key);
+
+// Init the metadata account
+let init_token_meta_data_ix =
+&spl_token_metadata_interface::instruction::initialize(
+    &spl_token_2022::id(),
+    ctx.accounts.mint.key,
+    ctx.accounts.nft_authority.to_account_info().key,
+    ctx.accounts.mint.key,
+    ctx.accounts.nft_authority.to_account_info().key,
+    "Beaver".to_string(),
+    "BVA".to_string(),
+    "https://arweave.net/MHK3Iopy0GgvDoM7LkkiAdg7pQqExuuWvedApCnzfj0".to_string(),
+);
+
+invoke_signed(
+    init_token_meta_data_ix,
+    &[ctx.accounts.mint.to_account_info().clone(), ctx.accounts.nft_authority.to_account_info().clone()],
+    signer,
+)?;
+
+// Update the metadata account with an additional metadata field in this case the player level
+invoke_signed(
+    &spl_token_metadata_interface::instruction::update_field(
+        &spl_token_2022::id(),
+        ctx.accounts.mint.key,
+        ctx.accounts.nft_authority.to_account_info().key,
+        spl_token_metadata_interface::state::Field::Key("level".to_string()),
+        "1".to_string(),
+    ),
+    &[
+        ctx.accounts.mint.to_account_info().clone(),
+        ctx.accounts.nft_authority.to_account_info().clone(),
+    ],
+    signer
+)?;
+
+// Create the associated token account
+associated_token::create(
+    CpiContext::new(
+    ctx.accounts.associated_token_program.key(),
+    associated_token::Create {
+        payer: ctx.accounts.signer.to_account_info(),
+        associated_token: ctx.accounts.token_account.to_account_info(),
+        authority: ctx.accounts.signer.to_account_info(),
+        mint: ctx.accounts.mint.to_account_info(),
+        system_program: ctx.accounts.system_program.to_account_info(),
+        token_program: ctx.accounts.token_program.to_account_info(),
+    },
+))?;
+
+// Mint one token to the associated token account of the player
+token_2022::mint_to(
+    CpiContext::new_with_signer(
+        ctx.accounts.token_program.key(),
+        token_2022::MintTo {
+            mint: ctx.accounts.mint.to_account_info(),
+            to: ctx.accounts.token_account.to_account_info(),
+            authority: ctx.accounts.nft_authority.to_account_info(),
+        },
+        signer
+    ),
+    1,
+)?;
+
+// Remove the mint authority (set it to None) so no more tokens can be minted
+token_2022::set_authority(
+    CpiContext::new_with_signer(
+        ctx.accounts.token_program.key(),
+        token_2022::SetAuthority {
+            current_authority: ctx.accounts.nft_authority.to_account_info(),
+            account_or_mint: ctx.accounts.mint.to_account_info(),
+        },
+        signer
+    ),
+    AuthorityType::MintTokens,
+    None,
+)?;
+```
+
+### JavaScript-clientcode
+
+Het minten van een NFT vanuit de client is heel eenvoudig:
+
+```js Client
+const nftAuthority = PublicKey.findProgramAddressSync(
+  [Buffer.from("nft_authority")],
+  program.programId
+);
+
+const mint = new Keypair();
+
+const destinationTokenAccount = getAssociatedTokenAddressSync(
+  mint.publicKey,
+  publicKey,
+  false,
+  TOKEN_2022_PROGRAM_ID
+);
+
+const transaction = await program.methods
+  .mintNft()
+  .accounts({
+    signer: publicKey,
+    systemProgram: SystemProgram.programId,
+    tokenProgram: TOKEN_2022_PROGRAM_ID,
+    tokenAccount: destinationTokenAccount,
+    mint: mint.publicKey,
+    rent: web3.SYSVAR_RENT_PUBKEY,
+    associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+    nftAuthority: nftAuthority[0]
+  })
+  .signers([mint])
+  .transaction();
+
+console.log("transaction", transaction);
+
+const txSig = await sendTransaction(transaction, connection, {
+  signers: [mint],
+  skipPreflight: true
+});
+
+console.log(`https://explorer.solana.com/tx/${txSig}?cluster=devnet`);
+```
+
+## Het voorbeeld uitvoeren
+
+De bovenstaande code is afgeleid van het voorbeeld
+[`nft-meta-data-pointer`](https://github.com/solana-foundation/program-examples/tree/main/tokens/token-2022/nft-meta-data-pointer/anchor)
+in de repository met Solana-programmavoorbeelden: een Anchor-programma met een
+LiteSVM-test die de NFT mint en de metadata controleert. Het voorbeeld heeft geen web-
+client; het JavaScript-fragment hierboven laat zien hoe een client `mint_nft` aanroept.
+
+### Je lokale omgeving instellen
+
+Om dit voorbeeld lokaal uit te voeren, moet je ervoor zorgen dat je
+[je lokale omgeving hebt ingesteld](/developers/docs/quickstart) voor Solana-ontwikkeling,
+inclusief het installeren en configureren van de Anchor CLI. Als je dat nog niet hebt gedaan, kun je
+de eerder gelinkte installatiegids volgen.
+
+### Het programma bouwen en testen
+
+Kloon de repository en bouw en test vervolgens het voorbeeld:
+
+```shell
+git clone https://github.com/solana-foundation/program-examples.git
+cd program-examples/tokens/token-2022/nft-meta-data-pointer/anchor
+cp ../../../../Cargo.lock .
+anchor build
+cargo test
+```
+
+- De `Anchor.toml` van het voorbeeld legt Anchor 1.2.1 en Solana CLI 4.3.2 vast. Als je
+  Anchor hebt geïnstalleerd met AVM, zoals de installer het instelt, installeert de eerste
+  `anchor build` die versies en gebruikt ze voor dit project.
+- Het voorbeeld heeft geen eigen `Cargo.lock`, dus kopieer die van de repository. Zonder
+  dit lost Cargo nieuwere Agave-crates op die een nieuwere Rust nodig hebben dan de
+  toolchain van de repository (Rust 1.97, ingesteld in `rust-toolchain.toml`), en de IDL-
+  build mislukt met `rustc 1.97.1 is not supported by the following packages`.
+- `cargo test` voert de LiteSVM-test in `tests/test_mint_nft.rs` uit tegen het
+  gebouwde programma, dus er is geen draaiende validator nodig. (`anchor test` deployt eerst
+  naar een lokale validator.)
+
+De test slaagt met:
+
+```shell
+test mint_nft ... ok
+```
+
+### Projectstructuur
+
+Het startpunt staat in het bestand lib.rs. Hier definiëren we de program-id en de
+instructies. De instructies worden gedefinieerd in de map instructions. De state
+wordt gedefinieerd in de map state.
+
+De aanroepen komen dus binnen in het bestand lib.rs en worden vervolgens doorgestuurd naar de
+instructies. De instructies roepen vervolgens de state aan om de gegevens op te halen en bij te werken.
+
+Je vindt de mint NFT-instructie in de map instructions.
+
+```shell
+programs/extension_nft
+├── src
+│   ├── instructions
+│   │   ├── chop_tree.rs
+│   │   ├── init_player.rs
+│   │   ├── mint_nft.rs
+│   │   └── mod.rs
+│   ├── state
+│   │   ├── game_data.rs
+│   │   ├── mod.rs
+│   │   └── player_data.rs
+│   ├── constants.rs
+│   ├── errors.rs
+│   └── lib.rs
+└── tests
+    └── test_mint_nft.rs
+```

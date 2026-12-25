@@ -38,8 +38,8 @@ export async function generateMetadata({
     path: "/miami",
     title: t("miami.title"),
     description: t("miami.description"),
-    siteTitle: t("site.title"),
-    siteDescription: t("site.description"),
+    siteTitle: t("series.title"),
+    siteDescription: t("series.description"),
     keywords: [
       "Solana Accelerate Miami",
       "Miami blockchain conference",
@@ -76,9 +76,8 @@ export default async function MiamiPage({ params }: PageProps) {
         translationPrefix={accelerateEvents.miami.navigationTranslations}
         logoImage={accelerateEvents.miami.logoImage}
         logoAlt={accelerateEvents.miami.logoAlt}
-        homePath={accelerateEvents.miami.homePath}
-        agendaPath={accelerateEvents.miami.agendaPath}
-        showSpeakersNav={false}
+        currentEvent={accelerateEvents.miami.navKey}
+        trailMask="/images/miami-symbols.svg"
         showCta={false}
         videoId="T6x_TIoZWPY"
         backgroundContent={<MiamiHeroSymbols />}

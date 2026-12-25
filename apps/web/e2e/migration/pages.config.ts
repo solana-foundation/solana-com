@@ -17,7 +17,6 @@ export const PAGES_TO_COMPARE: PageConfig[] = [
     name: "Token Extensions",
     category: "solutions",
   },
-  { route: "/solutions/actions", name: "Actions", category: "solutions" },
   {
     route: "/solutions/solana-permissioned-environments",
     name: "Solana Permissioned Environments",
@@ -98,66 +97,6 @@ export const PAGES_TO_COMPARE: PageConfig[] = [
   {
     route: "/developers/payments",
     name: "Developers - Payments",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/ethereum",
-    name: "EVM to SVM Index",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/accounts",
-    name: "EVM to SVM - Accounts",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/client-differences",
-    name: "EVM to SVM - Client Differences",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/complete-guide",
-    name: "EVM to SVM - Complete Guide",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/consensus",
-    name: "EVM to SVM - Consensus",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/eip2612",
-    name: "EVM to SVM - EIP2612",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc20",
-    name: "EVM to SVM - ERC20",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc3643",
-    name: "EVM to SVM - ERC3643",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc4337",
-    name: "EVM to SVM - ERC4337",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc4626",
-    name: "EVM to SVM - ERC4626",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/erc721",
-    name: "EVM to SVM - ERC721",
-    category: "developers",
-  },
-  {
-    route: "/developers/migrate-to-solana/smart-contracts",
-    name: "EVM to SVM - Smart Contracts",
     category: "developers",
   },
 

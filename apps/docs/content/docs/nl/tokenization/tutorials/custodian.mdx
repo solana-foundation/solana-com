@@ -1,0 +1,253 @@
+---
+title: Een gated token aanhouden als custodian
+sidebarTitle: "Aanhouden als custodian"
+description:
+  "Neem de kant van de custodian bij een gated token: leid het custody-adres af, laat het op de allowlist zetten, ontvang het asset, observeer een freeze en reconcilieer op een vastgesteld commitment-niveau."
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+related:
+  - /developers/docs/tokenization/custody/custody-integration
+  - /developers/docs/tokenization/tutorials/issuing/operate-the-token
+  - /developers/docs/defi/exchange
+"og:title": Custodian Integration Tutorial for Gated Tokens on Solana
+"twitter:title": Custodian Integration Tutorial for Gated Tokens on Solana
+---
+
+import DeriveAta from "/snippets/examples/paths/assets/gated-token/derive-ata.mdx";
+import DisplayThawed from "/snippets/examples/paths/assets/gated-token/display-thawed.mdx";
+import ReadThawed from "/snippets/examples/paths/assets/gated-token/read-thawed.mdx";
+import DisplayFrozen from "/snippets/examples/paths/assets/gated-token/display-frozen.mdx";
+import ReadFrozen from "/snippets/examples/paths/assets/gated-token/read-frozen.mdx";
+import FinalizedConfig from "/snippets/examples/paths/assets/gated-token/finalized-config.mdx";
+import DisplayFinalized from "/snippets/examples/paths/assets/gated-token/display-finalized.mdx";
+import ReadFinalized from "/snippets/examples/paths/assets/gated-token/read-finalized.mdx";
+import SolanaAccount from "/snippets/examples/paths/assets/gated-token/solana-account.mdx";
+import PositionListing from "/snippets/examples/paths/assets/gated-token/position-listing.mdx";
+
+De [issuing-tutorial](/developers/docs/tokenization/tutorials/issuing) bouwt
+een gated token op vanuit het perspectief van de issuer. Deze tutorial neemt de kant van de custodian, waarbij
+een custodysysteem het asset voor een klant aanhoudt en moet omgaan met wat de issuer
+doet met zijn controls. Hij gaat verder met de mint uit
+[de houders afschermen](/developers/docs/tokenization/tutorials/issuing/gate-the-holders),
+dus `$MINT` en `$LIST` moeten al geëxporteerd zijn, op hetzelfde netwerk.
+
+<Info>
+**Stappen aan de kant van de custodian en de issuer**
+
+De stappen aan de kant van de custodian lezen het custody-account uit met `spl-token`, dat
+onderdeel is van de Solana CLI-installatie. Om het ook vanuit code uit te lezen, gebruik je de
+scripts `derive-ata` en `read-account` in het Kit-, Web3.js v3- of Rust-project
+uit de issuing-tutorial. De `spl-token`-commando's gebruiken `$RPC_URL` als die
+is ingesteld, en anders devnet. De stappen aan de kant van de issuer voeren de scripts van de issuing-tutorial
+uit en zijn gemarkeerd waar ze voorkomen: in een echte integratie voert een andere partij ze
+uit.
+</Info>
+
+<Steps titleSize="h2">
+
+<Step title="Het custody-adres aanmaken">
+
+Een custodian houdt het asset aan op een adres dat hij zelf beheert. Hier vervangt een sleutelbestand
+wat jouw key-management-backend ook produceert; zie
+[een backend kiezen](/developers/docs/tools/keychain/choosing-a-backend) voor
+wat dat in productie is. De custodian ondertekent in deze tutorial niets, dus hij
+heeft geen SOL nodig.
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-custodian.json
+export CUSTODIAN=$(solana-keygen pubkey ~/.config/solana/demo-custodian.json)
+```
+
+</Step>
+
+<Step title="Het adres van het token account afleiden voordat het bestaat">
+
+Het asset staat niet op je wallet-adres. Het staat in een associated token
+account dat is afgeleid van die wallet en de mint. Er zijn twee adressen in het spel:
+
+- De **wallet** is wat de issuer op de allowlist zet. Dat is de
+  onboardingbeslissing.
+- Het **associated token account** bevat het saldo, is wat de issuer
+  bevriest en is wat jouw reconciliatie uitleest.
+
+Het associated token-adres is deterministisch, dus je kunt het berekenen voordat
+het account bestaat en monitoring en reconciliatie opzetten vóór de eerste
+overdracht. Sla het script op als `derive-ata.ts` (in Rust: `src/bin/derive-ata.rs`)
+en voer het uit met `$CUSTODIAN`.
+
+<DeriveAta />
+
+Exporteer het `Associated token address` dat wordt afgedrukt als `CUSTODY_ATA`; de uitleesacties
+hieronder gebruiken het:
+
+```bash Terminal
+export CUSTODY_ATA=<the associated token address>
+```
+
+Als je platform wallets roteert per klant of per storting, moet elke wallet op de allowlist worden gezet voordat hij
+kan ontvangen (zie
+[custody-integratie](/developers/docs/tokenization/custody/custody-integration)).
+
+</Step>
+
+<Step title="Het adres op de allowlist krijgen">
+
+Kant van de issuer. Jij levert het wallet-adres aan, niet het token account, en de
+issuer legt de onboardingbeslissing vast met `allowlist-add`:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx allowlist-add.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin allowlist-add -- $CUSTODIAN
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Het asset ontvangen">
+
+Weer de kant van de issuer: een mint van 500 naar het custody-adres. Het token account wordt
+aangemaakt en gedeblokkeerd in dezelfde transactie, omdat de wallet op de lijst staat.
+
+<CodeGroup>
+```bash TypeScript
+npx tsx mint.ts $CUSTODIAN 500
+```
+
+```bash Rust
+cargo run --release --bin mint -- $CUSTODIAN 500
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Bevestigen wat je aanhoudt">
+
+Terug aan de kant van de custodian. Lees het token account rechtstreeks uit met `spl-token`:
+
+<DisplayThawed />
+
+Om het vanuit code uit te lezen, gebruik je het script `read-account` uit
+[het token beheren](/developers/docs/tokenization/tutorials/issuing/operate-the-token#offboard-a-holder),
+uitgevoerd met `$CUSTODY_ATA`:
+
+<ReadThawed />
+
+Lees twee velden. **Balance** is de positie. `spl-token` past de zes decimalen
+van de mint toe en toont `Balance: 500`; de scripts tonen het ruwe bedrag in basis-
+eenheden, `500000000`. **State** is het veld waar een custodysysteem mee moet omgaan:
+`Initialized` betekent dat het account is gedeblokkeerd en bruikbaar is, en `Frozen` betekent dat het dat
+niet is. Als een custodysysteem dit veld niet toont, kan een mislukte opname niet
+worden verklaard vanuit de accountstatus.
+
+De uitvoer van `spl-token display` waarschuwt ook dat de mint een permanente
+delegate heeft, die het saldo op elk moment uit het account kan verplaatsen. Een
+custodian heeft die informatie nodig van de issuer, en een categorie voor dergelijke verplaatsingen
+in zijn reconciliatie.
+
+</Step>
+
+<Step title="Een freeze observeren">
+
+De issuer kan een account dat jij aanhoudt bevriezen zonder jouw tussenkomst, dus
+detectie moet komen van het monitoren van het account in plaats van van een mislukte
+opname. Kant van de issuer:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx freeze.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin freeze -- $CUSTODIAN
+```
+</CodeGroup>
+
+Lees het account nu opnieuw uit:
+
+<DisplayFrozen />
+
+Voer vanuit code `read-account` opnieuw uit met `$CUSTODY_ATA`:
+
+<ReadFrozen />
+
+**State** is nu `Frozen`. Het saldo is ongewijzigd: de assets staan er nog,
+maar kunnen niet worden verplaatst. Rapporteer een bevroren positie als niet beschikbaar, niet als nul.
+
+Vraag de issuer om het te herstellen voordat je verdergaat:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx thaw.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin thaw -- $CUSTODIAN
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Reconciliëren op een vastgesteld commitment-niveau">
+
+Reconciliatie met een boekhoudkundig register vereist een gedefinieerd tijdstip, niet
+"nu". `spl-token` heeft geen `--commitment`-vlag: het leest op het commitment dat is ingesteld
+in de Solana CLI-config, standaard `confirmed`. Voor een `finalized`-uitlezing houd je
+een apart configbestand aan en geef je dat mee met `-C`.
+
+Het configbestand vervangt je instellingen in plaats van er iets aan toe te voegen, dus het moet
+zowel het cluster als het commitment benoemen. Zonder `json_rpc_url` gaat de uitlezing
+naar mainnet, waar `$CUSTODY_ATA` niet bestaat. Het onderstaande commando
+schrijft `$RPC_URL` erin als die is ingesteld, en anders devnet.
+
+<FinalizedConfig />
+
+Lees het account vervolgens uit met die config:
+
+<DisplayFinalized />
+
+De scripts nemen het commitment-niveau als tweede argument, dus voer vanuit code
+`read-account` uit met `$CUSTODY_ATA finalized`:
+
+<ReadFinalized />
+
+Gebruik voor een reconciliatietaak een apart configbestand, niet `solana config set --commitment finalized`,
+zodat andere commando's hun eigen commitment behouden.
+
+`solana account` geeft het ruwe account terug: de lamports, het owner-programma en
+de databytes, base64-gecodeerd, met het saldo in de data:
+
+<SolanaAccount />
+
+Voor een lijst met posities over de holdings van een klant:
+
+<PositionListing />
+
+Gebruik `finalized` voor alles wat een boekhoudkundig register voedt; zie
+[settlement en finality](/developers/docs/defi/finality) voor waarom de andere
+niveaus daar niet geschikt zijn.
+
+</Step>
+
+</Steps>
+
+## Vereisten voor productie-integratie
+
+Alles hierboven is een uitlezing of een enkele transactie. Een productie-integratie
+heeft ook continue detectie nodig: abonneer je op de accounts die je aanhoudt en op de
+mint, waar een pauze wordt vastgelegd, zodat een freeze, een pauze of een overdracht door de permanente delegate
+een melding geeft voordat een klantinstructie erop vastloopt.
+[Custody-integratie](/developers/docs/tokenization/custody/custody-integration)
+somt op wat de systemen van een custodian moeten ondersteunen.
+
+## Volgende stappen
+
+- [Een vault voorbereiden voor een gated token](/developers/docs/tokenization/tutorials/vault):
+  de kant van de assetmanager van hetzelfde token
+- [Custody-integratie](/developers/docs/tokenization/custody/custody-integration):
+  wat een custodian moet ondersteunen om een gated asset aan te houden

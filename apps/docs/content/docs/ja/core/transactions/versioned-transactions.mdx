@@ -1,0 +1,215 @@
+---
+title: バージョン付きトランザクション
+sidebarTitle: "バージョン付きトランザクション"
+description:
+  Solanaのlegacy、v0、v1のトランザクション形式について、Address Lookup Table(ALT)、バージョン検出、v1トランザクション設定、リソース制限を含めて解説します。
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/accounts/account-types
+---
+
+import VersionedTransactionAlt from "/snippets/examples/cookbook/transactions/versioned-transaction-alt/versioned-transaction-alt.mdx";
+import V1TransactionsBuild from "/snippets/examples/cookbook/transactions/v1-transactions/build.mdx";
+import V1TransactionsEstimate from "/snippets/examples/cookbook/transactions/v1-transactions/estimate.mdx";
+import V1TransactionsRead from "/snippets/examples/cookbook/transactions/v1-transactions/read.mdx";
+
+<Info>
+  **概要**
+
+  Solanaには、legacy、v0、v1の3つのトランザクション形式があります。**v0**ではAddress Lookup Table(ALT)が追加され、1バイトのインデックスでアカウントを参照できます。**v1**ではサイズ上限が4,096バイトに引き上げられ、リソース制限がメッセージ自体に組み込まれ、ALTは廃止されます。
+</Info>
+
+Solanaは、**legacy**、**v0**、**v1**の3つのトランザクション形式をサポートしています。以下では、それぞれについて、ワイヤ上でのバイト配置、アカウントの参照方法、リソース制限の取得元という3つの観点から説明します。
+
+<Warning>
+  **v1のアクティベーション状況**
+
+  [v1形式](https://solana.com/upgrades/larger-transaction-sizes)は、メインネット、devnet、testnetで有効です。トランザクションの読み取りには破壊的変更があり、オプトインしていないクライアントはv1トランザクションの処理に失敗します。既存のアプリは[v1への準備](#preparing-for-v1)を確認してください。
+</Warning>
+
+## 形式の比較
+
+| 制限                 | legacy                     | v0                         | v1                                                                                 |
+| --------------------- | -------------------------- | -------------------------- | ---------------------------------------------------------------------------------- |
+| トランザクションの最大サイズ  | 1,232バイト                | 1,232バイト                | **4,096バイト**                                                                    |
+| アカウントアドレス     | 約32(サイズ制約あり)            | 64(lookup table経由)      | **64(インライン)**([SIMD-0596](https://solana.com/upgrades/v1-account-limit)適用で96) |
+| Address lookup table | 非対応              | 対応                  | **非対応**                                                                  |
+| リソース制限       | ComputeBudget instructions | ComputeBudget instructions | **メッセージ設定**                                                                 |
+
+ジャンプ:[Legacy](#legacy-format) · [v0](#v0-format) · [v1](#v1-format)
+
+## Legacy形式
+
+最初に導入された形式で、現在もほとんどのツールでデフォルトです。バージョンプレフィックスはまったくありません。トランザクションの先頭バイトは署名配列のcompact-u16形式の件数で、メッセージの先頭バイトは`num_required_signatures`であり、その最上位ビットは常に未設定です。
+
+### Legacyのワイヤレイアウト
+
+| フィールド              | サイズ                          | 説明                                      |
+| ------------------ | ----------------------------- | ------------------------------------------------ |
+| `num_signatures`   | compact-u16                   | 署名の数                             |
+| `signatures`       | `num_signatures` × 64バイト   | Ed25519署名                               |
+| `header`           | 3バイト                       | MessageHeader — 先頭バイトのバージョンビットは未設定 |
+| `num_account_keys` | compact-u16                   | アカウントキーの数                           |
+| `account_keys`     | `num_account_keys` × 32バイト | 公開鍵(すべてインライン)                          |
+| `recent_blockhash` | 32バイト                      | 有効期間の指定子                               |
+| `num_instructions` | compact-u16                   | instructionsの数                           |
+| `instructions`     | 可変                      | 各instructionを連続してシリアライズ         |
+
+すべての可変長配列には、compact-u16形式の長さが先頭に付きます。値が0〜127の場合は1バイト、それより大きい値では2〜3バイトです。instructionごとのレイアウトとサイズ計算の実例については、[トランザクションのバイナリ形式](/developers/docs/core/transactions/transaction-structure#transaction-binary-format)を参照してください。
+
+### Legacyでのアカウント
+
+すべてのアカウントは、32バイトの完全な公開鍵として`account_keys`に書き込まれ、instructionsはその配列への1バイトのインデックスでアカウントを参照します。トランザクション内に明記されていないアカウントを参照する方法はなく、そのためlegacyトランザクションは1,232バイトを使い切るまでの約32アカウントが上限になります。
+
+### Legacyでのリソース制限
+
+コンピュートユニット上限、ロードされるアカウントデータサイズ上限、ヒープサイズ、優先手数料は、いずれもトランザクションに[ComputeBudgetプログラムのinstructions](/developers/docs/core/fees/compute-budget)を含めることで要求します。それぞれがinstructionスロットを1つと150 CUを消費します。省略しても問題ありません。その場合、ランタイムはデフォルト値(instructionあたり200,000 CU(上限1.4M)、データサイズ上限64 MiB、ヒープ32 KiB、優先手数料ゼロ)を適用します。
+
+## V0形式
+
+v0は、legacyメッセージに2つの要素を加えたものです。`0x80`のバージョンプレフィックスバイトと、instructionsの後ろに付加される`address_table_lookups`配列です。それ以前の部分はlegacyとバイト単位で完全に同一です。
+
+### V0のワイヤレイアウト
+
+| フィールド                   | サイズ                          | 説明                                     |
+| ----------------------- | ----------------------------- | ----------------------------------------------- |
+| `num_signatures`        | compact-u16                   | 署名の数                            |
+| `signatures`            | `num_signatures` × 64バイト   | Ed25519署名                              |
+| `0x80`                  | 1バイト                        | バージョンプレフィックスバイト — メッセージの先頭バイト |
+| `header`                | 3バイト                       | MessageHeader(legacyと同じ)                  |
+| `num_account_keys`      | compact-u16                   | 静的アカウントキーの数                   |
+| `static_account_keys`   | `num_account_keys` × 32バイト | トランザクション内にそのまま記載されるキー   |
+| `recent_blockhash`      | 32バイト                      | 有効期間の指定子                              |
+| `num_instructions`      | compact-u16                   | instructionsの数                          |
+| `instructions`          | 可変                      | legacyと同じ形式                           |
+| `address_table_lookups` | compact-u16 + 可変        | ALTへの参照(後述)                      |
+
+各address table lookupエントリには、次の内容が含まれます。
+
+| フィールド              | サイズ                     | 説明                                 |
+| ------------------ | ------------------------ | ------------------------------------------- |
+| `account_key`      | 32バイト                 | ALTアカウントの公開鍵                |
+| `writable_indexes` | compact-u16 + N × 1バイト | 書き込み可能なアカウントのALT内インデックス  |
+| `readonly_indexes` | compact-u16 + N × 1バイト | 読み取り専用アカウントのALT内インデックス |
+
+### Address lookup table
+
+ALTは、最大256個の公開鍵を保存するオンチェーンアカウントです。ALTを参照することで、トランザクションは32バイトの公開鍵の代わりに1バイトのインデックスで追加のアカウントを含めることができ、アカウントあたりのオーバーヘッドを大幅に削減できます。
+
+実行開始前のランタイムで、validatorはすべてのALT参照を完全な公開鍵に解決します。解決されたアドレスは静的アカウントキーの後ろに追加され、完全なアカウントキーリストが構成されます。ALTで解決されたアカウントも静的アカウントと同じ順序規則に従い、書き込み可能なルックアップが読み取り専用のルックアップより前に来ます。
+
+<Note>
+  Address lookup tableが影響するのは、ワイヤ上のトランザクションでアカウントを参照する方法だけです。実行時には、ランタイムがすべてのインデックスを完全なアカウントアドレスに解決します。ALTで解決されたアカウントは書き込み可能または読み取り専用(署名者以外)にのみなり、署名者にはなれません。
+</Note>
+
+### Address lookup tableの作成と使用
+
+この例では、lookup tableを作成してアドレスを追加し、そのテーブルを使ってv0トランザクションをコンパイルして送信します。
+
+<VersionedTransactionAlt />
+
+lookup tableから読み込めるのは署名者以外のアカウントだけです。手数料支払者と必須署名者はすべて、メッセージの静的アカウントリストに残ります。また、アドレスは追加されたのと同じslotではルックアップできないため、この例ではv0メッセージをコンパイルする前に、次の承認済みslotまで待機します。
+
+### V0でのリソース制限
+
+legacyから変更はありません。ComputeBudget instructionsを使用し、省略した場合のデフォルト値も同じです。
+
+## V1形式
+
+v1ではサイズ上限が4,096バイトに引き上げられ、メッセージは**トランザクション設定**を中心に再構成されます。リソース制限はComputeBudget instructionsから切り離され、メッセージ自体の固定位置のフィールドに移されます。これにより、ネットワークは、instructionリストをスキャンしてデシリアライズすることなく、固定オフセットでの1回の読み取りだけで、優先手数料によるトランザクションのランク付けができます。
+
+### V1のワイヤレイアウト
+
+| フィールド                  | サイズ         | 説明                                                                        |
+| ---------------------- | ------------ | ---------------------------------------------------------------------------------- |
+| `0x81`                 | 1バイト       | バージョンプレフィックスバイト — トランザクションの先頭バイト                            |
+| `header`               | 3バイト      | MessageHeader(legacyと同じ)                                                     |
+| `config_mask`          | 4バイト      | どの設定値が存在するかを示す`u32`リトルエンディアンのビットマスク                           |
+| `recent_blockhash`     | 32バイト     | 有効期間の指定子                                                                 |
+| `num_instructions`     | 1バイト       | 固定幅の件数、最大64                                                          |
+| `num_addresses`        | 1バイト       | 固定幅の件数、最大64(SIMD-0596適用で96)                                      |
+| `addresses`            | N × 32バイト | アカウントアドレス(すべてインライン) — lookup table参照なし                         |
+| `config_values`        | 0〜20バイト   | 設定されたマスクビットごとに1つの値、ビット順(後述)                               |
+| `instruction_headers`  | N × 4バイト  | instructionごと:`program_id_index`(u8)、`num_accounts`(u8)、`data_len`(u16 リトルエンディアン) |
+| `instruction_payloads` | 可変     | instructionごと:アカウントインデックス、続いてinstruction data                            |
+| `signatures`           | N × 64バイト | 末尾に配置され、長さプレフィックスなし — 件数はヘッダーから決まる               |
+
+デコーダーを書く際は、legacyおよびv0との構造上の違いが2点あることに注意してください。1つは、件数がcompact-u16ではなく固定幅の`u8`フィールドであること。もう1つは、instructionsが2つのまとまりに分かれていることです。各instructionが連続して並ぶのではなく、まずすべての固定サイズのヘッダー、次にすべての可変長ペイロードが並びます。
+
+### V1でのアカウント:アドレスlookup tableは使用しない
+
+v1では、ALTのサポートを意図的に廃止しています。生のアドレス64個は2,048バイト、[SIMD-0596](https://solana.com/upgrades/v1-account-limit)の適用後に許可される96個は3,072バイトで、どちらも4,096バイトの上限に十分収まります。そのため、legacyと同様にすべてのアドレスがインラインで格納されます。アプリケーションがlookup tableに依存している場合、v1への移行ではそれらのアドレスをインライン化する必要があります。
+
+### V1でのリソース制限:トランザクション設定
+
+設定は、`u32`のビットマスクと、それに続くビットが設定された各フィールドの固定幅の値で構成されます。
+
+| ビット | フィールド                           | 幅 | 備考                                       |
+| ------ | ------------------------------- | ----- | ------------------------------------------- |
+| 0–1    | 優先手数料                    | u64   | **合計lamports** — 両方のビットを同時に設定 |
+| 2      | コンピュートユニット上限              | u32   |                                             |
+| 3      | ロードされるアカウントデータサイズの上限 | u32   |                                             |
+| 4      | 要求ヒープサイズ             | u32   |                                             |
+
+未知のビットは拒否されます。メッセージには署名が付くため、認識できない設定フィールドを黙って無視することはできません。
+
+<Warning>
+  **優先手数料は単価ではなく、lamportsの合計額です**
+
+  legacyとv0では、優先手数料は`SetComputeUnitPrice`で**コンピュートユニットあたりのmicro-lamports**として設定され、コンピュートユニット上限を掛けて算出されます。v1では**lamports単位の絶対的な合計額**であり、乗算も丸めもありません。CUあたりの計算方法を持ち越さないでください。合計手数料の計算式自体は変わらず、`(signatures × lamports_per_signature) + priority_fee`です。
+</Warning>
+
+#### V1ではComputeBudget instructionsは何もしない
+
+v1トランザクションはComputeBudget instructionsを拒否しませんが、設定としては**無視**します。これらは成功する何もしないinstructionとして実行され、150コンピュートユニットと64個あるinstructionスロットのうち1つを消費しますが、バジェットには何の影響もありません。v1トランザクションを構築するときはこれらを取り除き、v1トランザクションを読み取るときはこれらを探すのをやめてください。値はメッセージ設定にあります。
+
+#### 設定フィールドは明示的に設定する必要がある
+
+送信側にとって最も重要な動作の変更点です。legacyやv0とは異なり、v1トランザクションではコンピュートユニット上限とロードされるアカウントデータサイズ上限を明示的に設定する必要があり、設定しないとトランザクションが失敗します。
+
+| 未設定のフィールド               | legacy / v0                    | v1          | 省略した場合の症状                                              |
+| ------------------------- | ------------------------------ | ----------- | --------------------------------------------------------------- |
+| コンピュートユニット上限        | instructionあたり200k、最大1.4M | **0 CU**    | バジェット不足で即座に失敗                                |
+| ロードされるアカウントデータサイズ | 64 MiB                         | **0バイト** | 最初にロードされるアカウントで`MaxLoadedAccountsDataSizeExceeded` |
+| 優先手数料              | 0                              | 0           | —                                                               |
+| ヒープサイズ                 | 32 KiB                         | 32 KiB      | —                                                               |
+
+推奨される方法は、両方の上限を最大にして一度シミュレーションを行い、返された`unitsConsumed`と`loadedAccountsDataSize`を設定に書き戻すことです。その際、データサイズは余裕を持たせて次の32 KiBページまで切り上げます(ブロックコストモデルは32 KiBページ単位で課金されるため、次のページ境界までの余裕分は無料です)。
+
+### v1トランザクションの構築
+
+v1メッセージは、legacyやv0と同じパイプラインで組み立てます。違いは`setTransactionMessageConfig`です。リソース制限はメッセージのプロパティであるため、instructionリストにはプログラムのinstructionsだけが含まれます。
+
+<V1TransactionsBuild />
+
+Kitには、設定フィールドごとのセッター(`setTransactionMessagePriorityFeeLamports`、`setTransactionMessageComputeUnitLimit`、`setTransactionMessageLoadedAccountsDataSizeLimit`、`setTransactionMessageHeapSize`)も用意されており、1つずつ設定できます。
+
+### シミュレーションによる上限の見積もり
+
+2つの必須の上限は、推測せず計測しましょう。シミュレーションでは両方の上限がランタイムの最大値に引き上げられて実行されるため、計測対象のリソース不足で失敗することはありません。返される数値は、シミュレーションを1回実行した場合の正確なコストなので、利用する前にマージンを加えてください。
+
+<V1TransactionsEstimate />
+
+## v1への準備
+
+v1は、送信だけでなくトランザクションの**読み取り**にも変更をもたらします。オプトインせずに`getTransaction`や`getBlock`を呼び出すクライアントは、v1トランザクションの処理に失敗します。
+
+- [`getTransaction`](/developers/docs/rpc/http/gettransaction)と[`getBlock`](/developers/docs/rpc/http/getblock)には、`maxSupportedTransactionVersion: 1`(文字列`"1"`ではなくJSONの**整数**`1`)を渡してください。`0`を渡すと、パラメーターを省略した場合と同様にv1トランザクションで失敗するため、v0のロールアウト時に更新したコードベースでも値の変更が必要です。
+- `getTransaction`はv1トランザクションに対してエラー`-32015`で失敗します。また、v1トランザクションが1件でもあると、`getBlock`のレスポンス**全体**が同じエラーで失敗し、部分的な結果は返されません。
+- [`blockSubscribe`](/developers/docs/rpc/websocket/blocksubscribe)は`block: null`を送出して進行を止めます。そのため、これを空のブロックと解釈するコンシューマーは、最初のv1 slot以降、気づかないうちに遅れていきます。
+- `getSignaturesForAddress`はトランザクション本体を確認しないため、v1の署名も通常どおり一覧表示されます。
+- オプトインしたレスポンスでは、v1トランザクションのメッセージに`transactionConfig`オブジェクトが含まれます(legacyとv0には一切含まれません)。ComputeBudget instructionsをスキャンして優先手数料やコンピュート上限を導き出しているパイプラインは、すべてのv1トランザクションに対して、気づかないうちに**ゼロ**を報告します。
+- クライアント側でトランザクションをデコードする場合、および1,232バイトを超えるトランザクションを`sendTransaction`/`simulateTransaction`で扱う場合は、`encoding: 'base64'`を使用してください。base58エンコーディングは従来のサイズが上限のままです。
+- クライアントライブラリの対応には、新しいバージョンが必要です。`@solana/kit` 8.0以降、Agave 4.2.x世代のRustクレート、またはweb3.js v3です。web3.js v1は1.99.0以降でv1を読み取れますが、構築や送信はできません。
+
+### v1トランザクションの読み取り
+
+オプトインにはJSONの整数`1`を渡します。返されたバイト列をデコードすると、バージョンと設定が得られ、リソース制限はそこにあります。instructionリストをスキャンしてComputeBudget instructionsを探しても、何も見つかりません。
+
+<V1TransactionsRead />
+
+クライアントライブラリのサポート、ストリーミング(Geyser/gRPC)でのバージョン検出、シミュレーションの動作を含む完全な移行ガイドについては、[Transaction Format v1アップグレードページ](https://solana.com/upgrades/larger-transaction-sizes)を参照してください。TypeScript、Rust、Python、Goで実行可能なサンプルは、[solana-foundation/upgrades-examples](https://github.com/solana-foundation/upgrades-examples/tree/main/transaction-v1)にあります。

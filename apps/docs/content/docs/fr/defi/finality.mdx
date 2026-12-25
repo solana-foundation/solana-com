@@ -1,0 +1,188 @@
+---
+title: Règlement et finalité
+sidebarTitle: "Règlement et finalité"
+description:
+  Ce que signifient processed, confirmed et finalized sur Solana, le délai de chacun, et le niveau de commitment qu'un système d'enregistrement doit considérer comme réglé.
+type: reference
+related:
+  - /developers/docs/tokenization/design
+  - /developers/docs/defi/cash-leg
+  - /developers/docs/tools/production-readiness
+  - /developers/docs/references/terminology
+  - /developers/docs/core/transactions
+"og:title": Solana Settlement Finality and Commitment Levels
+"twitter:title": Solana Settlement Finality and Commitment Levels
+---
+
+<Info>
+Solana expose trois niveaux de commitment. Un bloc est final dès que les validators
+le certifient avec un certificat de finalisation, environ 150 millisecondes après
+sa production sur le mainnet. `confirmed` et `finalized` renvoient le même bloc, de sorte qu'un
+système d'enregistrement peut marquer un transfert comme réglé dès `finalized` sans attendre
+plus longtemps qu'une interface.
+[Confirmation des transactions](/developers/docs/core/transactions/confirmation)
+explique comment attendre un niveau de commitment dans le code client.
+</Info>
+
+## Paiement, règlement et finalité
+
+- **L'exécution du paiement** transfère de la valeur d'une partie à une autre ; voir
+  [Paiements](/developers/docs/payments).
+- **Le règlement** libère les deux parties de leur obligation, de sorte que l'actif et les
+  espèces se retrouvent chacun là où ils doivent être ; voir
+  [choisir le volet espèces](/developers/docs/defi/cash-leg).
+- **La finalité** est le moment à partir duquel le registre n'annulera plus le transfert,
+  ce qui est une question différente de celle de savoir si vos enregistrements le considèrent comme réglé.
+
+## Les trois niveaux de commitment
+
+| Niveau       | Signification                                                         | Atteint après            | Peut-il être annulé ?                                      |
+| ----------- | ------------------------------------------------------------- | ------------------------ | -------------------------------------------------------- |
+| `processed` | La transaction figure dans un bloc que ce nœud RPC a traité     | Environ 1 slot             | Oui ; le bloc peut encore être ignoré                      |
+| `confirmed` | Identique à `finalized`                                       | Environ 150 millisecondes | Non, dans les mêmes conditions que `finalized`                     |
+| `finalized` | Le bloc dispose d'un certificat de finalisation issu des votes des validators | Environ 150 millisecondes | Uniquement si plus de 20 % du stake agit contre le protocole |
+
+`confirmed` reste disponible pour que le code existant continue de fonctionner, et sa
+suppression est prévue dans une prochaine version. Orientez le nouveau code vers `finalized`.
+
+## Comment un bloc devient final
+
+Le protocole de consensus de Solana est
+[Alpenglow (SIMD-0326)](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0326-alpenglow.md).
+Les validators s'envoient des votes directement, et non sous forme de transactions, et
+les votes pour un bloc sont agrégés en un certificat. Un bloc est finalisé
+de l'une de deux manières, les deux s'exécutant en même temps :
+
+- **Finalisation rapide** : les validators détenant au moins 80 % du stake votent pour le
+  bloc en un seul tour.
+- **Finalisation** : les validators détenant au moins 60 % du stake votent pour le
+  bloc à chacun de deux tours.
+
+Le premier certificat qui arrive finalise le bloc. La finalité ne dépend pas
+de la construction de blocs ultérieurs par-dessus, et sur le mainnet elle prend environ 150
+millisecondes, soit moins d'un slot. Un bloc qui ne recueille aucun des deux certificats est
+ignoré, c'est pourquoi un résultat `processed` peut encore disparaître.
+
+Le 21 octobre 2026 (epoch 1064), Alpenglow a remplacé TowerBFT sur le mainnet ;
+auparavant, un bloc mettait environ 32 slots à être finalisé.
+
+### Exprimer ces durées en temps et en slots
+
+**Enregistrez le slot, le niveau de commitment et l'heure à laquelle vous l'avez observé.** Le
+temps de slot cible sur le mainnet est de 200 ms
+([SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md)),
+et les slots observés sont légèrement plus longs, car le réseau n'atteint pas exactement la
+cible. [solana.com/200ms](https://solana.com/200ms) affiche le temps de slot en direct
+sur le mainnet. Dans le code client, lisez le temps de slot depuis le cluster (par
+exemple avec `getRecentPerformanceSamples`), et non depuis une constante de SDK telle que
+`DEFAULT_MS_PER_SLOT`, qui peut différer de la valeur actuelle du cluster.
+La finalité se mesure en millisecondes plutôt qu'en nombre de slots ; déduisez donc
+un délai de finalité du moment où `finalized` a été observé, et non d'un nombre de
+slots.
+
+## Quel niveau utiliser
+
+| Usage                                               | Niveau       | Justification                                                              |
+| ------------------------------------------------- | ----------- | ------------------------------------------------------------------ |
+| Un système d'enregistrement, lors de la libération d'un actif            | `finalized` | Une annulation nécessite que plus de 20 % du stake agisse contre le protocole  |
+| Retour d'information à l'utilisateur                              | `finalized` | Atteint aussi vite que `confirmed`, il n'y a donc aucune raison d'afficher moins |
+| Retour d'information d'interface où une annulation est acceptable | `processed` | La vue d'un seul nœud ; le bloc peut encore être ignoré                    |
+
+Un bloc non finalisé peut être ignoré en fonctionnement normal : la
+transaction n'a pas échoué, le réseau n'a simplement pas certifié ce bloc. Créditer un
+solde à `processed`, plutôt que de simplement l'afficher, peut comptabiliser un crédit sans
+équivalent onchain. Enregistrez une transaction abandonnée comme abandonnée plutôt que de
+la supprimer, afin que l'historique explique pourquoi une écriture n'apparaît plus.
+
+### Finalité et registre de référence
+
+Lorsque le mint est le registre de référence, un transfert finalisé met à jour cet
+enregistrement et aucun autre registre n'a à être mis à jour. La question de savoir si le droit
+a été transféré en droit relève de la finalité juridique, abordée ci-dessous.
+
+Lorsque le token représente un actif détenu ailleurs, un transfert finalisé ne règle
+que le volet onchain. Le registre offchain est mis à jour lors d'une étape distincte ; il existe donc
+un intervalle pendant lequel le token et le registre divergent, et la
+seconde mise à jour peut échouer indépendamment de la première. Cela reste vrai même lorsque la
+transaction s'est réglée de manière atomique contre des espèces : les deux volets en token circulent ensemble,
+et la mise à jour du registre se situe en dehors de cette transaction. Voir
+[conception du token](/developers/docs/tokenization/design) pour cette distinction et
+[choisir le volet espèces](/developers/docs/defi/cash-leg) pour ce que la transaction atomique
+accomplit ou non.
+
+### Commitment du blockhash et fenêtre de validité
+
+Une transaction n'est valide que tant que le blockhash qu'elle référence est récent : le
+blockhash est valide pendant 150 blocs (environ 150 slots si aucun n'est ignoré, soit
+environ 30 secondes avec des slots de 200 ms), et le runtime rejette tout ce qui est plus ancien. Le
+bloc finalisé accuse un retard d'environ un slot sur la tête de chaîne ; récupérer le blockhash à
+`finalized` laisse donc à la transaction presque toute la fenêtre. Utilisez `finalized`
+à la fois pour récupérer le blockhash et pour décider si le résultat compte.
+
+## La finalité du protocole n'est pas la finalité juridique
+
+**La finalité du protocole** est la propriété décrite ci-dessus : les conditions dans lesquelles
+le réseau ne réorganisera pas un bloc. Elle est définie par le protocole
+et observable publiquement.
+
+**La finalité juridique** désigne le caractère irrévocable d'un transfert, révocable uniquement dans
+des exceptions définies, selon le droit d'une juridiction donnée, typiquement en cas
+d'insolvabilité. Elle dépend de la place, du droit applicable, de la qualification
+juridique du token et, dans certaines juridictions, de la désignation du système
+au titre d'un régime de finalité du règlement.
+
+Les régimes peuvent traiter la finalité du règlement différemment.
+
+## Ordonnancement
+
+Ordonnez les événements par **slot**, et non par heure de bloc. L'heure de bloc est une
+estimation rapportée par les validators et n'est pas monotone sur l'ensemble du cluster. Les numéros de slot constituent la
+séquence propre du registre et sont non ambigus.
+
+Lorsque deux instructions d'une même transaction affectent toutes deux vos livres, indexez
+vos enregistrements sur la signature de la transaction combinée à l'index de l'instruction.
+Une signature seule n'est pas une clé unique pour une écriture du registre.
+
+## Pour une soumission réglementaire
+
+Les déclarations ci-dessous couvrent les propriétés de règlement de Solana. Chacune peut être vérifiée
+indépendamment :
+
+1. Il existe trois niveaux de commitment, avec les significations ci-dessus ; `confirmed` et
+   `finalized` renvoient le même bloc.
+2. Un bloc est final dès qu'il dispose d'un certificat de finalisation : des votes représentant au moins
+   80 % du stake en un tour, ou au moins 60 % du stake à chacun de
+   deux tours. Sur le mainnet, cela prend environ 150 millisecondes. Le temps de slot est un
+   paramètre du protocole (cible de 200 ms sur le mainnet) ; indiquez le temps de slot supposé
+   avec tout chiffre dérivé des slots.
+3. La finalité repose sur des hypothèses relatives à la distribution du stake : le protocole
+   reste sûr tant que moins de 20 % du stake est malveillant, et continue de progresser
+   avec jusqu'à 20 % supplémentaires du stake hors ligne.
+4. La finalité juridique est une question distincte, déterminée par la juridiction, et le
+   protocole ne formule aucune prétention à ce sujet.
+5. La finalité dépend du protocole de consensus actif aux slots concernés.
+   Sur le mainnet, le bloc genesis d'Alpenglow est le slot 459 652 999 (epoch 1064, 21
+   octobre 2026) : les blocs suivants sont finalisés par Alpenglow, et les blocs jusqu'à
+   celui-ci inclus ont été finalisés sous TowerBFT.
+   [`getAgGenesisCert`](/developers/docs/rpc/http/getaggenesiscert) renvoie
+   ce slot.
+
+Pour l'historique de disponibilité du réseau, le nombre de validators et les mesures de concentration,
+consultez les valeurs actuelles sur [status.solana.com](https://status.solana.com),
+[validators.app](https://www.validators.app) et
+[solana.com/data](https://solana.com/data) plutôt que dans la documentation.
+
+## Voir aussi
+
+- [Régler l'opération](/developers/docs/defi/dvp-program/settle-the-trade) : quel
+  niveau de commitment considérer comme final pour un règlement DvP
+- [Choisir le volet espèces](/developers/docs/defi/cash-leg) : quel instrument
+  se règle contre l'actif
+- [Préparation à la production](/developers/docs/tools/production-readiness) : la
+  liste de contrôle avant lancement pour une intégration sur le mainnet
+- [Atterrissage des transactions](/developers/docs/tools/transaction-landing) : niveaux de
+  commitment, nouvelles tentatives et gestion des erreurs
+- [Terminologie](/developers/docs/references/terminology) : les
+  définitions de référence
+- [Transactions](/developers/docs/core/transactions) : fonctionnement des blockhashes et des
+  fenêtres de validité

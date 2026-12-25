@@ -1,0 +1,216 @@
+---
+title: Introspection giao dịch
+sidebarTitle: "Introspection giao dịch"
+description:
+  Giải mã và kiểm tra một giao dịch Solana đã được xác nhận bằng @solana/transaction-introspection - phân giải chỉ số tài khoản và địa chỉ lookup table, duyệt các instruction ngoài và trong (CPI), rồi phân tích chúng bằng các program client.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions/transaction-structure
+  - /developers/docs/core/instructions/instruction-structure
+related:
+  - /developers/docs/core/transactions/versioned-transactions
+  - /developers/docs/rpc/http/gettransaction
+---
+
+<Info>
+  **Tóm tắt**
+
+  `@solana/transaction-introspection` biến phản hồi RPC `getTransaction` thành
+  danh sách các instruction với địa chỉ thực. Thư viện phân giải các chỉ số tài khoản
+  (bao gồm cả địa chỉ lookup table), giải mã các instruction CPI bên trong và duyệt
+  toàn bộ cây instruction theo thứ tự hiển thị của explorer.
+</Info>
+
+<Info>
+  Bạn muốn tìm hiểu cách một chương trình kiểm tra các instruction cùng cấp _on-chain_ tại thời điểm chạy?
+  Đó là sysvar Instructions - xem [Instruction
+  Introspection](/developers/docs/core/instructions/instruction-introspection). Trang này
+  nói về việc giải mã một giao dịch _off-chain_ từ phản hồi RPC.
+</Info>
+
+Phản hồi của [`getTransaction`](/developers/docs/rpc/http/gettransaction) không đưa cho bạn
+một danh sách instruction dùng được ngay. Các tài khoản được lưu dưới dạng chỉ số,
+[giao dịch có phiên bản](/developers/docs/core/transactions/versioned-transactions) tách
+các tài khoản đó thành các khóa tĩnh cộng với các địa chỉ được tải từ
+[Address Lookup Table](/developers/docs/core/transactions/versioned-transactions), và
+các inner instruction từ cross-program invocations (CPIs) được trả về dưới dạng dữ liệu mã hóa
+trong metadata của giao dịch.
+
+`@solana/transaction-introspection` thực hiện việc phân giải này giúp bạn. Thư viện giải mã
+wire transaction, ánh xạ mọi chỉ số tài khoản về `Address` tương ứng, chuẩn hóa các
+inner instruction và trả về các instruction theo cùng thứ tự ngoài-rồi-trong
+mà block explorer hiển thị. Các instruction trả về có thể cắm trực tiếp vào các helper
+`parseXInstruction` của các client do codama tạo ra (ví dụ: `@solana-program/*`).
+
+```shell Terminal
+npm install @solana/transaction-introspection @solana/kit @solana/instructions @solana-program/token
+```
+
+## Giải mã phản hồi
+
+Lấy giao dịch với một encoding ở dạng wire-format và truyền phản hồi vào
+`decodeTransactionFromRpcResponse`.
+
+```ts title="Decode a transaction"
+import { createSolanaRpc, signature } from "@solana/kit";
+import { decodeTransactionFromRpcResponse } from "@solana/transaction-introspection";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+
+const txid =
+  "4UFK4rGHADtybYjMhpk7y5Dq3V95SjM1tvD2WkBGjZUtPKxgmj6yxiHDy1V969NusK1XXpYP7H6HhdjWAn5hDxMf";
+
+const rpcTx = await rpc
+  .getTransaction(signature(txid), {
+    commitment: "confirmed",
+    encoding: "base64",
+    maxSupportedTransactionVersion: 1
+  })
+  .send();
+if (!rpcTx) throw new Error(`Transaction ${txid} not found`);
+
+const { compiledMessage, loadedAddresses } =
+  decodeTransactionFromRpcResponse(rpcTx);
+```
+
+Các đoạn mã còn lại tái sử dụng `rpcTx`, `compiledMessage` và `loadedAddresses`
+từ bước này.
+
+<Info>
+  **Chuẩn bị cho giao dịch v1**
+
+  [Định dạng v1](/developers/docs/core/transactions/versioned-transactions#v1-format) đã
+  được kích hoạt, vì vậy hãy truyền `maxSupportedTransactionVersion: 1`, nếu không việc lấy dữ liệu sẽ thất bại với
+  giao dịch v1. `decodeTransactionFromRpcResponse` xử lý `legacy`, `0` và
+  `1` như nhau (từ `@solana/kit` 7.0). Lưu ý rằng message v1 chứa
+  các giới hạn tài nguyên trong đối tượng `transactionConfig` thay vì trong các instruction
+  ComputeBudget, nên mã khôi phục giới hạn compute hoặc priority fee bằng cách
+  quét các instruction đã giải mã sẽ không tìm thấy gì với v1.
+</Info>
+
+<Warning>
+  Hãy lấy dữ liệu với encoding `base64`, `base58` hoặc `json`.
+  `decodeTransactionFromRpcResponse` từ chối các phản hồi `jsonParsed` - encoding đó
+  yêu cầu node RPC phân tích instruction ở phía máy chủ, nên không còn
+  gì để giải mã ở phía client.
+</Warning>
+
+## Duyệt các instruction
+
+`walkInstructions` trả về mọi instruction - cả ngoài lẫn trong - dưới dạng một mảng theo
+thứ tự block explorer hiển thị: mỗi instruction ngoài được theo sau ngay lập tức bởi
+các inner instruction mà các CPI của nó tạo ra. Mỗi instruction có một trường `trace`
+mô tả vị trí của nó trong cây phân cấp lời gọi.
+
+```ts title="Walk every instruction"
+import { walkInstructions } from "@solana/transaction-introspection";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  const location =
+    ix.trace.kind === "outer"
+      ? `outer[${ix.trace.index}]`
+      : `inner[${ix.trace.outerIndex}/${ix.trace.innerIndex}]`;
+  console.log(location, ix.programAddress, ix.accounts?.length ?? 0);
+}
+```
+
+`trace` là một discriminated union: `{ kind: "outer", index }` cho instruction
+cấp cao nhất, hoặc `{ kind: "inner", outerIndex, innerIndex, stackHeight? }` cho
+instruction CPI lồng bên dưới một instruction ngoài.
+
+`meta` là tùy chọn - hãy truyền trực tiếp `rpcTx.meta` kể cả khi nó có thể là `null`. Khi
+không có meta, `walkInstructions` chỉ trả về các instruction ngoài.
+
+## Phân tích bằng program client
+
+Mỗi instruction từ `walkInstructions` là một `ResolvedInstruction`, nên nó hoạt động
+trực tiếp với các predicate từ `@solana/instructions` và các helper
+`identifyXInstruction` / `parseXInstruction` do các client
+`@solana-program/*` tạo ra - không cần bước chuyển đổi.
+
+Ví dụ này kiểm tra mọi instruction `SyncNative` của Token Program trong một
+giao dịch, dù nó chạy ở cấp cao nhất hay bên trong một CPI.
+
+```ts title="Find and parse SyncNative instructions"
+import {
+  isInstructionForProgram,
+  isInstructionWithAccounts,
+  isInstructionWithData
+} from "@solana/instructions";
+import { walkInstructions } from "@solana/transaction-introspection";
+import {
+  identifyTokenInstruction,
+  parseSyncNativeInstruction,
+  TOKEN_PROGRAM_ADDRESS,
+  TokenInstruction
+} from "@solana-program/token";
+
+for (const ix of walkInstructions({
+  compiledMessage,
+  loadedAddresses,
+  meta: rpcTx.meta
+})) {
+  if (!isInstructionForProgram(ix, TOKEN_PROGRAM_ADDRESS)) continue;
+  if (!isInstructionWithData(ix) || !isInstructionWithAccounts(ix)) continue;
+  if (identifyTokenInstruction(ix) !== TokenInstruction.SyncNative) continue;
+
+  const parsed = parseSyncNativeInstruction(ix);
+  console.log(ix.trace, parsed);
+}
+```
+
+## Các helper cấp thấp hơn
+
+`walkInstructions` đáp ứng hầu hết nhu cầu, nhưng gói này cũng cung cấp các thành phần
+mà nó được xây dựng dựa trên:
+
+- `getInstructionsFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  chỉ trả về các instruction ngoài, với các tài khoản đã được phân giải và dữ liệu đã giải mã.
+- `getInnerInstructionsFromMeta(meta, accountMetas)` giải mã các instruction CPI
+  bên trong từ metadata của giao dịch.
+- `getAccountMetasFromCompiledTransactionMessage(compiledMessage, loadedAddresses?)`
+  trả về danh sách đầy đủ các tài khoản theo thứ tự trong giao dịch - đầu vào mà helper
+  trước đó cần để phân giải các chỉ số tài khoản của inner instruction.
+
+```ts title="Resolve outer and inner instructions separately"
+import {
+  getAccountMetasFromCompiledTransactionMessage,
+  getInnerInstructionsFromMeta,
+  getInstructionsFromCompiledTransactionMessage
+} from "@solana/transaction-introspection";
+
+const outer = getInstructionsFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+const accountMetas = getAccountMetasFromCompiledTransactionMessage(
+  compiledMessage,
+  loadedAddresses
+);
+
+if (!rpcTx.meta) throw new Error("Transaction metadata missing");
+const inner = getInnerInstructionsFromMeta(rpcTx.meta, accountMetas);
+```
+
+<Info>
+  **Dùng Rust?**
+
+  Không có phiên bản Rust tương đương của gói này. Để lấy các instruction đã được phân tích
+  trong Rust, hãy yêu cầu `UiTransactionEncoding::JsonParsed` từ
+  [`getTransaction`](/developers/docs/rpc/http/gettransaction) và để node RPC phân giải
+  các tài khoản và inner instruction cho bạn.
+</Info>
+
+## Xem thêm
+
+- [Cấu trúc giao dịch](/developers/docs/core/transactions/transaction-structure) - giải phẫu
+  của phản hồi mà gói này giải mã
+- [Giao dịch có phiên bản](/developers/docs/core/transactions/versioned-transactions) - cách
+  Address Lookup Table tách các tài khoản thành nhóm tĩnh và nhóm được tải
+- [`getTransaction`](/developers/docs/rpc/http/gettransaction) - phương thức RPC
+  trả về giao dịch

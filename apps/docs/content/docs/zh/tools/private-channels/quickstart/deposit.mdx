@@ -1,0 +1,117 @@
+---
+title: 存入代币
+description:
+  在 devnet 上将 SPL 代币存入 Private Channels 托管(escrow)实例
+---
+
+## 概述
+
+`Deposit` 指令会将 SPL 代币从用户的 associated token account 转入托管账户的 associated token account。代币存入后,即可通过网关进行链下转账。可选的 `recipient` 参数允许存款人将额度记入其他用户的通道余额。
+
+## 前提条件
+
+- 已完成安装和客户端生成
+- 一个持有 SOL(用于支付交易费用)以及你要存入的 SPL 代币的 devnet 钱包
+- 一个活跃的 Private Channels 实例,且你的 mint 已在允许列表中
+
+## 代码
+
+<Note>
+  `payerSigner` 必须是 `TransactionSendingSigner`,例如来自 `@solana/kit-plugin-wallet` 的钱包签名者。如果使用普通的 `KeyPairSigner`,`assertIsTransactionMessageWithSingleSendingSigner` 会抛出 `No TransactionSendingSigner was identified`,并且不会发送任何交易。对于 keypair 脚本,请将最后两次调用替换为 `signTransactionMessageWithSigners` 加 `sendAndConfirmTransactionFactory`,或者使用 `client.sendTransaction([...])`。
+</Note>
+
+```typescript
+import { getDepositInstructionAsync } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/deposit";
+import {
+  createSolanaRpc,
+  address,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Derive the user's associated token account
+const [userAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+// Build the deposit instruction - allowedMint and instanceAta are auto-derived
+const depositIx = await getDepositInstructionAsync({
+  payer: payerSigner,
+  user: payerSigner,
+  instance: address(instancePda),
+  mint: address(mintAddress),
+  userAta,
+  amount: 1_000_000n, // 1 USDC (6 decimals)
+  recipient: null // null = credit the depositing user's channel balance
+});
+
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Deposit is an ordinary Solana instruction sent to Solana RPC directly
+// (not the gateway), so the versioned (v0) transaction format applies here.
+const transactionMessage = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payerSigner, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstruction(depositIx, m)
+);
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Deposit signature:", signature);
+```
+
+## 验证
+
+devnet 交易确认后,索引器会通过 Yellowstone gRPC 检测到存款事件,运营方随后会在通道上铸造等额余额。入账前会设置一段最终性安全延迟,因此**预计需要约 15 秒**,通道余额才会生效。
+
+请通过网关(而非 devnet RPC)查询你的余额进行确认:
+
+```typescript
+import { createSolanaRpc, address } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(payerSigner.address),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await privateChannelRpc
+  .getTokenAccountBalance(channelAta)
+  .send();
+console.log("Channel balance:", balance.value.uiAmountString);
+```
+
+余额不为零,说明存款已被索引并入账。如果 30 秒后余额仍为零,请检查 `indexer-solana` 和 `operator-solana` 是否正在运行(`make docker-devnet-logs`)。
+
+## 后续步骤
+
+**[发送转账](/developers/docs/tools/private-channels/quickstart/transfer)** - 发送你的第一笔链下转账

@@ -433,6 +433,7 @@ const metricUnits = new Set([
   "usd",
   "count",
   "ms",
+  "min",
   "percent",
   "sol",
   "bytes",
@@ -502,6 +503,36 @@ export function readMetricRegistry(directory) {
     }
   }
   return { registry, errors };
+}
+
+/** Days after a figures file's `asOf` before its entries are due for review. */
+const FIGURES_REVIEW_DAYS = 90;
+
+/**
+ * Resolves `"figure": "<group>.<name>"` pointers against a values-only figures
+ * file (src/data/security-figures.json): the snapshot value comes from that
+ * path and the dates from the file's `asOf`. Mirrors
+ * src/lib/metrics/figures.ts; change both together.
+ */
+export function applyFigures(registry, figures) {
+  const asOf = figures?.asOf;
+  const reviewBy = isIsoDate(asOf)
+    ? new Date(Date.parse(asOf) + FIGURES_REVIEW_DAYS * 86_400_000)
+        .toISOString()
+        .slice(0, 10)
+    : asOf;
+  return Object.fromEntries(
+    Object.entries(registry).map(([key, metric]) => {
+      if (typeof metric.figure !== "string") return [key, metric];
+      const value = metric.figure
+        .split(".")
+        .reduce((node, part) => node?.[part], figures);
+      return [
+        key,
+        { ...metric, snapshot: { value, asOf }, verifiedAt: asOf, reviewBy },
+      ];
+    }),
+  );
 }
 
 /**
@@ -698,8 +729,17 @@ if (
       "utf8",
     ),
   );
-  const { registry: metricRegistry, errors: registryFileErrors } =
+  const { registry: rawRegistry, errors: registryFileErrors } =
     readMetricRegistry(path.join(webRoot, "src/data/metrics"));
+  const metricRegistry = applyFigures(
+    rawRegistry,
+    JSON.parse(
+      readFileSync(
+        path.join(webRoot, "src/data/security-figures.json"),
+        "utf8",
+      ),
+    ),
+  );
   const errors = [
     ...registryFileErrors,
     ...auditedFiles.flatMap(validateFile),

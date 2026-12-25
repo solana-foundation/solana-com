@@ -1,0 +1,419 @@
+---
+title: إدراج المعاملات
+sidebarTitle: "إدراج المعاملات"
+description:
+  "كيفية ضمان تضمين المعاملات على الشبكة الرئيسية: مزودو RPC، وإعدادات الإرسال، ورسوم الأولوية، وحدود الحوسبة، وإعادة المحاولة، ومستويات التأكيد، ومعالجة الأخطاء."
+---
+
+## البنية التحتية لـ RPC
+
+[نقاط النهاية العامة](/developers/docs/references/clusters#solana-public-rpc-endpoints)
+(`api.mainnet.solana.com`) محدودة المعدل ولا تأتي مع اتفاقية مستوى خدمة (SLA). وهي مناسبة
+للتطوير ولا يُقصد بها أعباء العمل الإنتاجية. استخدم
+[مزود RPC خاصًا](https://solana.com/rpc) للإنتاج.
+
+عند اختيار مزود RPC، قارن بين النقاط التالية:
+
+- **الموثوقية**: اتفاقية مستوى خدمة تتضمن التزامًا بمدة التشغيل
+- **زمن الاستجابة**: القرب الجغرافي من مستخدميك وخوادمك
+- **تغطية الطرق**: طرق RPC التي يحتاجها عبء عملك، وعمق السجل التاريخي الذي
+  يغطي فترة التسوية لديك
+- **إدراج المعاملات**: الاتصالات المدعومة بالرهن (staked connections)، وواجهات برمجة رسوم الأولوية، ودعم الحزم (bundles)
+  حيثما يعتمد عليها عبء عملك
+- **إدارة بيانات الاعتماد**: مفاتيح منفصلة لكل بيئة، ووسيلة لتدويرها
+
+للاطلاع على القائمة الكاملة لمزودي RPC، راجع دليل
+[مزودو البنية التحتية لـ RPC](https://solana.com/rpc).
+
+### إعداد RPC الاحتياطي
+
+مثل أي مزود لخدمات الشبكة، قد يتعرض مزودو RPC لفترات انقطاع أو تراجع في الأداء. ولضمان مرونة تطبيقك،
+يجب أن تهيئه لاستخدام عدة مزودي RPC.
+
+توفر [سولانا Kit](https://github.com/anza-xyz/kit/tree/main/packages/rpc-transport-http)
+مكتبة لتخصيص وسائل نقل RPC، مما يتيح لك بناء
+عميل RPC احتياطي خاص بك. فيما يلي مثال على كيفية استخدامها لبناء
+عميل RPC احتياطي:
+
+```ts
+import { RpcTransport } from "@solana/rpc-spec";
+import { RpcResponse } from "@solana/rpc-spec-types";
+import { createHttpTransport } from "@solana/rpc-transport-http";
+
+// Create a transport for each RPC server
+const transports = [
+  createHttpTransport({ url: "https://mainnet-beta.my-server-1.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-2.com" }),
+  createHttpTransport({ url: "https://mainnet-beta.my-server-3.com" })
+];
+
+// Create a wrapper transport that distributes requests to them
+let nextTransport = 0;
+async function roundRobinTransport<TResponse>(
+  ...args: Parameters<RpcTransport>
+): Promise<RpcResponse<TResponse>> {
+  const transport = transports[nextTransport];
+  nextTransport = (nextTransport + 1) % transports.length;
+  return await transport(...args);
+}
+```
+
+إذا كنت تفضل عدم بناء أدوات التوجيه الخاصة بك، يمكنك استخدام خدمة
+جهة خارجية مثل [Iron Forge](https://www.ironforge.sanctum.so/) لتتولى
+التوجيه نيابةً عنك.
+
+## إدراج المعاملات
+
+على Devnet، تُدرج المعاملات بسهولة نسبية. أما على Mainnet، فأنت تتنافس على
+مساحة الكتل. ولزيادة فرص تضمين معاملتك في
+كتلة، يجب أن تتأكد من تجميع معاملتك بشكل صحيح. ويعني ذلك:
+
+- تضمين blockhash حديث قبل إرسال المعاملة
+- تضمين تعليمة رسوم أولوية في المعاملة برسوم أولوية
+  تنافسية
+- تضمين تعليمة حد وحدات الحوسبة في المعاملة بحد
+  لوحدات الحوسبة مبني على تقدير وحدات الحوسبة المطلوبة للمعاملة
+
+بالإضافة إلى ذلك، ينبغي أن تفكر في أدوات أخرى مثل حزم Jito لزيادة
+فرص تضمين معاملتك في كتلة. لنستعرض هذه الأدوات
+بمزيد من التفصيل.
+
+### إعدادات إرسال المعاملات
+
+عند إرسال المعاملات على Mainnet، اضبط هذه المعلمات للحصول على
+أفضل معدلات الإدراج:
+
+**إدارة blockhash:**
+
+- اجلبه باستخدام مستوى الالتزام `confirmed`
+- احفظ قيمة `lastValidBlockHeight` التي تعيدها `getLatestBlockhash`—فهي تخبرك
+  بموعد انتهاء صلاحية معاملتك
+- يكون blockhash صالحًا لمدة 150 كتلة، أي نحو 30 ثانية عند استخدام slots بمدة 200 مللي ثانية. لمعرفة كيفية
+  تحويل slots إلى وقت فعلي، راجع
+  [التسوية والنهائية](/developers/docs/defi/finality)
+
+**خيارات الإرسال:**
+
+- `maxRetries: 0` — تعطيل إعادة محاولات RPC التلقائية. تولَّ إعادة المحاولات بنفسك
+  حتى تتمكن من تحديث blockhash عند الحاجة.
+- `skipPreflight: true` — تجاوز المحاكاة قبل الإرسال. استخدمه فقط عندما
+  تكون المعاملة قد حوكيت بالفعل، مثلًا لتقدير وحدات الحوسبة
+  الخاصة بها. وإلا فأبقه `false` حتى تكتشف المحاكاة الأخطاء قبل إنفاق
+  الرسوم.
+
+```typescript
+import { createSolanaRpc } from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+
+// 1. Get blockhash with confirmed commitment
+const { value: latestBlockhash } = await rpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// 2. Build and sign your transaction with the blockhash
+// ... (transaction building code)
+
+// 3. Send with production settings
+const signature = await rpc
+  .sendTransaction(encodedTransaction, {
+    encoding: "base64",
+    maxRetries: 0n, // Handle retries yourself
+    skipPreflight: true, // Only after the transaction has been simulated
+    preflightCommitment: "confirmed"
+  })
+  .send();
+
+// 4. Track expiration using lastValidBlockHeight
+const { lastValidBlockHeight } = latestBlockhash;
+// Stop retrying when current block height exceeds lastValidBlockHeight
+```
+
+### استخدام رسوم الأولوية
+
+تتطلب كل معاملة على سولانا رسوم معاملة تُدفع بعملة SOL. تنقسم رسوم
+المعاملة إلى جزأين: الرسوم الأساسية ورسوم الأولوية. يُحرق نصف
+الرسوم الأساسية ويذهب النصف الآخر إلى validator الذي يعالج
+المعاملة. أما رسوم الأولوية فهي رسوم اختيارية تزيد من احتمال أن
+يعالج القائد الحالي معاملتك.
+
+**كيف تعمل الرسوم:**
+
+```
+Total fee = Base fee (5,000 lamports per signature) + Priority fee
+Priority fee (legacy/v0) = ceil(compute_unit_price * compute_unit_limit / 1,000,000) lamports
+Priority fee (v1 only) = Absolute total in lamports set in the message config
+```
+
+الرسوم الأساسية ثابتة في البروتوكول؛ راجع
+[رسوم المعاملات](/developers/docs/core/fees). أما مستويات رسوم الأولوية فتتغير بحسب
+الطلب، لذا اقرأ التوزيع الحالي من
+[`getRecentPrioritizationFees`](/developers/docs/rpc/http/getrecentprioritizationfees)
+أو من واجهة برمجة الرسوم لدى المزود بدلًا من الاعتماد على التوثيق.
+
+**مثال على التنفيذ:**
+
+توفر حزمة
+[`@solana-program/compute-budget`](https://github.com/solana-program/compute-budget)
+دالة مساعدة لتحديث تعليمة سعر وحدة الحوسبة (بالميكرو-لامبورت) أو إلحاقها بالمعاملة بسهولة.
+
+```typescript
+import { updateOrAppendSetComputeUnitPriceInstruction } from "@solana-program/compute-budget";
+
+const tx = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayerSigner(payer, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([myInstructions], m),
+  (m) => updateOrAppendSetComputeUnitPriceInstruction(1000n as MicroLamports, m)
+);
+```
+
+**الحصول على تقديرات الرسوم:** يقدم معظم مزودي RPC واجهات برمجة لرسوم الأولوية:
+
+- [واجهة Carbium Priority Fee API](https://carbium.sh/docs/rpc/getpriorityfeeestimate)
+- [واجهة Helius Priority Fee API](https://docs.helius.dev/solana-apis/priority-fee-api)
+- [إضافة QuickNode Priority Fee Add-on](https://marketplace.quicknode.com/add-on/solana-priority-fee)
+- [واجهة Triton Priority Fees API](https://docs.triton.one/chains/solana/improved-priority-fees-api)
+
+للاطلاع على آليات الرسوم كاملة، راجع [رسوم المعاملات](/developers/docs/core/fees) ودليلنا:
+[كيفية إضافة رسوم الأولوية إلى معاملة](/developers/cookbook/transactions/add-priority-fees).
+
+### تحسين وحدات الحوسبة
+
+الحوسبة على سولانا هي في الواقع مقياس لمقدار العمل الذي ينفذه البرنامج.
+يمكن للمعاملة استخدام 1.4 مليون وحدة حوسبة كحد أقصى، وهو سقف ثابت. أما
+الحدود لكل كتلة ولكل حساب قابل للكتابة فهي مرتبطة بميزات مفعّلة
+([SIMD-0286](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0286-raise-block-limits-to-100M.md)،
+[SIMD-0306](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0306-raise-account-cu-limits.md))
+وتتناسب مع زمن slot بموجب
+[SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md).
+وعند الهدف الحالي البالغ 200 مللي ثانية تبلغ 50 مليون وحدة حوسبة لكل كتلة و20
+مليونًا لكل حساب قابل للكتابة في الكتلة. تحقق من القيم الحالية بالرجوع إلى
+بوابات الميزات المفعّلة؛ ويشرح [ميزانية الحوسبة](/developers/docs/core/fees/compute-budget)
+هذه الآلية.
+
+عند إرسال معاملة، عليك تقدير مقدار الحوسبة
+التي ستُستخدم، وضبط حد وحدات الحوسبة وفقًا لذلك، وهو في الواقع
+طلب لحجز جزء من السعة الإجمالية لمعاملتك. وعمليًا، فإن تقدير وحدات الحوسبة
+المطلوبة لمعاملتك بشكل صحيح أمر حاسم لتضمين معاملتك في
+كتلة (ومهم أيضًا لإدارة رسوم الأولوية الخاصة بك).
+
+تحتوي واجهة سولانا JSON RPC API على طريقة
+[`simulatetransaction`](/developers/docs/rpc/http/simulatetransaction) يمكن
+استخدامها لتقدير وحدات الحوسبة المطلوبة للمعاملة، وتتضمن
+تقديرًا لوحدات الحوسبة التي ستُستخدم.
+وتوفر [`@solana/kit`](https://github.com/anza-xyz/kit) دوال مساعدة
+تقدّر حدود موارد المعاملة وتضبطها على الرسالة في خطوة واحدة
+(باستخدام طريقة `simulatetransaction` في الخلفية). وبالنسبة للمعاملات من الإصدار 1،
+تقدّر هذه الدوال المساعدة أيضًا حد حجم بيانات الحسابات المحمّلة.
+
+```ts
+import {
+  estimateResourceLimitsFactory,
+  estimateAndSetResourceLimitsFactory
+} from "@solana/kit";
+
+const estimateResourceLimits = estimateResourceLimitsFactory({ rpc });
+const estimateAndSetResourceLimits = estimateAndSetResourceLimitsFactory(
+  estimateResourceLimits
+);
+const txWithResourceLimits = await estimateAndSetResourceLimits(tx);
+```
+
+<Info>
+  إذا كنت تبني المعاملات وترسلها باستخدام عميل kit plugin، فلن تحتاج عادةً
+  إلى هذه الخطوة — إذ يضيف العميل تعليمات ميزانية الحوسبة نيابةً عنك
+  عند الإرسال (`.sendTransaction()`). التدفق اليدوي أعلاه مخصص لحالة تجميع
+  المعاملات مباشرةً باستخدام `@solana/kit`.
+</Info>
+
+في بيئة الإنتاج، إذا كنت تكرر نوع المعاملة نفسه عدة مرات،
+ففكّر في تخزين تقدير الحوسبة مؤقتًا لهذا النوع من المعاملات
+لتجنب عبء تقدير وحدات الحوسبة في كل مرة.
+
+### حزم Jito
+
+تجمع حزم Jito عدة معاملات بحيث تُنفَّذ بشكل ذري وبالترتيب
+عندما يضمّها قائد متصل بـ Jito. تُرسل الحزم إلى
+شبكة Jito مع إكرامية (tip)، وهي حافز للتضمين وليست
+ضمانًا له.
+
+**المصادر:**
+
+- [توثيق Jito](https://docs.jito.wtf/lowlatencytxnsend/)
+- [🎥 فيديو: حزم Jito](https://www.youtube.com/watch?v=HZ1pK9i6zx4)
+- [دليل QuickNode حول حزم Jito](https://www.quicknode.com/guides/solana-development/transactions/jito-bundles)
+
+### استراتيجيات إعادة المحاولة
+
+قد تفشل المعاملات لأسباب كثيرة. وعلى عكس واجهات برمجة الدفع التقليدية التي
+تعيد النجاح/الفشل فورًا، تتطلب معاملة سولانا تتبّع
+التأكيد.
+
+**المفاهيم الأساسية:**
+
+- **انتهاء صلاحية blockhash**: تكون المعاملة صالحة لمدة 150 كتلة من
+  blockhash الخاص بها، أي نحو 30 ثانية عند استخدام slots بمدة 200 مللي ثانية. يختلف الزمن بحسب إنتاج
+  الكتل، لذا استخدم `lastValidBlockHeight` لمعرفة انتهاء صلاحية
+  blockhash
+- **عدم تأثير التكرار (Idempotency)**: إعادة إرسال المعاملة الموقّعة نفسها آمنة؛ فهي تحمل
+  التوقيع نفسه وتُنفَّذ مرة واحدة على الأكثر. أما المعاملة المعاد بناؤها بـ
+  blockhash جديد فهي معاملة جديدة، لذا أعد البناء فقط بعد انتهاء صلاحية
+  blockhash الخاص بالمعاملة الأصلية
+- **التراجع الأُسي (Exponential backoff)**: تجنب إغراق الشبكة بإعادة محاولات سريعة
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  sendAndConfirmTransactionFactory,
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED
+} from "@solana/kit";
+
+const rpc = createSolanaRpc(process.env.RPC_URL!);
+const rpcSubscriptions = createSolanaRpcSubscriptions(process.env.RPC_WSS_URL!);
+
+const sendAndConfirmTransaction = sendAndConfirmTransactionFactory({
+  rpc,
+  rpcSubscriptions
+});
+
+// Send with automatic confirmation tracking and block height monitoring
+try {
+  await sendAndConfirmTransaction(signedTransaction, {
+    commitment: "confirmed",
+    // Optional: abort after 45 seconds
+    abortSignal: AbortSignal.timeout(45_000)
+  });
+} catch (e) {
+  if (isSolanaError(e, SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED)) {
+    // Blockhash expired—rebuild transaction with fresh blockhash and retry
+    rebuildAndRetryTransaction(); // implement your own logic for rebuilding and retrying the transaction
+  }
+  throw e;
+}
+```
+
+تتولى `sendAndConfirmTransactionFactory` من `@solana/kit` التحقق الدوري من التأكيد
+وتتبع ارتفاع الكتل تلقائيًا. وتُطلق
+`SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED` عند انتهاء صلاحية blockhash الخاص بالمعاملة،
+مما يشير إلى أنك بحاجة إلى إعادة بناء المعاملة بـ blockhash حديث.
+
+### مصادر إضافية
+
+- [التأكيد والنهائية](/developers/docs/core/transactions/confirmation)
+- [Helius: كيفية إدراج المعاملات على سولانا](https://www.helius.dev/blog/how-to-land-transactions-on-solana)
+- [QuickNode: استراتيجيات لتحسين معاملات سولانا](https://www.quicknode.com/docs/solana/transactions)
+
+## فهم مستويات التأكيد
+
+توفر سولانا ثلاثة مستويات التزام:
+
+| المستوى       | التعريف                | حالة الاستخدام                             |
+| ----------- | ------------------------- | ------------------------------------ |
+| `processed` | داخل كتلة، ولم يُصوَّت عليها بعد | للحصول على ملاحظات فورية في الواجهة فقط    |
+| `confirmed` | مماثل لـ `finalized`       | للشيفرات الحالية؛ ومخطط لإزالته   |
+| `finalized` | معتمد من قِبل validators   | للعرض الموجّه للمستخدم والسجلات      |
+
+تصبح الكتلة نهائية بعد نحو 150 مللي ثانية من إنتاجها، كما يعرض `confirmed`
+الكتلة نفسها، لذا فإن انتظار `finalized` لا يكلّف أي
+وقت إضافي. استخدم `finalized` لأي شيء يغذّي سجلًا رسميًا. وقلّص أي
+مهلة أو إعادة محاولة أو تأخير في الواجهة جرى تحديد حجمه لانتظار يمتد عدة ثوانٍ.
+يشرح [التسوية والنهائية](/developers/docs/defi/finality) كيف تعمل
+النهائية، وأي مستوى يُستخدم مع blockhash ومع النتيجة، ولماذا
+لا تعني نهائية البروتوكول نهائية قانونية.
+
+لمزيد من المعلومات حول التحقق من حالة المعاملة، راجع
+[التفاعل مع سولانا](/developers/docs/payments/interacting-with-solana).
+
+## معالجة الأخطاء
+
+توفر سولانا Kit أخطاءً مُنمّطة عبر `isSolanaError()`. استخدم رموز الأخطاء المحددة
+بدلًا من مطابقة النصوص:
+
+```typescript
+import {
+  isSolanaError,
+  SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED,
+  SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE,
+  SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
+  SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND,
+  SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM,
+  type SolanaErrorCode
+} from "@solana/kit";
+
+function handlePaymentError(error: unknown): {
+  message: string;
+  retryable: boolean;
+} {
+  // Errors arrive wrapped, sometimes several levels deep (for example
+  // "Transaction simulation failed" from client.sendTransaction), with the
+  // specific code further down the `cause` chain. Check every level.
+  const chain: unknown[] = [];
+  for (let c: unknown = error; c; c = isSolanaError(c) ? c.cause : undefined) {
+    chain.push(c);
+  }
+  const has = (code: SolanaErrorCode) =>
+    chain.some((c) => isSolanaError(c, code));
+
+  // Blockhash expired—rebuild and retry
+  if (
+    has(SOLANA_ERROR__BLOCK_HEIGHT_EXCEEDED) ||
+    has(SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND)
+  ) {
+    return { message: "Transaction expired—rebuilding", retryable: true };
+  }
+
+  // Insufficient SOL for fees
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__INSUFFICIENT_FUNDS_FOR_FEE)) {
+    return { message: "Not enough SOL for fees", retryable: false };
+  }
+
+  // Fee payer account has never been funded ("no record of a prior credit")
+  if (has(SOLANA_ERROR__TRANSACTION_ERROR__ACCOUNT_NOT_FOUND)) {
+    return { message: "Fee payer account is not funded", retryable: false };
+  }
+
+  // Insufficient SOL or token balance: the System Program and the Token
+  // programs both return custom error 1. Other programs use code 1 for
+  // other errors, so check `context.index` if your transaction calls them.
+  if (
+    chain.some(
+      (c) =>
+        isSolanaError(c, SOLANA_ERROR__INSTRUCTION_ERROR__CUSTOM) &&
+        c.context.code === 1
+    )
+  ) {
+    return { message: "Insufficient balance", retryable: false };
+  }
+
+  // Unknown error
+  console.error("Payment error:", error);
+  return { message: "Payment failed—please retry", retryable: true };
+}
+```
+
+تُرفض أخطاء محاكاة ما قبل الإرسال بخطأ عام من المستوى الأعلى هو `Transaction simulation
+failed` وتحمل الرمز المحدد في موضع أعمق ضمن سلسلة `cause`، وهذا
+هو سبب فحص المعالج لكل مستوى. أما `BLOCK_HEIGHT_EXCEEDED` فيُطلق في
+المستوى الأعلى.
+
+**رموز الأخطاء الشائعة:**
+
+| رمز الخطأ                   | السبب                 | المعالجة                                                                                                 |
+| ---------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------- |
+| `BLOCK_HEIGHT_EXCEEDED`      | انتهت صلاحية blockhash     | أعد البناء باستخدام blockhash حديث                                                                             |
+| `BLOCKHASH_NOT_FOUND`        | لم يُعثر على blockhash   | أعد البناء باستخدام blockhash حديث                                                                             |
+| `INSUFFICIENT_FUNDS_FOR_FEE` | رصيد SOL غير كافٍ        | موّل حساب دافع الرسوم أو استخدم [تجريد الرسوم](/developers/docs/payments/send-payments/payment-processing/fee-abstraction) |
+| `INSTRUCTION_ERROR__CUSTOM` (الرمز 1) | رصيد SOL أو الرموز غير كافٍ للتحويل | يحتاج المستخدم إلى رصيد أكبر                                                          |
+| `ACCOUNT_NOT_FOUND`          | الحساب مفقود أو دافع الرسوم غير مموَّل | موّل دافع الرسوم، أو أنشئ ATA ضمن المعاملة |
+
+## المعاملات بدون رسوم غاز
+
+يتوقع المستخدمون الدفع بالعملات المستقرة، لا الحصول على SOL لدفع رسوم الشبكة. وتحل
+المعاملات بدون رسوم غاز هذه المشكلة—على غرار كيف لا يفكر مستخدمو Venmo في رسوم ACH.
+راجع
+[تجريد الرسوم](/developers/docs/payments/send-payments/payment-processing/fee-abstraction)
+للاطلاع على التنفيذ الكامل.

@@ -1,0 +1,181 @@
+---
+title: "EIP-2612 trên Solana: Phê duyệt và thực thi trong một giao dịch"
+sidebarTitle: "EIP-2612: Phê duyệt permit"
+description: "Tìm hiểu vì sao Solana không cần hàm permit: kết hợp phê duyệt và hành động trong một giao dịch, đồng thời để bên tài trợ trả phí."
+type: guide
+---
+
+EIP-2612 bổ sung `permit` vào ERC20 để chủ sở hữu token có thể phê duyệt một spender
+bằng chữ ký offchain. Nhờ đó, không cần giao dịch phê duyệt riêng và người khác
+có thể trả phí gas. Giao dịch Solana đã có sẵn cả hai đặc tính này mà không cần
+tiện ích mở rộng cho token.
+
+## Permit giải quyết vấn đề gì trên Ethereum [#what-permit-solves]
+
+Luồng ERC20 tiêu chuẩn cần hai giao dịch: chủ sở hữu phê duyệt một hợp đồng,
+sau đó gọi hợp đồng sẽ chi tiêu token. Chủ sở hữu phải trả gas cho cả hai.
+Với EIP-2612, chủ sở hữu ký một thông điệp EIP-712, và chỉ một lệnh gọi `permit`
+là đặt được hạn mức chi tiêu từ chữ ký đó.
+
+<Columns cols={2}>
+<Card title="ERC20 không có permit">
+
+- Giao dịch 1: `approve(spender, amount)`.
+- Giao dịch 2: hành động gọi `transferFrom`.
+- Chủ sở hữu cần ETH cho cả hai giao dịch.
+
+</Card>
+<Card title="ERC20 với EIP-2612">
+
+- Chủ sở hữu ký một thông điệp có kiểu dữ liệu ở offchain.
+- Một giao dịch gọi `permit` rồi thực hiện hành động.
+- Một relayer có thể gửi giao dịch và trả gas.
+
+</Card>
+</Columns>
+
+## Cách Solana đáp ứng cùng những nhu cầu này [#solana-equivalents]
+
+Ba tính năng của giao thức thay thế cho tiện ích mở rộng permit, và Token Program
+không cần thay đổi:
+
+<Columns cols={3}>
+<Card title="Nhiều instruction trong một giao dịch" href="/developers/docs/core/transactions" arrow>
+
+Đặt phê duyệt và hành động vào cùng một giao dịch. Cả hai cùng thành công hoặc cùng thất bại.
+
+</Card>
+<Card title="Người trả phí riêng" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Một relayer hoặc backend của bạn trả phí, còn chủ sở hữu chỉ ký để ủy quyền.
+
+</Card>
+<Card title="Delegate" href="/developers/docs/tokens/basics/approve-delegate" arrow>
+
+Khi spender cần hành động sau, hãy phê duyệt spender đó làm delegate với một số lượng cố định.
+
+</Card>
+</Columns>
+
+| Nhu cầu | EIP-2612 | Solana |
+| --- | --- | --- |
+| Một bước cho cả phê duyệt và thực thi | `permit` cùng hành động trong một lệnh gọi | Hai instruction trong một giao dịch |
+| Chủ sở hữu không phải trả phí | Một relayer gửi permit đã ký | Relayer ký với vai trò người trả phí |
+| Chống phát lại | Một nonce theo từng chủ sở hữu và thời hạn trong thông điệp đã ký | Recent blockhash của giao dịch, đồng thời quy định thời điểm hết hạn |
+| Định dạng chữ ký | Dữ liệu có kiểu EIP-712 gắn với domain của token | Chữ ký của chủ sở hữu trên chính giao dịch |
+| Thay đổi đối với token | Token phải triển khai tiện ích mở rộng | Không cần. Mọi token đều hoạt động theo cùng một cách. |
+
+## Phê duyệt và thực thi trong một giao dịch [#approve-and-act]
+
+Thêm instruction [`ApproveChecked`](/developers/docs/tokens/basics/approve-delegate)
+và instruction của chương trình bạn vào cùng một giao dịch. Hãy phê duyệt
+đúng số lượng mà instruction tiếp theo sẽ chi tiêu để không còn hạn mức dư. Nếu
+chương trình có thể chi tiêu ít hơn, hãy thêm instruction `Revoke` ở cuối. Một token account chỉ có
+một delegate, nên phê duyệt mới sẽ thay thế phê duyệt hiện có.
+
+```ts
+const instructions = [
+  // Lets the vault's PDA pull up to 1 token from the user's token account.
+  getApproveCheckedInstruction({
+    source: userTokenAccount,
+    mint,
+    delegate: vaultAuthority,
+    owner: user,
+    amount: 1_000_000n,
+    decimals: 6,
+  }),
+  // Your program's instruction, which spends the allowance in the same transaction.
+  depositInstruction,
+];
+```
+
+<Note>
+
+**Thường bạn có thể bỏ qua bước phê duyệt**
+
+Chữ ký của chủ sở hữu áp dụng cho mọi instruction có chủ sở hữu trong danh sách
+signer, và mở rộng đến các CPI mà instruction đó thực hiện. Do đó, chương trình của bạn
+có thể chuyển token của chủ sở hữu trực tiếp mà không cần delegate. Hãy dùng
+phê duyệt khi bạn muốn giới hạn số token mà chương trình có thể di chuyển.
+
+</Note>
+
+## Để bên tài trợ trả phí [#sponsored-transactions]
+
+Để mang lại cho chủ sở hữu trải nghiệm không cần trả gas, hãy đặt một bên tài trợ làm người trả phí. Chủ sở hữu
+và bên tài trợ cùng ký một giao dịch, và chủ sở hữu không cần SOL để
+trả phí. Bên tài trợ cũng có thể chi trả khoản rent đặt cọc cho bất kỳ tài khoản nào mà giao dịch
+tạo ra.
+
+<Steps>
+<Step title="Xây dựng">
+
+Đặt bên tài trợ làm người trả phí và thêm các instruction của chủ sở hữu.
+
+</Step>
+<Step title="Chủ sở hữu ký">
+
+Chữ ký này ủy quyền cho việc phê duyệt và hành động.
+
+</Step>
+<Step title="Bên tài trợ ký">
+
+Chữ ký này ủy quyền cho việc trả phí.
+
+</Step>
+<Step title="Gửi">
+
+Mạng sẽ tính phí vào bên tài trợ.
+
+</Step>
+</Steps>
+
+```ts
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  // The sponsor pays the fee. The user only authorizes the instructions.
+  (m) => setTransactionMessageFeePayerSigner(sponsor, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m),
+);
+
+// Signs with every signer attached to the message: the user and the sponsor.
+const transaction = await signTransactionMessageWithSigners(message);
+```
+
+## Khi bạn vẫn cần chữ ký offchain [#offchain-signatures]
+
+Một số thiết kế thu thập chữ ký ngay bây giờ và hành động dựa trên chữ ký đó sau, ví dụ như sổ lệnh
+hoặc hệ thống intent. Có hai công cụ đáp ứng nhu cầu này:
+
+- **Thông điệp đã ký:** chủ sở hữu ký một thông điệp offchain bằng ví của mình,
+  và chương trình của bạn xác minh thông điệp đó bằng cách kiểm tra một instruction xác minh
+  chữ ký Ed25519 trong cùng giao dịch. Hãy đưa một nonce hoặc ID lệnh vào
+  thông điệp, và để chương trình của bạn ghi nhận nó là đã dùng để mỗi thông điệp đã ký
+  chỉ có hiệu lực một lần. Thêm thời hạn để giới hạn thời gian một chữ ký chưa dùng còn hiệu lực.
+- **[Durable nonce](/developers/docs/core/transactions/durable-nonces):** một
+  giao dịch dùng durable nonce thay cho recent blockhash sẽ không
+  hết hạn, nên relayer có thể gửi nó sau. Giao dịch này cần một nonce account và
+  vẫn hợp lệ cho đến khi nonce authority làm nonce tiến lên. Durable nonce
+  dự kiến sẽ được thay thế vào khoảng đầu năm 2027, vì vậy hãy xem trang được liên kết trước khi bạn
+  xây dựng dựa trên chúng.
+
+## Các bước tiếp theo [#next-steps]
+
+<Columns cols={3}>
+<Card title="Phê duyệt trong hướng dẫn ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#approvals">
+
+So sánh hạn mức chi tiêu ERC20 với delegate của Solana.
+
+</Card>
+<Card title="ERC4337 trên Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Ánh xạ paymaster và smart account sang Solana.
+
+</Card>
+<Card title="Tài trợ phí giao dịch" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Xem một ví dụ đã được kiểm thử về giao dịch chuyển token có bên tài trợ.
+
+</Card>
+</Columns>

@@ -1,0 +1,207 @@
+---
+title: Zeitreise
+description:
+  Stelle die Surfnet-Uhr auf einen absoluten slot, eine epoch oder einen Unix-Timestamp vor oder halte sie komplett an. Nützlich für Tests, die Vesting-Pläne, Lockups, Ablauffristen oder epoch-Grenzen prüfen.
+---
+
+Die Surfpool-Runtime stellt drei Time-Travel-Helper bereit. Jeder setzt die lokale
+Uhr auf ein absolutes Ziel (keinen relativen Offset) und gibt die aktualisierte
+`EpochInfo` zurück, damit Tests prüfen können, dass die Runtime die angeforderte
+Zeit tatsächlich erreicht hat.
+
+| Helper                                               | Ziel                         | Rückgabewert                                  |
+| ---------------------------------------------------- | ------------------------------ | ---------------------------------------- |
+| `time_travel_to_slot` / `timeTravelToSlot`           | Absolute slot-Nummer           | `EpochInfo` mit dem neuen `absolute_slot` |
+| `time_travel_to_epoch` / `timeTravelToEpoch`         | Absolute epoch-Nummer          | `EpochInfo` mit der neuen `epoch`         |
+| `time_travel_to_timestamp` / `timeTravelToTimestamp` | Unix-Timestamp in Millisekunden | `EpochInfo`, die den zugehörigen slot widerspiegelt  |
+
+<Warning>
+  **Nur vorwärts**
+
+  Time Travel kann die Uhr nur **vorwärts** bewegen. Ein Ziel in der
+  Vergangenheit wird abgelehnt statt ignoriert — die Rust-Helper geben ein `Err`
+  zurück, die JS-Helper werfen einen Fehler. Der JS-Fehler ist ein generischer
+  `cheatcode failed: surfnet_timeTravel: ... Internal error` ohne Einheit oder
+  Ziel. Die Details stehen nur im Runtime-Log.
+</Warning>
+
+## Zu einem slot springen
+
+<CodeGroup>
+
+```rust Rust
+use surfpool_sdk::Surfnet;
+
+let surfnet = Surfnet::start().await?;
+let cheats = surfnet.cheatcodes();
+
+let info = cheats.time_travel_to_slot(1_000_000)?;
+assert!(info.absolute_slot >= 1_000_000);
+```
+
+```ts TypeScript
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+try {
+  const info = surfnet.timeTravelToSlot(1_000_000);
+  console.assert(info.absoluteSlot >= 1_000_000);
+} finally {
+  surfnet.stop();
+}
+```
+
+</CodeGroup>
+
+## Zu einer epoch springen
+
+<CodeGroup>
+
+```rust Rust
+let info = cheats.time_travel_to_epoch(420)?;
+assert_eq!(info.epoch, 420);
+```
+
+```ts TypeScript
+const info = surfnet.timeTravelToEpoch(420);
+console.assert(info.epoch === 420);
+```
+
+</CodeGroup>
+
+## Zu einem Unix-Timestamp springen
+
+Übergib den Timestamp in **Millisekunden** seit der Unix-Epoche — dieselbe Einheit
+wie bei `Date.now()` in JavaScript — nicht in Sekunden. Die Runtime berechnet den
+nächstgelegenen slot zu diesem Zeitpunkt.
+
+<CodeGroup>
+
+```rust Rust
+// 2030-01-01T00:00:00Z
+let info = cheats.time_travel_to_timestamp(1_893_456_000_000)?;
+```
+
+```ts TypeScript
+// 2030-01-01T00:00:00Z
+const info = surfnet.timeTravelToTimestamp(1_893_456_000_000);
+```
+
+</CodeGroup>
+
+<Warning>
+  **Die Uhr meldet Sekunden, keine Millisekunden**
+
+  Jeder Timestamp, den du aus der Runtime zurücklesen kannst, ist in **Sekunden**
+  angegeben — der `unix_timestamp` des onchain-Sysvars `Clock` sowie der
+  [`ClockValue`](/developers/docs/tools/surfpool/sdk/js-reference#clockvalue), der vom
+  Event `systemClockUpdated` übermittelt wird. Wenn du einen dieser Werte direkt an
+  einen Time-Travel-Helper zurückgibst, entspricht er einem Zeitpunkt Anfang 1970,
+  sodass der Aufruf als Ziel in der Vergangenheit abgelehnt wird. Multipliziere
+  vorher mit 1000.
+</Warning>
+
+```ts
+// WRONG — `unixTimestamp` is in seconds, so this is a past target.
+surfnet.timeTravelToTimestamp(clock.unixTimestamp + 3600);
+
+// RIGHT — convert to milliseconds.
+surfnet.timeTravelToTimestamp((clock.unixTimestamp + 3600) * 1000);
+```
+
+## Die Uhr anhalten und fortsetzen
+
+Time Travel springt zu einem Ziel; das Anhalten verhindert, dass die Uhr überhaupt
+weiterläuft. `surfnet_pauseClock` stoppt die slot-Produktion und den Zeitfortschritt,
+bis `surfnet_resumeClock` ausgeführt wird — nutze es, wenn ein Test slot und
+Timestamp über mehrere Assertions hinweg konstant halten muss.
+
+Weder das Rust SDK noch die Klasse `Surfnet` in `@solana/surfpool` kapselt diese
+beiden Cheatcodes. Rufe sie über das
+[Kit-Plugin](/developers/docs/tools/surfpool/sdk/kit-plugin) oder direkt per JSON-RPC auf.
+
+```ts
+const paused = await client.cheatcodes.pauseClock().send();
+
+// Nothing advances until the clock is resumed, so this is the only thing that
+// moves the slot.
+await client.cheatcodes
+  .timeTravel({ absoluteSlot: paused.absoluteSlot + 1_000n })
+  .send();
+
+await client.cheatcodes.resumeClock().send();
+```
+
+Beide Cheatcodes geben eine `EpochInfo` zurück — den Zustand der Uhr im Moment des
+Anhaltens bzw. nach dem Fortsetzen. Beachte die zwei Dinge, die diese Struktur _nicht_ enthält:
+
+- **Kein Timestamp.** `EpochInfo` hat kein Zeitfeld. Lies stattdessen die simulierte
+  Unix-Zeit aus dem Sysvar `Clock`: `getAccountInfo` auf
+  `SysvarC1ock11111111111111111111111111111111` mit `jsonParsed`-Encoding —
+  ebenfalls in Sekunden.
+- **Kein Pause-Flag.** Keine RPC-Methode meldet, ob die Uhr aktuell angehalten ist.
+  Aus den SDKs kannst du das
+  [`clockUpdate`-Event](/developers/docs/tools/surfpool/sdk/events) beobachten, das mit einem
+  `clockCommand` ausgelöst wird, sobald ein Anhalten, Fortsetzen oder eine
+  Intervalländerung ausgeführt wird. Andernfalls verfolge den Zustand in deinem Test selbst.
+
+## Häufige Muster
+
+### Ein Lockup- oder Vesting-Fenster testen
+
+Das folgende Beispiel ist nur eine Skizze — `assertWithdrawFails` und
+`assertWithdrawSucceeds` sind Platzhalter für die clientseitigen Helper, die deine
+Test-Suite zur Prüfung des RPC-Verhaltens verwendet.
+
+```ts
+import { Surfnet } from "@solana/surfpool";
+
+const surfnet = Surfnet.start();
+const beneficiary = Surfnet.newKeypair();
+
+// 1. Set up a vesting account that unlocks at slot 1,000,000.
+surfnet.setAccount(/* ...lockup program state... */);
+
+// 2. Verify withdrawal fails before unlock.
+await assertWithdrawFails(surfnet.rpcUrl, beneficiary);
+
+// 3. Travel past the unlock slot.
+surfnet.timeTravelToSlot(1_000_001);
+
+// 4. Verify withdrawal succeeds.
+await assertWithdrawSucceeds(surfnet.rpcUrl, beneficiary);
+
+surfnet.stop();
+```
+
+### Ein Multi-epoch-Szenario durchspielen
+
+<Warning>
+  **Dazwischenliegende slots werden übersprungen**
+
+  Time Travel springt direkt zum Ziel — beim Wechsel von epoch 1 zu epoch 5 werden
+  die slots dazwischen übersprungen. Wenn dein Programm jede dazwischenliegende
+  epoch-Grenze auslösen muss (zum Beispiel, um Belohnungen pro epoch gutzuschreiben),
+  rufe `time_travel_to_epoch` einmal pro epoch auf, mit allen nötigen Transaktionen
+  dazwischen.
+</Warning>
+
+```rust
+for epoch in 2..=5 {
+    cheats.time_travel_to_epoch(epoch)?;
+    surfnet.rpc_client().send_transaction(&claim_rewards_tx)?;
+}
+```
+
+## Struktur von EpochInfo
+
+Beide SDKs geben ein Objekt in der Form von `EpochInfo` mit diesen Feldern zurück:
+
+| Feld             | Rust                             | JS                          |
+| ----------------- | -------------------------------- | --------------------------- |
+| Absoluter slot     | `absolute_slot: u64`             | `absoluteSlot: number`      |
+| slot innerhalb der epoch | `slot_index: u64`                | `slotIndex: number`         |
+| slots pro epoch   | `slots_in_epoch: u64`            | `slotsInEpoch: number`      |
+| epoch-Nummer      | `epoch: u64`                     | `epoch: number`             |
+| Blockhöhe      | `block_height: u64`              | `blockHeight: number`       |
+| Anzahl der Transaktionen | `transaction_count: Option<u64>` | `transactionCount?: number` |

@@ -1,0 +1,325 @@
+---
+title: Xác thực và vai trò
+description:
+  Xác thực JWT và kiểm soát truy cập dựa trên vai trò trong Private Channels
+---
+
+## Tổng quan
+
+Private Channels bao gồm một Auth Service tùy chọn, dùng để kiểm soát quyền truy cập gateway
+bằng xác thực JWT và kiểm soát truy cập dựa trên vai trò (RBAC). Khi
+tắt xác thực, gateway chấp nhận mọi kết nối. Khi bật xác thực,
+client phải gửi kèm một JWT hợp lệ trong mỗi yêu cầu.
+
+Trang này dành cho cả hai nhóm đối tượng:
+
+- **Nhà phát triển** - đăng ký, đăng nhập, xác minh ví và gửi các yêu cầu
+  đã xác thực
+- **Operator** - bật auth service, cấu hình `JWT_SECRET` và
+  cấp vai trò `operator`
+
+## Bật xác thực
+
+Xác thực được bật bằng cách đặt `JWT_SECRET` (không để trống) trên cả
+gateway và Auth Service. Auth Service cũng yêu cầu
+`AUTH_DATABASE_URL`.
+
+Khi `JWT_SECRET` chưa được đặt, gateway hoạt động ở chế độ mở; không cần
+token.
+
+> **Docker Compose:** Auth service là một profile của Docker Compose và **không
+> được khởi động theo mặc định**. Để bao gồm nó, hãy thêm `--profile auth` vào lệnh
+> `docker compose` của bạn, kèm theo `--env-file .env` để các giá trị bí mật như
+> `JWT_SECRET` và `POSTGRES_PASSWORD` được nạp đúng (Compose sẽ tắt tính năng
+> tự động nạp `.env` khi có bất kỳ cờ `--env-file` nào được truyền vào):
+>
+> ```bash
+> docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+> ```
+
+## API của Auth Service
+
+Tất cả endpoint đều nằm dưới `/auth`. Auth service lắng nghe trên `AUTH_PORT`
+(mặc định `8903`).
+
+### `POST /auth/register`
+
+Tạo tài khoản mới. Mọi người dùng đều được đăng ký với vai trò `user`.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+- Tên người dùng: 5-32 ký tự, gồm chữ và số cùng `_` và `-`
+- Mật khẩu: 6-128 ký tự
+- Trả về người dùng vừa tạo; mật khẩu không bao giờ được trả về
+
+### `POST /auth/login`
+
+Xác thực và nhận một JWT đã ký có hiệu lực trong 24 giờ.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+Trả về `{ "token": "<jwt>" }`. Cả tên người dùng sai và mật khẩu sai đều trả về
+`401` để ngăn việc dò tìm tên người dùng.
+
+### `POST /auth/challenge-wallet`
+
+Yêu cầu một challenge ký để chứng minh quyền sở hữu ví Solana. Yêu cầu có
+JWT hợp lệ; request không có body.
+
+Trả về một message, nonce và thời hạn. Challenge hết hạn sau 10 phút. Hãy ký
+`message` đúng như được trả về; nó nêu rõ id người dùng và nonce:
+
+```json
+{
+  "message": "PrivateChannel wallet verification\nuser: <uuid>\nnonce: <uuid>\nexpires: <unix>",
+  "nonce": "<uuid>",
+  "expires_at": "<iso8601>"
+}
+```
+
+### `POST /auth/verify-wallet`
+
+Gửi challenge đã ký để đăng ký ví là đã xác minh. Yêu cầu có JWT
+hợp lệ.
+
+```json
+{
+  "pubkey": "<base58 pubkey>",
+  "nonce": "<uuid from challenge>",
+  "signature": "<base58 Ed25519 signature>"
+}
+```
+
+Dịch vụ dựng lại message challenge, xác minh chữ ký Ed25519
+và lưu ví. Mỗi nonce chỉ được dùng một lần; các yêu cầu phát lại sẽ bị
+từ chối với `400 invalid or expired challenge`.
+
+Trả về `{ "pubkey": "<base58>", "created_at": "<iso8601>" }`.
+
+### `GET /auth/wallets`
+
+Liệt kê tất cả ví đã xác minh của người dùng đã xác thực. Yêu cầu có JWT hợp lệ.
+
+### `DELETE /auth/wallets/{pubkey}`
+
+Gỡ một ví đã xác minh khỏi tài khoản của người dùng đã xác thực. Yêu cầu có JWT
+hợp lệ. Trả về `204` nếu thành công, hoặc `400 wallet not associated with this user` nếu
+ví không được gắn với người dùng.
+
+### `GET /health`
+
+Kiểm tra liveness. Trả về `200` với body trống. Không yêu cầu xác thực.
+
+## Cấu trúc JWT
+
+Token dùng thuật toán HS256 và hết hạn sau 24 giờ kể từ khi phát hành.
+
+| Claim  | Giá trị                           |
+| ------ | ------------------------------- |
+| `sub`  | UUID của người dùng                       |
+| `role` | `"user"` hoặc `"operator"`        |
+| `iss`  | `"private-channel-auth"`        |
+| `aud`  | `"private-channel-gateway"`     |
+| `exp`  | Unix timestamp (24 giờ kể từ khi phát hành) |
+
+> `iss` và `aud` có trong payload của JWT nhưng được xác thực bởi cấu hình JWT
+> của gateway, không được giải tuần tự hóa vào struct claim của ứng dụng.
+> Mã ở tầng ứng dụng chỉ truy cập được `sub`, `role` và `exp`.
+
+Truyền token trong header `Authorization`:
+
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+## Vai trò
+
+### user
+
+Vai trò mặc định khi đăng ký.
+
+- Quyền truy cập chỉ giới hạn ở các ví đã xác minh của chính người dùng
+- Bị chặn: `getBlock`, `getTransaction`, `simulateTransaction`
+- Được phép: gọi `Deposit` trên Escrow Program, khởi tạo việc rút tiền qua
+  `WithdrawFunds`
+
+### operator
+
+Vai trò nâng cao. Phải được cấp trực tiếp; không có cách tự phục vụ nào để
+nâng cấp từ `user` lên `operator`.
+
+**Cấp vai trò** bằng Admin CLI (`auth-admin`, được cài sẵn trong Docker image
+của các dịch vụ). Công cụ này đọc URL cơ sở dữ liệu auth từ `AUTH_DATABASE_URL` và
+xác định người dùng theo tên người dùng:
+
+```bash
+export AUTH_DATABASE_URL=postgres://<user>:<password>@<host>/<db>
+
+auth-admin set-role --username alice --role operator
+```
+
+Cũng có thể dùng SQL trực tiếp:
+
+<Warning>
+  Đây là thao tác cơ sở dữ liệu đặc quyền. Hãy hạn chế quyền truy cập vào cơ sở dữ liệu
+  của Auth Service cho phù hợp và kiểm tra mọi thay đổi vai trò.
+</Warning>
+
+```sql
+UPDATE private_channel_auth.users SET role = 'operator' WHERE username = 'alice';
+```
+
+**Đăng ký ví mà không qua luồng tự xác minh (Admin CLI, `auth-admin`,
+cùng các biến môi trường như trên):**
+
+```bash
+auth-admin attach-wallet --username alice --pubkey <base58-pubkey>
+```
+
+Lệnh này chèn trực tiếp một ví đã xác minh vào bảng `verified_wallets`,
+bỏ qua luồng challenge/verify. Áp dụng ràng buộc duy nhất trên
+`(user_id, pubkey)`. Lệnh này **không** tự cấp vai trò `operator`; hãy dùng
+`set-role` hoặc câu lệnh SQL update ở trên cho việc đó. Lệnh này dùng để gắn
+ví vào một tài khoản (ví dụ: tài khoản dịch vụ) mà không cần luồng
+challenge/verify tương tác.
+
+**Khả năng:**
+
+- Bỏ qua mọi kiểm tra quyền sở hữu ví
+- Toàn quyền truy cập mọi phương thức RPC của gateway, bao gồm `getBlock`,
+  `getTransaction`, `simulateTransaction`
+- Bắt buộc cho: `ReleaseFunds`, `ResetSmtRoot` (`RotateBitmap` trên upstream `main`)
+
+## Luồng xác thực đầy đủ
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Auth as Auth Service
+
+    Client->>Auth: POST /auth/register { username, password }
+    Auth-->>Client: created user (role: "user")
+
+    Client->>Auth: POST /auth/login { username, password }
+    Auth-->>Client: { token: "<jwt>" }
+
+    Note over Client: Include JWT in subsequent requests:<br/>Authorization: Bearer <token>
+
+    Client->>Auth: POST /auth/challenge-wallet
+    Auth-->>Client: { message, nonce, expires_at }
+
+    Note over Client: Sign message with wallet private key (Ed25519)
+
+    Client->>Auth: POST /auth/verify-wallet { pubkey, nonce, signature }
+    Auth-->>Client: { pubkey, created_at }
+
+    Note over Client: Wallet verified - gateway now allows access<br/>to accounts owned by this wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a738ffd1c227">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm.svg" alt="Full Authentication Flow diagram" />
+</div>
+
+## Gửi yêu cầu đã xác thực
+
+Gửi token kèm theo mọi yêu cầu tới gateway. Ví dụ này đọc số dư của
+token account của channel người dùng, vai trò `user` được phép truy vấn vì
+chủ sở hữu của account là một trong các ví đã xác minh của người dùng:
+
+```typescript
+import { address } from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(walletAddress),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const response = await fetch("http://localhost:8899/", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${jwtToken}`
+  },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTokenAccountBalance",
+    params: [channelAta]
+  })
+});
+const data = await response.json();
+```
+
+RPC của channel chỉ phục vụ các phương thức trong
+[ma trận truy cập](#rpc-method-access-matrix) bên dưới. Không có `getBalance`, vì vậy
+hãy đọc số dư token bằng `getTokenAccountBalance`.
+
+## Endpoint của Gateway
+
+Các endpoint này không yêu cầu xác thực:
+
+| Endpoint  | Phương thức | Mô tả                               | Thành công                  | Thất bại                     |
+| --------- | ------ | ----------------------------------------- | ------------------------ | --------------------------- |
+| `/health` | GET    | Kiểm tra liveness                            | `200 {"status":"ok"}`    | -                           |
+| `/ready`  | GET    | Kiểm tra readiness chuyên sâu; thăm dò các node ghi và node đọc | `200 {"status":"ready"}` | `503 {"status":"degraded"}` |
+
+Để xem tài liệu tham khảo về `JWT_SECRET` và các biến môi trường của gateway, hãy xem
+[Tài liệu tham khảo cấu hình](/developers/docs/tools/private-channels/operators/configuration).
+
+## Ma trận truy cập phương thức RPC
+
+Gateway nhận diện các phương thức sau. Khi `JWT_SECRET` được đặt,
+quyền truy cập phụ thuộc vào vai trò trong JWT:
+
+| Phương thức                        | Định tuyến      | Không có JWT | `user`           | `operator` |
+| ----------------------------- | ---------- | ------ | ---------------- | ---------- |
+| `sendTransaction`             | Node ghi | ✓      | ✓                | ✓          |
+| `getLatestBlockhash`          | Node đọc  | ✓      | ✓                | ✓          |
+| `getSlot`                     | Node đọc  | ✓      | ✓                | ✓          |
+| `getRecentBlockhash`          | Node đọc  | ✓      | ✓                | ✓          |
+| `getSignatureStatuses`        | Node đọc  | ✓      | ✓                | ✓          |
+| `getTransactionCount`         | Node đọc  | ✓      | ✓                | ✓          |
+| `getFirstAvailableBlock`      | Node đọc  | ✓      | ✓                | ✓          |
+| `getBlocks`                   | Node đọc  | ✓      | ✓                | ✓          |
+| `getBlocksWithLimit`²         | Node đọc  | ✓      | ✓                | ✓          |
+| `getBlockHeight`²             | Node đọc  | ✓      | ✓                | ✓          |
+| `getEpochInfo`                | Node đọc  | ✓      | ✓                | ✓          |
+| `getEpochSchedule`            | Node đọc  | ✓      | ✓                | ✓          |
+| `getRecentPerformanceSamples` | Node đọc  | ✓      | ✓                | ✓          |
+| `getBlockTime`                | Node đọc  | ✓      | ✓                | ✓          |
+| `getVoteAccounts`             | Node đọc  | ✓      | ✓                | ✓          |
+| `getSupply`                   | Node đọc  | ✓      | ✓                | ✓          |
+| `getSlotLeaders`              | Node đọc  | ✓      | ✓                | ✓          |
+| `isBlockhashValid`            | Node đọc  | ✓      | ✓                | ✓          |
+| `getAccountInfo`              | Node đọc  | 401    | giới hạn theo quyền sở hữu¹ | ✓          |
+| `getTokenAccountBalance`      | Node đọc  | 401    | giới hạn theo quyền sở hữu¹ | ✓          |
+| `getSignaturesForAddress`     | Node đọc  | 401    | giới hạn theo quyền sở hữu¹ | ✓          |
+| `getBlock`                    | Node đọc  | 401    | 403              | ✓          |
+| `getTransaction`              | Node đọc  | 401    | 403              | ✓          |
+| `simulateTransaction`         | Node đọc  | 401    | 403              | ✓          |
+
+¹ **Giới hạn theo quyền sở hữu**: với một SPL Token account (trường owner là `TokenkegQ...`
+hoặc `TokenzQ...`, dữ liệu tối thiểu 165 byte), gateway kiểm tra xem trường
+`owner` hoặc `delegate` có khớp với một trong các ví đã xác minh của người dùng
+đã xác thực hay không. Với bất kỳ loại account nào khác (ví System Program, hoặc một
+PDA không xác định), gateway thay vào đó kiểm tra xem bản thân pubkey được truy vấn có phải là một trong các ví
+đã xác minh của người dùng hay không, vì các account như vậy không có trường owner/delegate để kiểm tra.
+Nếu một trong hai kiểm tra thất bại, kết quả trả về là 403.
+
+² Không được cung cấp tại commit `c9e2240`, phiên bản mà các tài liệu này nhắm tới; upstream
+`main` có bổ sung.

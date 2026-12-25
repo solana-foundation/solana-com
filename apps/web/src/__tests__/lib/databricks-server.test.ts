@@ -6,6 +6,7 @@ import {
   DataApiResponseError,
   getDataApiConfig,
   getDataApiMetricRows,
+  parseDefaultOff,
 } from "@/lib/databricks/server";
 
 function jsonResponse(status: number, body: unknown) {
@@ -52,6 +53,7 @@ describe("data-api metrics client", () => {
       jsonResponse(200, {
         source: "databricks",
         data: {
+          defaultOff: { DeFi: ["Artemis"] },
           generatedAt: "2026-09-10T10:08:27.042247+00:00",
           truncated: false,
           rows: [
@@ -86,6 +88,7 @@ describe("data-api metrics client", () => {
       headers: { "x-api-key": "test-key" },
     });
     expect(result).toEqual({
+      defaultOff: { DeFi: ["Artemis"] },
       generatedAt: "2026-09-10T10:08:27.042247+00:00",
       rows: [
         {
@@ -98,6 +101,23 @@ describe("data-api metrics client", () => {
       ],
       truncated: false,
     });
+  });
+
+  it("treats a missing or malformed defaultOff as no providers off", () => {
+    expect(parseDefaultOff(undefined)).toEqual({});
+    expect(parseDefaultOff(null)).toEqual({});
+    expect(parseDefaultOff(["Artemis"])).toEqual({});
+    expect(parseDefaultOff("DeFi")).toEqual({});
+  });
+
+  it("keeps only string provider names in defaultOff", () => {
+    expect(
+      parseDefaultOff({
+        DeFi: ["Artemis", 3, null],
+        Overview: "Artemis",
+        Stablecoins: [],
+      }),
+    ).toEqual({ DeFi: ["Artemis"] });
   });
 
   it("falls back to the current time when data-api omits generatedAt", async () => {

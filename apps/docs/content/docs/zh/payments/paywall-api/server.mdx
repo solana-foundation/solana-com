@@ -1,0 +1,175 @@
+---
+title: "添加到你的服务器"
+description:
+  "通过设置支出上限，从客户端为你的端点付费，在本地测试网络上运行服务器和客户端，并将处理程序移入你自己的应用。"
+---
+
+import Stepper from "/snippets/paths/en/paywall-api/stepper-3.mdx";
+import Config from "/snippets/examples/paths/payments/checkout/config.mdx";
+import Verify from "/snippets/examples/paths/payments/checkout/verify.mdx";
+import X402Types from "/snippets/examples/paths/payments/paywall-api/types.mdx";
+import PaywallServer from "/snippets/examples/paths/payments/paywall-api/server.mdx";
+import PaywallClient from "/snippets/examples/paths/payments/paywall-api/client.mdx";
+import PaywallRun from "/snippets/examples/paths/payments/paywall-api/run.mdx";
+import Rpc from "/snippets/concepts/en/rpc.mdx";
+import Commitment from "/snippets/concepts/en/commitment.mdx";
+
+<Stepper />
+
+这一步会把服务器放进你本机上的项目中，添加为其付费的客户端，并在本地测试网络或 devnet 上运行两者。
+
+## 1. 创建项目
+
+你需要 Node.js 20.18 或更高版本。付费墙与“构建结账”教程共用 `solana-payments` 项目：其文件放在 `paywall-api/` 中，紧邻它复用了两个文件的 `checkout/` 文件夹。所有命令都在 `solana-payments` 中运行。如果你已完成结账教程，请直接跳到[第 2 步](#2-save-the-server)。否则，请创建项目：
+
+```bash Terminal
+mkdir -p solana-payments/checkout solana-payments/paywall-api && cd solana-payments
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana-program/token
+npm install --save-dev tsx
+```
+
+`"type": "module"` 让脚本可以使用顶层 `await`。`tsx` 可直接运行 TypeScript 文件。这些示例已使用 `@solana/kit` 8.4 和 `@solana-program/token` 0.17 测试通过。
+
+服务器和客户端从环境变量中读取网络设置，默认使用 devnet。将其保存为 `checkout/config.ts`：
+
+<Config />
+
+<Rpc />
+
+服务器使用结账教程中的 `verifyPayment` 检查每笔已结算的付款。将其保存为 `checkout/verify-payment.ts`：
+
+<Verify />
+
+## 2. 保存服务器
+
+将上一步中的两个文件分别保存为 `paywall-api/x402.ts` 和 `paywall-api/server.ts`：
+
+<X402Types />
+
+`x402.ts` 读取 `X402_NETWORK` 的方式与 `config.ts` 相同，默认值为 devnet 的 CAIP-2 标识符。
+
+<PaywallServer />
+
+## 3. 从客户端付款
+
+`fetchWithPayment` 的用法与 `fetch` 相同，但在收到 `402` 时会自动付款。`createPaymentHeader` 会选择 USDC 选项，拒绝任何高于 `maxAmount` 的价格，并签署一笔转给 `payTo` 的 USDC 转账。随后 `fetchWithPayment` 会在 `X-PAYMENT` 标头中附上已签名的交易并重试。将其保存为 `paywall-api/client.ts`：
+
+<PaywallClient />
+
+对于你提供钱包的每个客户端（包括 AI 智能体），都要设置 `maxAmount`，即单个请求的最高花费。
+
+## 4. 在本机上运行
+
+这个脚本同时扮演双方角色。它会在 3000 端口启动付费墙服务器，价格为 0.001 USDC，收款方是一个新钱包，脚本会为其开立 USDC 账户；然后发出四个请求：一个不付款，一个付款，一个重复发送同一笔付款，还有一个来自客户端的请求，该客户端的 `maxAmount` 为 500，低于 1,000 的价格。将其保存为 `paywall-api/run.ts`：
+
+<PaywallRun />
+
+脚本使用密钥文件以客户端身份付款：即 `CLIENT_KEYPAIR` 所指定的文件，或 Solana CLI 的默认文件 `~/.config/solana/id.json`。如果你还没有，请将下面的内容保存为 `solana-payments` 中的 `keygen.ts`。它会以相同格式写入一个新的密钥文件并打印其地址：
+
+```ts keygen.ts
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+
+// Writes a new key file in the Solana CLI format (64 bytes as a JSON array).
+const keyPath = join(homedir(), ".config", "solana", "id.json");
+if (existsSync(keyPath)) throw new Error(`${keyPath} exists; not overwriting it`);
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const bytes = new Uint8Array([
+  ...privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32),
+  ...publicKey.export({ format: "der", type: "spki" }).subarray(-32),
+]);
+mkdirSync(dirname(keyPath), { recursive: true });
+writeFileSync(keyPath, JSON.stringify([...bytes]), { mode: 0o600 });
+console.log(`Address: ${(await createKeyPairSignerFromBytes(bytes)).address}`);
+```
+
+```bash Terminal
+npx tsx keygen.ts
+```
+
+密钥文件就是私钥，请勿将其纳入版本控制。
+
+客户端需要 SOL 来支付手续费，并且在代码所用的同一个 USDC mint 上至少持有 0.001 USDC。请选择一个网络：
+
+<Tabs>
+<Tab title="Local (Surfpool)">
+
+1. 安装 [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)
+   并启动一个从 devnet 复制账户的本地网络，这样代码所用的 devnet
+   USDC mint 就会存在于本地。它在启动时会向
+   `~/.config/solana/id.json` 空投 SOL（请先创建密钥文件）：
+
+   ```bash Terminal
+   surfpool start --network devnet
+   ```
+
+2. 在另一个终端中，进入 `solana-payments`，使用 Surfpool 的
+   [`surfnet_setTokenAccount`](/developers/docs/tools/surfpool/rpc/cheatcodes)
+   cheatcode 给客户端 1 个测试 USDC。将 `<client address>` 替换为你的密钥文件对应的地址：
+
+   ```bash Terminal
+   curl http://127.0.0.1:8899 -s -X POST -H "Content-Type: application/json" -d '
+     {"jsonrpc": "2.0", "id": 1, "method": "surfnet_setTokenAccount",
+      "params": ["<client address>", "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+                 {"amount": 1000000, "state": "initialized"},
+                 "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"]}'
+   ```
+
+3. 将代码指向 Surfpool。`X402_NETWORK` 保持其 devnet 默认值即可，
+   因为 Surfpool 复制的是 devnet：
+
+   ```bash Terminal
+   export RPC_URL=http://127.0.0.1:8899
+   export RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900
+   ```
+
+</Tab>
+<Tab title="Devnet">
+
+不要设置 `RPC_URL` 和 `RPC_SUBSCRIPTIONS_URL`。将客户端的地址粘贴到 [Solana Faucet](https://faucet.solana.com/) 以获取 devnet SOL，并粘贴到 [Circle 的水龙头](https://faucet.circle.com/)（选择 **Solana Devnet**）以获取 devnet USDC。
+
+</Tab>
+</Tabs>
+
+然后运行脚本：
+
+```bash Terminal
+npx tsx paywall-api/run.ts
+```
+
+预期会看到脚本下方显示的四个响应（其中的地址和签名为你自己的）：带有价格的 `402`，带有天气预报和已结算签名的 `200`，对同一个 `X-PAYMENT` 标头返回的 `402 payment already used`，以及超出上限的客户端拒绝付款、不签署任何内容。3000 端口被占用了？请换一个端口运行，例如 `PORT=3001 npx tsx paywall-api/run.ts`。
+
+### 改为运行测试
+
+这些页面上的代码及其测试位于文档仓库的 `packages/docs-examples/paths/payments/paywall-api` 目录下。测试会启动自己的 Surfpool 网络并为测试客户端充值，因此你不需要 Surfpool CLI、密钥、SOL 或 USDC。它还会检查格式错误的 `X-PAYMENT` 标头会得到 `402` 且不会导致服务器停止，以及 `payTo` 收到的金额恰好等于价格：
+
+```sh Terminal
+git clone https://github.com/solana-foundation/solana-com.git
+cd solana-com
+corepack enable
+pnpm install
+pnpm --filter @workspace/docs-examples exec vitest run paths/payments/paywall-api
+```
+
+<Note>
+  完整示例位于
+  [`packages/docs-examples/paths/payments/paywall-api`](https://github.com/solana-foundation/solana-com/tree/main/packages/docs-examples/paths/payments/paywall-api)。
+</Note>
+
+<Note>
+  如果 `~/.config/solana/id.json` 处没有 Solana CLI 密钥文件，测试设置会在那里创建一个。若不想把它放进你的主目录，请将 `HOME` 设置为一个临时文件夹后再运行测试。
+</Note>
+
+## 5. 将其移入你的应用
+
+你的服务器需要四个文件：`paywall-api/x402.ts`、`paywall-api/server.ts`、`checkout/config.ts` 和 `checkout/verify-payment.ts`。付款方项目需要 `paywall-api/client.ts`、`paywall-api/x402.ts` 和 `checkout/config.ts`。如果你把它们都放进同一个文件夹，请将导入路径 `../checkout/config` 和 `../checkout/verify-payment` 改为 `./config` 和 `./verify-payment`。安装 `@solana/kit` 和 `@solana-program/token`。然后使用你的钱包地址和以 USDC 基础单位表示的价格（`1_000n` 即 0.001 USDC）调用 `createPaywallServer({ payTo, price })`，并对其返回的服务器调用 `listen`。在第一笔付款之前，`payTo` 钱包的 USDC 账户必须已经存在。
+
+处理程序只使用请求方法、URL 和 `X-PAYMENT` 标头，并设置状态码、标头和 JSON 响应体。若要使用 Express、Fastify 或 Hono，请将 `createServer` 回调的主体移入你付费路由的路由处理程序中。`usedSignatures` 集合必须像这里一样由所有请求共享。
+
+<Commitment />
+
+服务器只有在付款达到 *confirmed*（已确认）状态后才会响应付费请求，因此在公共网络上，预计响应时间会比平常大约多出一个确认时间。

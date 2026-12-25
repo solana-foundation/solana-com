@@ -1,0 +1,130 @@
+---
+title: CPIの実行と権限
+sidebarTitle: "CPIの実行と権限"
+description:
+  Solanaランタイムにおける11ステップのCPI実行フロー、権限拡張ルール、再入制限、認可済みプログラムのチェックについて解説します。
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/programs/program-execution
+related:
+  - /developers/docs/core/cpi/cpi-cost-model
+  - /developers/docs/core/accounts/modification-rules
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI execution flow, Privilege rules */}
+
+<Info>
+  **概要**
+
+  CPIは、権限チェック、アカウント変換、データ同期を含む11のランタイムステップを経由します。最大呼び出し深度は5です（[SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth)では9）。権限ルールにより、呼び出し先が呼び出し元に付与された範囲を超えて権限を昇格させることはできません。
+</Info>
+
+## 権限ルール
+
+CPIは、呼び出し元のアカウント権限を厳格な制約のもとで呼び出し先に引き継ぎます。ランタイムは[`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L293-L432)で次のルールをチェックします:
+
+| シナリオ                                                                                               | 許可 | チェック箇所                                                                                                           | エラー                  |
+| ------------------------------------------------------------------------------------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| 呼び出し元がアカウントを書き込み可能として渡し、呼び出し先も書き込み可能として指定する                                               | はい      | --                                                                                                                          | --                     |
+| 呼び出し元がアカウントを読み取り専用として渡し、呼び出し先が書き込み可能として指定する                                              | いいえ       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L388-L390) | `PrivilegeEscalation`  |
+| 呼び出し元がアカウントを書き込み可能として渡し、呼び出し先が読み取り専用として指定する                                              | はい      | --                                                                                                                          | --                     |
+| 呼び出し元がアカウントを署名者として渡し、呼び出し先も署名者として指定する                                                   | はい      | --                                                                                                                          | --                     |
+| 呼び出し元がアカウントを非署名者として渡し、呼び出し先が署名者として指定し、そのアカウントが呼び出し元のseedから導出されたPDAである | はい      | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L395-L399) | --                     |
+| 呼び出し元がアカウントを非署名者として渡し、呼び出し先が署名者として指定し、そのアカウントが呼び出し元由来のPDAではない             | いいえ       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L395-L399) | `PrivilegeEscalation`  |
+| 呼び出し元がアカウントを署名者として渡し、呼び出し先が非署名者として指定する                                               | はい      | --                                                                                                                          | --                     |
+| プログラムAが自分自身を直接呼び出す（A -> A）                                                               | はい      | [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259)                   | --                     |
+| プログラムAがBを呼び出し、BがAを呼び出す（間接的な再入）                                                  | いいえ       | [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259)                   | `ReentrancyNotAllowed` |
+| native loader、bpf_loader、bpf_loader_deprecated、またはプリコンパイルへのCPI                                 | いいえ       | [`check_authorized_program`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L193-L222)            | `ProgramNotSupported`  |
+| アカウントがトランザクション内に見つからない                                                                       | いいえ       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L310-L321) | `MissingAccount`       |
+
+権限ルールは次のようにまとめられます:
+
+1. **書き込み権限は昇格できません。** 呼び出し元がアカウントを読み取り専用として指定した場合、呼び出し先はそれを書き込み可能として指定できません。
+2. **署名者権限には認可が必要です。** アカウントが呼び出し先で署名者になれるのは、(a) 呼び出し元ですでに署名者であった場合、または (b) `invoke_signed`を介して呼び出し元プログラムのseedから導出されたPDAである場合に限られます。
+3. **権限の縮小は常に許可されます。** 呼び出し先は、呼び出し元から付与された権限より少ない権限を使用できます。
+
+<Security title="These rules stop escalation, not misuse">
+  ランタイムは、呼び出し元が持っていない権限を呼び出し先が取得することを防ぎます。ただし、それらの権限の範囲内であれば、呼び出し先は何でも実行できます。ユーザーの署名者を転送したり、PDAで署名したりして未検証のプログラムを呼び出すと、そのプログラムに署名の持つ全権限を渡すことになります。必ず先に呼び出し先のプログラムIDを検証してください（[CPI](/developers/docs/core/cpi)を参照）。
+</Security>
+
+## CPI実行フロー
+
+CPIは複数のランタイム層を通過します。このセクションでは、プログラムSDKの呼び出しからsyscall境界を越えてランタイムに入り、再び戻ってくるまでのパイプライン全体を説明します。各ステップでは、それを実装しているソースファイルを参照しています。
+
+<Note>
+  プログラムinstruction呼び出しの最大の高さは[`max_instruction_stack_depth`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L66)と呼ばれ、[`MAX_INSTRUCTION_STACK_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L8)定数の5に設定されています。[`MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L10)が有効な場合は9に増加します。
+
+スタック高1は、最初のトランザクションinstructionです。CPIごとに高さが1ずつ増加します。最大値が5の場合、プログラムは最大4階層（[SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth)では8階層）までのCPIを実行できます。
+
+</Note>
+
+### ステップ1: プログラムが`invoke`または`invoke_signed`を呼び出す
+
+プログラムは[`invoke`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/program/src/program.rs#L26)または[`invoke_signed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/program/src/program.rs#L51)を呼び出します。`invoke`は、空のsigner seeds配列を渡して`invoke_signed`を呼び出す薄いラッパーです。SDK関数は`Instruction`、`AccountInfo`スライス、signer seedsをVMメモリにシリアライズし、syscallを起動します。
+
+### ステップ2: syscallへのエントリ
+
+SBF VMは[`sol_invoke_signed_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/cpi.rs#L11-L33)syscallハンドラにディスパッチし、このハンドラが共有エントリポイントである[`cpi_common`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L802-L925)を呼び出します。
+
+### ステップ3: 呼び出しコストの消費
+
+`cpi_common`内で最初に行われるのは、共有コンピュートメーターから[固定の呼び出しコストを課金する](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)ことです: [`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108) = 946 CU（SIMD-0339以前は1,000 CU）。
+
+### ステップ4: VMメモリからのinstructionの変換
+
+syscallハンドラは、[`translate_instruction_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L529-L590)を介して、プログラムのVMアドレス空間にあるinstructionをホスト側のRust型に変換します。この関数は`StableInstruction`構造体を読み取り、データ長を[`MAX_INSTRUCTION_DATA_LEN`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L33)（10,240バイト）に対して検証した後、[データシリアライズコスト](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569)を課金します。
+
+### ステップ5: signer seedsの変換とPDAの導出
+
+ハンドラは[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661)を呼び出します。各signer seedsのセットに対して、ランタイムは次の処理を行います:
+
+1. signer seedsのセット数を[`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)（16）に対してチェックします。
+2. 各seedセットの長さを[`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)（1セットあたり16 seed）に対してチェックします。
+3. seedと**呼び出し元の**プログラムIDを指定して[`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)を呼び出します。seedから有効なPDAが生成されない場合、CPIは[`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36)で失敗します。
+4. 生成されたPDAのpubkeyを`signers` vecに収集します。
+
+これらの導出されたPDAは、呼び出し先のinstructionに対する有効な署名者として扱われます。
+
+### ステップ6: 認可済みプログラムのチェック
+
+続行する前に、ランタイムは[`check_authorized_program`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L193-L222)を呼び出して、対象プログラムがCPIで許可されているかを検証します。次のプログラムはブロックされます:
+
+- native loader
+- `bpf_loader`および`bpf_loader_deprecated`
+- `bpf_loader_upgradeable`（特定の管理用instructionsを除く: `upgrade`、`set_authority`、`set_authority_checked`（機能ゲート付き）、`extend_program_checked`（機能ゲート付き）、`close`）
+- プリコンパイルプログラム（ed25519、secp256k1など）
+
+違反した場合は[`ProgramNotSupported`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L55)が返されます。
+
+### ステップ7: 権限の検証（`prepare_next_instruction`）
+
+ランタイムは[`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L293-L432)を呼び出し、呼び出し先の`InstructionAccount`リストを構築して権限ルールを適用します。完全な判定表については[権限ルール](#privilege-rules)を参照してください。
+
+### ステップ8: アカウント情報の変換
+
+ハンドラは`translate_accounts`を呼び出し、次の処理を行います:
+
+1. アカウント情報の数を`MAX_CPI_ACCOUNT_INFOS`（255。SIMD-0339以前は128）に対して[検証](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L164-L190)します。
+2. [アカウント情報の変換コストを課金](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981)します（SIMD-0339で追加）: `(num_account_infos * 80) / 250` CU。
+3. 実行可能でなく、重複していない各アカウントについて、VMメモリからホストメモリへポインタを変換して[`CallerAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L228-L246)を構築します。この処理には[アカウントごとのデータシリアライズコストの課金](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374)が含まれます: `account_data_len / cpi_bytes_per_unit` CU。
+
+### ステップ9: CPI前のアカウント同期（呼び出し元から呼び出し先へ）
+
+呼び出し先を実行する前に、ランタイムは呼び出し元が行ったアカウントの変更を同期し、呼び出し先から参照できるようにします。変換された各アカウントに対して[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)関数が呼び出され、lamport、データ、オーナーがコピーされます。詳細なフィールドのマッピングについては、[アカウントデータの同期](/developers/docs/core/cpi/cpi-cost-model#account-data-synchronization)を参照してください。
+
+### ステップ10: instructionコンテキストのプッシュ、呼び出し先の実行、ポップ
+
+ランタイムは[`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477-L488)を呼び出し、次の処理を行います:
+
+1. [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L233-L265)を呼び出して、instructionスタックに新しいフレームを追加します。`push()`は[再入ルール](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259)を適用します。プログラムが自分自身を呼び出せるのは、直接の呼び出し元である場合のみです（つまり、プログラムAはAを呼び出せますが、AがBを呼び出し、BがAを呼び出すことはできません）。違反した場合は`ReentrancyNotAllowed`が返されます。
+2. [`process_executable_chain`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507-L602)を呼び出し、呼び出し先のプログラムエントリポイントを解決して起動します。呼び出し先は同じ共有コンピュートメーターで実行されます。呼び出し先が消費したCUはすべて、呼び出し元の残り予算から差し引かれます。
+3. [`pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)を呼び出して呼び出し先のフレームを削除し、lamport残高が変更されていないことを検証します（変更されている場合は`UnbalancedInstruction`）。
+
+### ステップ11: CPI後のアカウント同期（呼び出し先から呼び出し元へ）
+
+`process_instruction`が（ポップを含めて）戻った後、ランタイムは書き込み可能な各アカウントについて[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)を介して変更を呼び出し元に同期します。さらに、[`update_caller_account_region`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1217-L1252)が、データ領域が変更されたアカウントのVMメモリ領域マッピングを更新します。詳細なフィールドのマッピングについては、[アカウントデータの同期](/developers/docs/core/cpi/cpi-cost-model#account-data-synchronization)を参照してください。
+
+CPI syscallは呼び出し元プログラムに`0`（成功）を返します。

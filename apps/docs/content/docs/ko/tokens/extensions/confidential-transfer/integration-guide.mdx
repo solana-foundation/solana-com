@@ -1,0 +1,432 @@
+---
+title: Confidential Balances 통합 가이드
+sidebarTitle: "Confidential Balances 통합 가이드"
+description:
+  Confidential Balances를 사용하는 토큰을 지갑, 익스플로러, 거래소 및 기타 애플리케이션에 통합하는 방법을 알아봅니다.
+---
+
+## 배경
+
+Confidential Balances 확장은 Token-2022 민트가 전송 금액과 계정 잔액을 온체인에서 암호화된 상태로 유지할 수 있게 해 줍니다. 잔액이 암호화되어 있으므로 이를 표시하려면 소유자의 복호화 키가 필요하고, 전송하려면 클라이언트에서 영지식 증명을 생성해야 합니다.
+
+이 가이드는 발행자가 민트를 구성하는 경우가 아니라 Confidential Balances 토큰을 **통합**하는 팀(지갑, 익스플로러, 거래소, 수탁 기관, 인덱서)을 위한 것입니다. 기반 흐름을 처음부터 직접 구축한다면 아래에 링크된 단계별 페이지부터 시작하세요. 이 가이드는 이러한 토큰을 제대로 지원하기 위해 제품에서 무엇을 해야 하는지에 초점을 맞춥니다.
+
+계정 주소, 민트, 각 계정의 소유자는 **공개**로 유지됩니다. 금액과 잔액만 암호화되므로 누가 누구와 거래하는지를 포함한 나머지 모든 정보는 계속 볼 수 있습니다. 이는 공개 관찰자로부터의 기밀성을 제공할 뿐, 익명성을 제공하지는 않습니다.
+
+### 리소스
+
+- [Confidential Balances 개요 및 단계별 가이드](/developers/docs/tokens/extensions/confidential-transfer)
+- [확장 Rust 코드](https://github.com/solana-program/token-2022/tree/main/program/src/extension/confidential_transfer)
+- [`@solana-program/token-2022` JS 클라이언트](https://github.com/solana-program/token-2022/tree/main/clients/js)
+  (명령어, 계정 상태 파싱, 키 파생, 고수준 기밀 전송 헬퍼)
+- [`@solana/zk-sdk` WASM SDK](https://github.com/solana-program/zk-elgamal-proof/tree/main/zk-sdk-wasm-js)
+  (암호화 프리미티브 및 증명 데이터 생성)
+- [`@solana-program/zk-elgamal-proof` JS 클라이언트](https://github.com/solana-program/zk-elgamal-proof/tree/main/clients-js)
+  (증명 검증 명령어)
+- [`spl-token-client` Rust 크레이트](https://github.com/solana-program/token-2022/tree/main/clients/rust-legacy)
+  (Rust의 고수준 엔드투엔드 헬퍼)
+
+## TL;DR
+
+- 모든 기밀 token account에는 여전히 **공개 잔액**과 암호화된 **대기(pending)** 잔액 및 **사용 가능(available)** 잔액이 있습니다. 토큰은 공개 상태와 기밀 상태 사이를 자유롭게 이동할 수 있습니다.
+- 기밀 잔액을 **표시**하려면 소유자의 키가 필요합니다. 권장 방식은 소유자의 지갑에서 키를 파생하고, AES 키로 사용 가능 잔액을 복호화(빠름)하며, 필요할 때 ElGamal 키로 대기 중인 금액을 복호화하는 것입니다.
+- 기밀로 **전송**하려면 클라이언트에서 ZK 증명(동등성, 암호문 유효성, 범위)을 생성해야 하며, 보통 임시 **증명 컨텍스트 상태 계정(proof context state account)** 에 두고 전송을 제출합니다. `@solana-program/token-2022`(JS)와 `spl-token-client`(Rust) 모두 증명을 만들고 트랜잭션 순서를 구성해 주는 고수준 헬퍼를 제공합니다.
+- 기밀 전송은 증명이 트랜잭션 크기 제한을 초과했기 때문에 지금까지 서로 의존하는 여러 트랜잭션에 걸쳐 실행되었습니다. 트랜잭션 v1 형식은 이 제한을 높여 기밀 전송을 단일 온체인 트랜잭션으로 실행할 수 있게 합니다.
+- 지원을 추가하지 않은 지갑도 계속 작동합니다. 공개 잔액을 표시하고 표준 전송도 계속 동작합니다. 기밀 자금은 소유자의 키를 가진 기밀 지원 클라이언트라면 어디서든 접근할 수 있습니다.
+
+## 용어
+
+- **ElGamal keypair**: 잔액을 암호화하고 ZK 증명을 구성하는 데 사용되는 소유자의 공개 키 keypair입니다. 공개 키는 구성된 각 계정에 저장됩니다.
+- **AES 키**: "복호화 가능한 사용 가능 잔액"을 암호화하는 데 사용되는 소유자의 대칭 키로, 소유자가 이산 로그를 풀지 않고도 일정한 시간 안에 사용 가능 잔액을 읽을 수 있게 합니다.
+- **대기 잔액(Pending balance)**: 입금 또는 수신 전송으로 받았지만 아직 적용되지 않은 자금의 암호화된 잔액입니다. 직접 사용할 수 없습니다.
+- **사용 가능 잔액(Available balance)**: 전송하거나 출금할 수 있는 암호화된 잔액입니다.
+- **적용(Apply)**: 대기 잔액을 사용 가능 잔액으로 옮기는 단계입니다.
+- **증명 컨텍스트 상태 계정(Proof context state account)**: 사전 검증된 ZK 증명을 담고 있는 임시 온체인 계정으로, 기밀 명령어가 참조한 뒤 닫혀 rent를 회수합니다.
+- **감사자(Auditor)**: 민트에 설정하는 선택적 글로벌 ElGamal 키입니다. 설정되면 모든 전송이 금액을 이 키로도 추가로 암호화하여 지정된 당사자가 복호화할 수 있습니다.
+
+## 계정 모델과 잔액
+
+계정이 Confidential Balances용으로 구성되면 `ConfidentialTransferAccount` 확장이 (다른 필드와 함께) 다음을 저장합니다.
+
+- `elgamal_pubkey`: 계정의 ElGamal 공개 키입니다.
+- `pending_balance_lo` / `pending_balance_hi`: 대기 잔액의 ElGamal 암호문으로, 하위 비트와 상위 비트로 나뉩니다(상위 비트의 복호화가 더 비싸기 때문에 따로 보관합니다).
+- `available_balance`: 사용할 수 있는 잔액의 ElGamal 암호문입니다.
+- `decryptable_available_balance`: 동일한 사용 가능 잔액의 **AES** 암호문으로, 소유자가 즉시 복호화할 수 있습니다. 표시에는 이 필드를 사용하세요.
+- `allow_confidential_credits` / `allow_non_confidential_credits`: 계정이 현재 들어오는 기밀 입금 또는 공개 입금을 허용하는지 여부입니다.
+- `pending_balance_credit_counter` 및 `maximum_pending_balance_credit_counter`: 대기 잔액에 누적된 입금 횟수와, apply가 필요해지기 전까지의 상한입니다.
+
+이 모든 필드는 표준 RPC를 통해 파싱된 계정 상태로 반환됩니다. 누구나 암호문을 읽을 수 있지만, 실제 금액은 키 보유자만 복구할 수 있습니다.
+
+## 키 관리
+
+각 기밀 계정은 두 가지 키를 사용합니다. 암호화와 증명을 위한 **ElGamal keypair**와 빠른 잔액 복호화를 위한 **AES 키**입니다. 이러한 키를 생성하고 저장하는 방법은 통합 시 선택 사항입니다. 몇 가지 일반적인 옵션은 다음과 같습니다.
+
+- **지갑 서명에서 파생(권장 기본값).** 소유자가 정규화된 도메인 분리 메시지에 서명하면 그 서명에서 키가 파생되므로, 지갑만 있으면 재현할 수 있어 키를 따로 저장할 필요가 없습니다. 표준 파생 방식은 키를 메인 지갑에만 바인딩하며 seed를 전혀 사용하지 않으므로, 클라이언트가 실수로 서로 다른 키를 파생할 수 없습니다. 하나의 지갑은 모든 민트와 token account에 걸쳐 하나의 ElGamal keypair와 하나의 AES 키에 대응합니다.
+- **독립적인 키 소재에서 파생.** 패스키, 보안 엔클레이브, MPC 환경에서는 WebAuthn PRF 출력이나 다른 입력 키 소재에서 키를 파생하여 기밀 키가 계정의 서명 키에 묶이지 않도록 할 수 있습니다. `@solana/zk-sdk`는 이를 위해 `ConfidentialKeys.fromIkm`과 `ConfidentialKeys.fromPrf`를 제공합니다.
+- **직접 생성 및 관리.** 수탁 및 MPC 제공업체는 키를 직접 생성하여 다른 민감한 키 소재와 동일하게 관리하는 방식을 선호할 수 있습니다.
+
+`@solana-program/token-2022` 클라이언트는 권장 경로를 위한 헬퍼를 제공합니다.
+
+<CodeGroup>
+
+```ts JS-derive-keys.ts
+import { deriveConfidentialKeys } from "@solana-program/token-2022/confidential";
+
+// `owner` signs the constant message "solana-conf-bal/v1" once; both keys are
+// derived from that single signature and bound to the wallet alone.
+const { aeKey, elgamalKeypair } = await deriveConfidentialKeys({
+  signer: owner
+});
+```
+
+```rust rust-derive-keys.rs
+use solana_zk_sdk::encryption::derivation::derive_confidential_keys;
+
+// `signer` is the account owner. The standard derivation passes an empty seed
+// (`&[]`): it signs the constant message "solana-conf-bal/v1", so the keys match across
+// every standard client for the same wallet.
+let (elgamal_keypair, aes_key) = derive_confidential_keys(&signer, &[])
+    .expect("Failed to derive confidential keys");
+```
+
+</CodeGroup>
+
+<Warning>
+  기밀 키는 복호화 키입니다. 파생 메시지에 서명하라는 요청은 사용자의 잔액을 비공개로 볼 수 있는 잠금을 해제하는 것과 같이 취급하세요. 키를 저장하기보다는 필요할 때 파생하는 것이 좋으며, 저장하는 경우(예: 수탁 서비스) 서명 키와 동일한 수준으로 엄격하게 보호하세요. 지갑은 전용 파생 흐름을 통해서만 이 서명을 제공하고, `solana-conf-bal/v1`로 시작하는 메시지에 대한 일반 signMessage 요청은 거부해야 합니다. 해당 서명이 사용자의 복호화 키를 위한 입력 키 소재이기 때문입니다.
+</Warning>
+
+파생 헬퍼는 직렬화된 키 소재를 반환합니다. (뒤에서 보여 드리는) 고수준 작업 헬퍼는 WASM `ElGamalKeypair` 및 `AeKey` 객체를 받으므로, 필요할 때 바이트로부터 다시 생성하세요.
+
+```ts JS-rebuild-keys.ts
+import {
+  ElGamalKeypair,
+  ElGamalSecretKey,
+  AeKey
+} from "@solana/zk-sdk/bundler";
+
+const elgamalKeypairObject = ElGamalKeypair.fromSecretKey(
+  ElGamalSecretKey.fromBytes(elgamalKeypair.secretKey)
+);
+const aesKeyObject = AeKey.fromBytes(aeKey);
+```
+
+## 계정 생성 및 구성
+
+계정이 기밀 잔액을 보유하려면 먼저 `ConfidentialTransferAccount` 확장이 필요하며, 이는 token account에 약 295바이트를 추가합니다(추가 rent로 약 0.0015 SOL 수준). 설정은 두 단계입니다. token account를 생성한 다음 확장을 구성합니다.
+
+구성하려면 보통 **계정 소유자**가 서명하고, 계정에 설정되는 ElGamal 공개 키를 소유하고 있음을 증명하는 proof를 제공해야 합니다. 지갑이나 거래소는 사용자를 위해 기본 token account를 생성하고 자금을 넣을 수 있지만, 그 서명 없이는 사용자를 대신해 기밀 확장을 구성할 수 없습니다.
+
+이 때문에 모든 사용자에게 기밀 계정을 조용히 프로비저닝하는 것은 피하세요. 추가 rent가 들고 여전히 소유자의 참여가 필요하기 때문입니다. 처음 사용할 때나 사용자가 Confidential Balances를 선택할 때 구성하세요.
+
+**ElGamal 레지스트리**는 계정별 소유자 단계를 없애 줍니다. 사용자는 ElGamal 공개 키를 한 번만 등록(등록 시 증명에 서명)하면 되고, 레지스트리 항목은 모든 민트에서 재사용할 수 있습니다. 그 이후에는 제3자가 `ConfigureAccountWithRegistry`로 사용자를 위해 기밀 계정을 구성할 수 있으며, 구성 시점에 소유자 서명이나 증명이 필요 없고 rent를 낼 payer만 있으면 됩니다. 사용자를 위해 기밀 계정을 원활하게 프로비저닝하려는 경우 사용할 메커니즘입니다.
+
+ElGamal 레지스트리 프로그램(`spl-elgamal-registry`)은 메인넷과 devnet의 `regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg`에 배포되어 있습니다.
+
+<Info>
+  Rust `spl-token-client`에는 레지스트리에서 token account를 구성하는 헬퍼(`confidential_transfer_configure_token_account_with_registry`)가 있습니다. `@solana-program/token-2022` JS 클라이언트에는 저수준 `getConfigureConfidentialTransferAccountWithRegistryInstruction` 빌더만 있으며, 레지스트리 프로그램용 클라이언트나 등록 증명을 만들어 주는 헬퍼는 없습니다. 레지스트리 계정은 Rust에서 `spl-elgamal-registry-interface`의 `create_registry` 및 `update_registry` 명령어로 생성하고 업데이트하세요.
+</Info>
+
+## 잔액 표시
+
+견고한 통합은 표준 토큰 잔액으로 공개 잔액을 표시하고, 기밀 확장을 감지하며, 사용자가 키를 잠금 해제했다면 사용 가능 잔액을 복호화하여 표시합니다.
+
+사용 가능 잔액은 AES 키로 `decryptable_available_balance`에서 읽는 것이 가장 좋으며, 이는 일정한 시간이 걸립니다. ElGamal `available_balance`를 직접 복호화하려면 이산 로그를 풀어야 하므로 일반적인 표시에는 피해야 합니다.
+
+<CodeGroup>
+
+```ts JS-display-balance.ts
+import { AeCiphertext } from "@solana/zk-sdk/bundler";
+import { fetchToken } from "@solana-program/token-2022";
+import { unwrapOption } from "@solana/kit";
+
+const account = await fetchToken(rpc, tokenAccountAddress);
+
+// `extensions` is an Option<Array<Extension>>; each extension is a tagged union.
+const extensions = unwrapOption(account.data.extensions) ?? [];
+const ct = extensions.find((e) => e.__kind === "ConfidentialTransferAccount");
+
+if (ct) {
+  // Fast path: decrypt the AES "decryptable available balance" for display.
+  const ciphertext = AeCiphertext.fromBytes(
+    new Uint8Array(ct.decryptableAvailableBalance)
+  );
+  // `aesKeyObject` is the rebuilt AeKey object (see the rebuild snippet above), not raw bytes.
+  const availableBalance = ciphertext?.decrypt(aesKeyObject); // bigint | undefined
+  console.log("Available (confidential):", availableBalance);
+}
+```
+
+```rust rust-display-balance.rs
+// `token` is an spl_token_client `Token`. These helpers decrypt for you.
+let pending = token
+    .confidential_transfer_get_pending_balance(&token_account, elgamal_keypair.secret())
+    .await?;
+let available = token
+    .confidential_transfer_get_available_balance(&token_account, &aes_key)
+    .await?;
+let total = token
+    .confidential_transfer_get_total_balance(&token_account, elgamal_keypair.secret(), &aes_key)
+    .await?;
+```
+
+</CodeGroup>
+
+사용자가 키를 잠금 해제하지 않았다면 공개 잔액을 표시하고, 0을 표시하는 대신 기밀 잔액이 존재하지만 잠겨 있음을 안내하세요.
+
+## 전송 수신
+
+들어오는 입금과 전송은 **대기** 잔액에 들어가며 적용되기 전에는 사용할 수 없습니다. 입금이 있을 때마다 `pending_balance_credit_counter`가 증가하며, `maximum_pending_balance_credit_counter`에 도달하면 소유자가 대기 잔액을 적용할 때까지 계정은 더 이상 기밀 입금을 받을 수 없습니다.
+
+사용자를 대신해 자금을 보관하는 통합은 다음을 해야 합니다.
+
+- 방금 받은 금액이 아직 사용 가능하지 않은 이유를 사용자가 이해할 수 있도록 대기 잔액과 사용 가능 잔액을 구분해 표시합니다.
+- 잔액이 막히지 않도록 적절한 시점(예: 전송 전)에 사용자를 대신해 대기 잔액을 적용합니다.
+
+<CodeGroup>
+
+```ts JS-apply-pending.ts
+import {
+  getApplyConfidentialPendingBalanceInstructionFromToken
+} from "@solana-program/token-2022/confidential";
+
+// Builds a single instruction; no proofs are needed to apply.
+const instruction = getApplyConfidentialPendingBalanceInstructionFromToken({
+  token: tokenAccountAddress,
+  tokenAccount, // decoded Token account
+  authority: owner,
+  elgamalSecretKey: elgamalKeypairObject.secret(),
+  aesKey: aesKeyObject
+});
+```
+
+```rust rust-apply-pending.rs
+token
+    .confidential_transfer_apply_pending_balance(
+        &token_account,
+        &owner,
+        None, // account info, fetched if None
+        elgamal_keypair.secret(),
+        &aes_key,
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+전체 흐름은
+[대기 잔액 적용](/developers/docs/tokens/extensions/confidential-transfer/apply-pending-balance)
+페이지를 참고하세요.
+
+## 전송 보내기
+
+기밀 전송에는 클라이언트에서 생성하는 세 가지 영지식 증명이 필요합니다.
+
+- **동등성 증명(Equality proof)**: 발신자의 새 잔액 암호문이, 발신자가 열 수 있는 새 commitment와 동일한 값을 암호화하고 있음을 증명합니다.
+- **암호문 유효성 증명(Ciphertext validity proof)**: 전송 금액 암호문이 출발지, 목적지 및 (설정된 경우) 감사자 키로 올바르게 구성되었음을 증명합니다.
+- **범위 증명(Range proof)**: 금액과 발신자의 남은 잔액이 유효한 음이 아닌 정수임을 증명하며, 이를 통해 무에서 가치를 만들어내는 것을 방지합니다.
+
+이러한 증명은 레거시 및 v0 트랜잭션 크기 제한이 허용하는 인라인 크기보다 크기 때문에, 일반적으로 **증명 컨텍스트 상태 계정**을 생성하고, 각 증명을 그 계정에 검증해 넣고, 전송 명령어에서 참조한 다음, 닫아서 rent를 회수하는 패턴을 사용합니다. 이는 서로 의존하는 여러 트랜잭션에 걸칩니다. 트랜잭션 v1 형식은 이 제한을 높여 기밀 전송을 단일 온체인 트랜잭션으로 실행할 수 있게 하고 이 흐름을 단순화합니다.
+
+증명을 직접 조립할 필요는 없습니다. 두 클라이언트 모두 증명을 만들고 제출할 명령어를 생성하는 고수준 헬퍼를 제공합니다.
+
+<CodeGroup>
+
+```ts JS-transfer.ts
+import {
+  getConfidentialTransferInstructionPlan
+} from "@solana-program/token-2022/confidential";
+
+// Returns an instruction plan covering proof setup, the transfer, and cleanup.
+const plan = await getConfidentialTransferInstructionPlan({
+  rpc,
+  payer, // funds rent for the temporary proof context state accounts
+  sourceToken,
+  mint,
+  destinationToken,
+  sourceTokenAccount, // decoded Token account for the source
+  destinationTokenAccount, // decoded Token account for the destination,
+  // or pass `destinationElgamalPubkey` directly instead
+  authority: owner,
+  amount,
+  sourceElgamalKeypair: elgamalKeypairObject, // ElGamal keypair for the source account
+  aesKey: aesKeyObject, // AES key for the source account
+  auditorElgamalPubkey // optional, read from the mint config
+});
+
+// Execute the plan with your instruction-plan executor of choice.
+```
+
+```rust rust-transfer.rs
+// Verify the three proofs into context state accounts first (see the Transfer
+// Tokens page), then reference them here. Passing None for a proof account
+// inlines that proof instead, which a full transfer cannot fit within today's
+// transaction size limit.
+token
+    .confidential_transfer_transfer(
+        &source_token_account,
+        &destination_token_account,
+        &owner,
+        Some(&equality_proof_account), // pre-verified proof context accounts
+        Some(&ciphertext_validity_proof),
+        Some(&range_proof_account),
+        amount,
+        None, // source account info, fetched if None
+        &source_elgamal_keypair,
+        &source_aes_key,
+        destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option, read from the mint
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+더 세밀한 제어가 필요하다면 저수준 빌딩 블록도 사용할 수 있습니다. `@solana/zk-sdk`는 각 증명의 데이터(`CiphertextCommitmentEqualityProofData`, `BatchedGroupedCiphertext3HandlesValidityProofData`, `BatchedRangeProofU128Data`)를 생성하고, `@solana-program/zk-elgamal-proof`는 증명 검증 명령어를 제공하며, `@solana-program/token-2022`는 `confidentialTransfer` 및 컨텍스트 상태 계정 명령어를 제공합니다.
+
+자세한 명령어 순서는
+[토큰 전송](/developers/docs/tokens/extensions/confidential-transfer/transfer-tokens)
+페이지를 참고하세요.
+
+## 출금
+
+출금은 기밀 사용 가능 잔액의 자금을 공개 잔액으로 되돌려, 이후에는 일반 토큰 잔액처럼 동작하게 합니다. 출금에도 증명(동등성 증명과 범위 증명)이 필요하며, JS 클라이언트에서는 `getConfidentialWithdrawInstructionPlan`, Rust 클라이언트에서는 `confidential_transfer_withdraw`로 제공됩니다. 전체 금액을 사용할 수 있도록 먼저 대기 잔액을 적용하세요.
+[토큰 출금](/developers/docs/tokens/extensions/confidential-transfer/withdraw-tokens)을 참고하세요.
+
+## 관련 기밀 확장
+
+두 가지 선택적 확장이 Confidential Balances를 기반으로 합니다. 둘 다 주로 발행자의 책임이지만, 각각 통합 담당자가 처리해야 할 사항을 바꿉니다.
+
+- **기밀 전송 수수료.** 민트가 기밀 전송과 [전송 수수료](/developers/docs/tokens/extensions/transfer-fees)를 함께 사용하면, 전송은 수수료 포함 전송 경로(Rust 클라이언트의 `confidential_transfer_transfer_with_fee`)를 사용하며 보류된 수수료는 금액과 마찬가지로 암호화됩니다. 보류된 수수료의 수집(harvest 및 withdraw)은 통합 담당자가 아니라 수수료 권한자의 일입니다.
+- **기밀 민트 및 소각.** 이 확장이 있는 민트는 공급량을 기밀로 발행하고 소각하므로 공개 입금 및 출금 경로가 비활성화됩니다. 이러한 민트에서는 토큰이 공개 잔액과 기밀 잔액 사이를 이동할 수 없으므로 입금 또는 출금을 노출하지 마세요.
+
+두 확장의 프로토콜 수준 세부 사항은
+[confidential balances 문서](https://www.solana-program.com/docs/confidential-balances)를 참고하세요.
+
+## 기밀 전송 트랜잭션 파싱
+
+익스플로러와 인덱서는 금액을 읽지 못하더라도 기밀 전송 활동을 인식하고 레이블을 붙여야 합니다. `@solana-program/token-2022` 클라이언트는 각 Token-2022 명령어를 분류하는 `identifyToken2022Instruction`과, 계정 및 비밀이 아닌 필드를 디코딩하는 명령어별 파서(예: `parseConfidentialTransferInstruction`)를 제공합니다. 암호화된 금액은 암호문으로 유지됩니다. 바이트를 숫자로 렌더링하지 말고 기밀로 표시하세요.
+
+```ts JS-parse-instruction.ts
+import {
+  identifyToken2022Instruction,
+  Token2022Instruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+for (const ix of instructions) {
+  if (ix.programAddress !== TOKEN_2022_PROGRAM_ADDRESS) continue;
+
+  const kind = identifyToken2022Instruction(ix);
+  switch (kind) {
+    case Token2022Instruction.ConfidentialTransfer:
+    case Token2022Instruction.ConfidentialTransferWithFee:
+      console.log("Confidential transfer (amount encrypted)");
+      break;
+    case Token2022Instruction.ConfidentialDeposit:
+      console.log("Deposit to confidential balance");
+      break;
+    case Token2022Instruction.ConfidentialWithdraw:
+      console.log("Withdraw from confidential balance");
+      break;
+    case Token2022Instruction.ApplyConfidentialPendingBalance:
+      console.log("Apply pending balance");
+      break;
+    default:
+      break;
+  }
+}
+```
+
+계획해 두어야 할 인덱싱 제약 사항:
+
+- **기밀 전송의 금액 없음.** `ConfidentialTransfer`에는 암호화된 금액이 담겨 있으므로 거래량, 흐름, 전송 규모 분석을 계산할 수 없습니다. 이러한 전송은 0이나 원시 암호문을 기록하지 말고 기밀로 표시하세요.
+- **잔액 변동 없음.** 기밀 이동은 공개 토큰 잔액을 변경하지 않으므로, 대부분의 전송 인덱싱의 기반이 되는 전/후 토큰 잔액 비교로는 포착되지 않습니다. 대기 잔액과 사용 가능 잔액은 암호문입니다.
+- **입금과 출금은 평문입니다.** `ConfidentialDeposit`과 `ConfidentialWithdraw`는 평문 금액을 담고 있으므로, 기밀 풀로 들어가고 나오는 흐름은 여전히 인덱싱할 수 있지만 풀 내부의 전송은 인덱싱할 수 없습니다.
+- **현재는 하나의 전송이 여러 트랜잭션에 걸칩니다.** 증명 컨텍스트 상태 계정이 전송 전후로 생성, 사용, 종료되므로, 각 트랜잭션을 개별적으로 취급하지 말고 관련 트랜잭션을 연관시키세요. 단일 트랜잭션 기밀 전송이 도입되면 이 문제는 사라집니다(위 내용 참고).
+- **감사자 민트는 복호화할 수 있습니다.** 민트에 글로벌 감사자가 있고 감사자 키를 보유하고 있다면 해당 민트의 전송 금액을 복호화할 수 있습니다(아래 참고).
+
+## 감사자와 컴플라이언스
+
+민트는 **글로벌 감사자** ElGamal 공개 키를 구성할 수 있습니다. 설정되면 모든 기밀 전송에 감사자 키로 암호화된 금액이 포함되어야 하므로, 감사자 비밀 키 보유자가 해당 민트의 모든 전송 금액을 복호화할 수 있습니다. 유효성 증명이 감사자 암호문까지 포함하므로, 통합 담당자는 민트 구성의 감사자 키를 전달하는 것 외에 전송 경로에서 특별히 할 일이 없습니다(고수준 헬퍼가 대신 읽어 줍니다).
+
+제품이 감사자(예: 규제 대상 발행자 또는 컴플라이언스 제공업체)라면, 소유자가 자신의 잔액을 복호화하는 것과 같은 방식으로 감사자 비밀 키로 전송 금액을 복호화합니다. 소유자는 키를 공개하지 않고 특정 당사자와 선택적으로 공유할 수도 있습니다. 다만 표준 지갑 바인딩 파생 방식에서는 동일한 키가 소유자의 모든 기밀 잔액을 포괄하므로, 키를 공유하면 하나가 아니라 모든 기밀 계정이 공개됩니다.
+
+### 트랜잭션 모니터링(KYT)
+
+KYT(Know Your Transaction) 및 AML 제공업체에게 기밀 전송은 전체 모델이 아니라 관찰할 수 있는 대상을 바꿉니다.
+
+- **주소 및 그래프 분석은 영향받지 않습니다.** 발신자, 수신자, 민트, 계정 소유자는 공개로 유지되므로 주소 스크리닝, 제재 대조, 거래 상대방 그래프 분석은 다른 토큰과 동일하게 작동합니다.
+- **금액 기반 휴리스틱에는 감사자 키가 필요합니다.** 구조화(structuring), 임계값 보고, 거래량 기반 위험 점수 산정은 기밀 전송 금액을 자체적으로 읽을 수 없습니다. 입금과 출금 금액은 평문으로 유지되므로, 기밀 풀로 들어가고 나오는 흐름의 규모는 여전히 볼 수 있습니다.
+- **커버리지는 감사자 모델에서 나옵니다.** 글로벌 감사자를 구성한 민트에서는 감사자 키로 운영하는(또는 사용자나 발행자로부터 선택적 공개를 받는) 제공업체가 전송 금액을 복구할 수 있습니다. 규제 환경의 발행자는 모니터링이 가능하도록 감사자를 구성하거나 선택적 공개를 지원할 계획을 세워야 합니다.
+
+## 하위 호환성
+
+- 기밀 token account는 항상 공개 잔액을 가지고 있습니다. 확장을 지원하지 않는 지갑과 앱도 계속 작동하며 공개 잔액을 표시합니다.
+- 대상 계정이 비기밀 입금을 허용하는 한, 표준 전송은 공개 잔액에 대해 계속 작동합니다.
+- 기밀 잔액은 지원하지 않는 도구에는 보이지 않지만 자금이 사라지는 것은 아닙니다. 기밀을 지원하는 클라이언트라면 소유자의 키로 접근할 수 있습니다.
+- 금액이 암호화되어 있으므로, 전송 금액을 읽는 데 의존하는 공급량 및 거래량 수준의 분석에서는 기밀 활동이 보이지 않습니다. 이를 감안하여 대시보드와 회계를 계획하세요.
+
+## 플랫폼별 권장 통합 우선순위
+
+### 일반 요구 사항
+
+| 요구 사항                   | 설명                                                                                                                                                     | 우선순위 |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| 확장 감지          | 민트와 계정의 Confidential Balances를 인식하고, 공개 전용 모델을 가정하지 말고 이러한 토큰을 명시적으로 처리합니다.                              | **P0**   |
+| 기밀 자금을 절대 잃지 않기 | 완전한 지원이 없더라도, 사용자가 계정이 비어 있다고 오해하지 않도록 기밀 잔액이 존재한다는 점을 표시하세요.                                            | **P0**   |
+| 안전한 키 관리          | ElGamal 키와 AES 키에 대한 키 전략을 선택하세요. 소유자의 지갑에서 키를 파생하는 방식이 권장 기본값이며, 키를 저장하는 경우 서명 키와 동일한 수준으로 보호해야 합니다. | **P0**   |
+
+---
+
+### 지갑
+
+| 요구 사항                          | 설명                                                                                                          | 우선순위 |
+| :----------------------------------- | :------------------------------------------------------------------------------------------------------------------- | :------- |
+| 공개 잔액 표시               | 표준 토큰 잔액 조회를 사용하여 공개 잔액을 항상 표시하세요.                                                   | **P0**   |
+| 잠금 해제 및 사용 가능 잔액 표시 | 사용자가 서명을 통해 키를 잠금 해제할 수 있도록 하고, 복호화된 사용 가능 잔액(AES로 복호화 가능한 잔액 기반)을 표시하세요. | **P0**   |
+| 대기 중 잔액과 사용 가능 잔액 구분 표시            | 대기 중 잔액을 별도로 표시하고, 자금이 수신되면 적용하도록 안내하세요.                                     | **P1**   |
+| 대기 중 잔액 자동 적용          | 자금이 묶이지 않도록 적절한 시점(예: 전송 직전)에 대기 중 잔액을 적용하세요.                           | **P1**   |
+| 기밀 전송                  | 클라이언트 측 증명 생성을 통해 예치, 전송, 출금 플로우를 지원하세요.                                     | **P1**   |
+| 잠금 상태 UX                      | 키가 잠금 해제되지 않은 경우, 잔액을 0으로 표시하지 말고 기밀 잔액이 존재한다는 점을 명확히 나타내세요.                 | **P1**   |
+| 온보딩 / 교육               | 사용자가 비공개로 유지되는 정보(금액 및 잔액)와 키 잠금 해제 단계를 이해할 수 있도록 도와주세요.                             | **P2**   |
+
+---
+
+### 익스플로러 및 인덱서
+
+| 요구 사항                                 | 설명                                                                                                     | 우선순위 |
+| :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- | :------- |
+| 기밀 계정 및 민트 표시       | 익스텐션을 사용하는 계정과 민트를 명확하게 표시하고, 공개 잔액을 보여주세요.                            | **P0**   |
+| 기밀 인스트럭션 파싱             | configure, deposit, apply, transfer, withdraw 인스트럭션을 디코딩하여 금액이 아닌 유형을 표시하세요. | **P0**   |
+| 암호화된 금액을 숫자로 표시하지 않기 | 암호문 필드를 평문 잔액처럼 렌더링하지 말고, 기밀 정보로 표시하세요.                   | **P0**   |
+| 공개 예치/출금 플로우 인덱싱         | 기밀 풀로 들어오고 나가는 흐름을 추적할 수 있도록 예치 및 출금 시의 평문 금액을 기록하세요.         | **P1**   |
+| 다중 트랜잭션 전송 연계       | 하나의 기밀 전송을 구성하는 증명 설정, 전송, 정리 트랜잭션을 그룹화하세요.               | **P1**   |
+| 감사자 구성 표시                  | 민트에 글로벌 감사자가 구성되어 있는지 여부를 표시하세요.                                                         | **P1**   |
+| 증명 계정 수명 주기                     | 트랜잭션이 자연스럽게 읽히도록 증명 컨텍스트 상태 계정의 생성 및 종료를 인식하세요.                       | **P2**   |
+
+---
+
+### 거래소 및 수탁기관
+
+| 요구 사항                         | 설명                                                                                                                                                            | 우선순위 |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| 공개 및 기밀 상태 추적 | 입금을 반영하고 보유 자산을 계산할 때 공개 잔액과 기밀 잔액을 모두 고려하세요.                                                                      | **P0**   |
+| 입금 시 대기 중 잔액 적용           | 기밀 입금이 도착하면 대기 중 잔액을 적용하여 반영 금액이 정확하도록 하세요.                                                                             | **P0**   |
+| 안전한 키 처리                 | 기밀 자금을 수탁 방식으로 보관하는 경우, ElGamal/AES 키를 서명 키와 동일한 수준의 엄격함으로 관리하세요.                                                                | **P0**   |
+| 레지스트리를 통한 계정 프로비저닝   | 사용자를 위한 기밀 계정을 설정할 때는 계정마다 서명을 요구하는 대신, 사용자가 ElGamal 키를 한 번만 등록하도록 하고 레지스트리 경로로 프로비저닝하세요. | **P1**   |
+| 사용자에게 출금                | 대상 계정 구성에 따라 기밀 출금 또는 공개 출금을 지원하세요.                                                                         | **P1**   |
+| 컴플라이언스 / 감사자 지원        | 필요한 경우 감사자 키 또는 선택적 공개를 사용하여 보고 의무를 충족하세요.                                                                                | **P1**   |
+| 원본 금액 기준 내부 회계  | 엣지 단계에서 복호화된 금액과 대조하여 저장하세요. 암호문을 집계하려고 시도하지 마세요.                                                               | **P1**   |
+
+---
+
+### 컴플라이언스 및 KYT 제공업체
+
+| 요구 사항                   | 설명                                                                                                      | 우선순위 |
+| :---------------------------- | :--------------------------------------------------------------------------------------------------------------- | :------- |
+| 주소 및 그래프 스크리닝   | 발신자, 수신자, 민트, 소유자를 스크리닝하고 거래 상대방 그래프 분석을 수행하세요. 이 정보는 계속 공개됩니다.            | **P0**   |
+| 공개 예치/출금 추적 | 기밀 풀의 관측 가능한 진입 및 이탈 지점인 평문 예치 및 출금 금액을 모니터링하세요. | **P0**   |
+| 감사자 키를 통한 금액 가시성 | 감사자가 활성화된 민트의 경우, 감사자 키로 전송 금액을 복호화하여 금액 기반 탐지를 지원하세요.     | **P1**   |
+| 선택적 공개 접수   | 사용자 또는 발행자가 소유자의 키를 통해 공유하는 금액 공개를 지원하세요.                                      | **P2**   |

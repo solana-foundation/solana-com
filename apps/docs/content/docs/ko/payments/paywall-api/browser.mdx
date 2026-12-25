@@ -1,0 +1,68 @@
+---
+title: "페이월 서버 코드 읽기"
+sidebarTitle: "코드 읽기"
+description:
+  "가격과 함께 402로 응답하고, 서명된 결제를 확인한 뒤 정산하는 서버를 읽어 본 다음, 출력을 단계별로 따라가며 결제하지 않은 요청이 어떤 응답을 받는지 확인해 보세요."
+---
+
+import Stepper from "/snippets/paths/en/paywall-api/stepper-2.mdx";
+import X402Types from "/snippets/examples/paths/payments/paywall-api/types.mdx";
+import PaywallServer from "/snippets/examples/paths/payments/paywall-api/server.mdx";
+import TokenAccount from "/snippets/concepts/en/token-account.mdx";
+
+<Stepper />
+
+이제 서버 쪽입니다. 페이월은 `createPaywallServer`라는 함수 하나로 구성되며,
+결제를 받을 지갑 주소와 가격을 받아 Node.js `node:http` 서버를 반환합니다.
+코드를 읽은 뒤 **실행**을 눌러 로컬 테스트 네트워크(Surfpool)에서 서버의 응답을
+단계별로 확인해 보세요. 직접 실행하는 것은 다음 단계에서 합니다.
+
+## 1. 메시지
+
+x402 메시지는 JSON 객체이며, base64로 인코딩되어 HTTP 헤더로 전송됩니다.
+서버와 클라이언트가 공유하는 타입은 다음과 같습니다.
+
+<X402Types />
+
+- `PaymentRequirements`는 결제 방법 하나를 나타냅니다. `maxAmountRequired`는
+  토큰 기본 단위로 표시한 가격, `asset`은 토큰의 민트 주소, `payTo`는
+  결제를 받을 지갑입니다.
+- `PaymentPayload`는 클라이언트가 `X-PAYMENT` 헤더에 담아 다시 보내는 값으로,
+  서명이 완료된 트랜잭션을 base64로 인코딩한 것입니다.
+- `SettlementResponse`는 서버가 `X-PAYMENT-RESPONSE` 헤더로 반환하는
+  영수증입니다. `transaction`은 트랜잭션의 서명입니다.
+- `network`는 [CAIP-2](https://chainagnostic.org/CAIPs/caip-2) 식별자입니다.
+  `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1`은 Solana devnet입니다.
+
+## 2. 서버
+
+<PaywallServer />
+
+코드가 수행하는 작업을 순서대로 살펴보겠습니다.
+
+1. **결제가 없으면 데이터도 없습니다.** `X-PAYMENT` 헤더가 없는 요청에는 `402`와
+   `accepts: [requirements]`로 응답합니다. 위의 출력이 바로 그 결과입니다.
+2. **디코딩하되 절대 신뢰하지 않습니다.** 헤더는 신뢰할 수 없는 입력입니다. 디코딩 중
+   문제가 생기면 서버가 비정상 종료되지 않고 `402 malformed X-PAYMENT header`로
+   응답합니다. 또한 서버는 트랜잭션 자체에 나열된 계정만 검사하므로,
+   주소 조회 테이블(address lookup table)을 사용하는 트랜잭션은 거부합니다.
+3. **가격을 지불하는지 확인합니다.** 서버는 목적지가 `payTo` 지갑의 USDC
+   <span className="sol-chip" data-concept="token-account"><Tooltip headline="Token accounts" tip="Wallets don't hold tokens directly. Each token (USDC, or your own asset) gets a small account owned by the wallet, and transfers move between these accounts." cta="Learn more" href="/developers/docs/tokens/basics/create-token-account">token account</Tooltip><span className="nojs-only"> ([Token accounts](/developers/docs/tokens/basics/create-token-account): 지갑은 토큰을 직접 보관하지 않습니다. 각 토큰(USDC 또는 직접 만든 자산)마다 지갑이 소유한 작은 계정이 하나씩 생기며, 전송은 이 계정들 사이에서 이루어집니다.)</span></span>이고
+   금액이 가격 이상인 USDC `TransferChecked` 명령을 찾습니다.
+4. **결제 한 건에 응답 한 번.** 트랜잭션의
+   <span className="sol-chip" data-concept="signature"><Tooltip headline="Signatures" tip="Every transaction is signed by the wallets it spends from. The first signature doubles as the transaction's ID, which is what your code gets back and looks up later." cta="Learn more" href="/developers/docs/core/transactions#signatures">서명</Tooltip><span className="nojs-only"> ([서명](/developers/docs/core/transactions#signatures): 모든 트랜잭션은 자금을 사용하는 지갑들이 서명합니다. 첫 번째 서명은 트랜잭션의 ID 역할도 하며, 코드가 이 값을 받아 나중에 조회에 사용합니다.)</span></span>이 곧
+   ID입니다. 서버는 수락한 모든 서명을 기억해 두고, 같은 서명이 다시 오면
+   `payment already used`로 거부합니다.
+5. **정산합니다.** 서버는 트랜잭션을 네트워크로 전송하고 `confirmed` 상태에
+   도달할 때까지 기다립니다.
+6. **네트워크에서 다시 확인합니다.** [체크아웃 튜토리얼](/developers/docs/payments/checkout/backend)에서와 같은 검사인
+   `verifyPayment`가 정산된 트랜잭션을 다시 읽어 `payTo`가 해당 금액을 받았는지
+   확인합니다. 그런 다음에야 서버가 데이터와 `X-PAYMENT-RESPONSE` 헤더를 담아
+   `200`으로 응답합니다.
+
+<TokenAccount />
+
+<Note>
+  여기서는 클라이언트가 수수료 납부자(fee payer)로 서명하므로 네트워크 수수료도
+  클라이언트가 냅니다. x402 SDK를 사용하면 대신 facilitator가 수수료를 낼 수 있습니다(4단계).
+</Note>

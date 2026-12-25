@@ -1,0 +1,108 @@
+---
+title: Nonce bền vững
+sidebarTitle: "Nonce bền vững"
+description:
+  Cách nonce bền vững hoạt động trên Solana để ký ngoại tuyến và gửi giao dịch trễ, bao gồm vòng đời nonce, cách phát hiện, xác thực và hành vi khi thất bại.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/builtin-programs
+---
+
+import DurableNonce from "/snippets/examples/cookbook/transactions/durable-nonce/durable-nonce.mdx";
+
+<Info>
+  **Tóm tắt**
+
+  Giao dịch dùng nonce bền vững thay thế recent blockhash bằng một giá trị nonce
+  đã được lưu trữ, loại bỏ khoảng thời gian hết hạn 150 slot của giao dịch. Nhờ đó
+  bạn có thể ký ngoại tuyến và gửi giao dịch trễ.
+</Info>
+
+<Warning>
+  Nonce bền vững có thể bị ngừng hỗ trợ trong một bản phát hành tương lai. Xem [thảo luận SIMD](https://github.com/solana-foundation/solana-improvement-documents/discussions/415)
+  để biết chi tiết.
+</Warning>
+
+## Nonce bền vững
+
+Giao dịch dùng nonce bền vững thay thế recent blockhash bằng một giá trị nonce đã được lưu trữ,
+loại bỏ khoảng thời gian hết hạn 150 slot. Nhờ đó bạn có thể ký ngoại tuyến và
+gửi giao dịch trễ.
+
+### Cách giao dịch nonce hoạt động
+
+Tài khoản nonce là tài khoản thuộc sở hữu của System Program, lưu một giá trị
+`State::Initialized` gồm ba trường: pubkey của **authority** (người có thể
+thăng tiến nonce), giá trị **durable nonce** (một hash được tạo từ một
+recent blockhash), và **lamports per signature** (mức phí khi nonce được
+thăng tiến lần gần nhất).
+
+Để sử dụng nonce bền vững:
+
+1. Tạo và khởi tạo một tài khoản nonce bằng `CreateAccount` +
+   `InitializeNonceAccount`
+2. Xây dựng giao dịch với `AdvanceNonceAccount` làm **instruction đầu tiên**
+   và dùng giá trị nonce làm `recent_blockhash`
+3. Ký giao dịch (có thể thực hiện ngoại tuyến vì nonce không hết hạn)
+4. Gửi khi sẵn sàng
+
+### Tạo và sử dụng tài khoản nonce
+
+Ví dụ này tạo một tài khoản nonce, đọc nonce đã lưu của nó, rồi dùng nonce đó
+để gửi một giao dịch chuyển SOL. Ví dụ dùng validator cục bộ để người trả phí có thể
+được cấp vốn tự động.
+
+<DurableNonce />
+
+`setTransactionMessageLifetimeUsingDurableNonce` đặt nonce đã lưu làm thời hạn
+của giao dịch và thêm instruction `AdvanceNonceAccount` bắt buộc vào đầu danh sách.
+Hãy thêm các instruction khác của giao dịch sau khi áp dụng thời hạn nonce bền vững
+để instruction advance vẫn nằm ở vị trí đầu tiên.
+
+Sau khi giao dịch này được xử lý, tài khoản nonce chứa một giá trị mới.
+Hãy tải lại tài khoản trước khi xây dựng giao dịch khác; giao dịch đã ký
+bằng nonce trước đó không thể được gửi lại.
+
+### Phát hiện nonce
+
+Runtime phát hiện giao dịch nonce bằng cách kiểm tra xem instruction đầu tiên
+(chỉ mục
+[`NONCED_TX_MARKER_IX_INDEX`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L20)
+= 0) có phải là lời gọi tới System Program với instruction `AdvanceNonceAccount`
+hay không. Tài khoản nonce phải là tài khoản đầu tiên của instruction đó và
+phải có thể ghi. Xem
+[`get_durable_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L89-L121).
+
+### Quy trình xác thực nonce
+
+Khi `recent_blockhash` của giao dịch không được tìm thấy trong `BlockhashQueue`,
+validator sẽ kiểm tra xem đó có phải là giao dịch nonce hợp lệ hay không thông qua
+[`check_transaction_age`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L152-L180):
+
+1. `durable_nonce` đã lưu của nonce phải khác với durable nonce kế tiếp
+   (được tạo từ blockhash hiện tại). Điều này đảm bảo nonce chưa được
+   sử dụng trong block này
+2. Tài khoản nonce phải được tải và phải phân tích được thành `State::Initialized`
+3. `durable_nonce` đã lưu phải khớp với `recent_blockhash` của giao dịch
+
+Việc kiểm tra chữ ký của nonce authority được thực hiện sau đó
+([`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729)).
+
+Nếu tất cả các bước kiểm tra đều đạt, nonce sẽ được thăng tiến lên giá trị durable nonce kế tiếp trước khi
+bắt đầu thực thi. Nếu thực thi thất bại, nonce đã thăng tiến và người trả phí
+đã bị trừ phí vẫn được ghi nhận (ngăn chặn phát lại giao dịch trong khi vẫn thu phí).
+
+### Hành vi khi nonce thất bại
+
+Nếu một giao dịch nonce **không vượt qua xác thực** (nonce đã được sử dụng, authority chưa
+ký, không tìm thấy tài khoản), toàn bộ giao dịch sẽ bị loại bỏ. Không thu
+phí, không có thay đổi trạng thái.
+
+Nếu một giao dịch nonce **vượt qua xác thực nhưng thực thi thất bại** (một instruction
+trả về lỗi), nonce vẫn được thăng tiến và phí vẫn được thu.
+Điều này ngăn giao dịch bị phát lại đồng thời đảm bảo validator
+được bù đắp.

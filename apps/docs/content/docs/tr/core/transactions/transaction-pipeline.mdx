@@ -1,0 +1,302 @@
+---
+title: İşlem Hattı
+sidebarTitle: "İşlem hattı"
+description:
+  Solana işlemlerinin gönderimden commit aşamasına kadar nasıl işlendiği; 8 aşamalı tam doğrulama hattı, ağdan işlem ayrıntılarının okunması ve yaygın doğrulama hataları.
+type: reference
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/fees/fee-structure
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
+---
+
+<Info>
+  **Özet**
+
+  İşlemler 8 aşamadan geçer: alma, sigverify, sanitize, bütçe/yaş
+  kontrolleri, ücret ödeyen doğrulaması, hesap yükleme, talimat yürütme ve
+  commit.
+</Info>
+
+## İşlem işleme hattı
+
+Bir işlem validator'a ulaştığında bir dizi doğrulama ve yürütme aşamasından
+geçer. Aşağıda, alımdan commit'e kadar tüm hat, [agave](https://github.com/anza-xyz/agave/tree/v3.1.8) validator
+istemcisindeki kaynak dosya referanslarıyla birlikte açıklanmaktadır.
+
+### 1. Alma ve seri durumdan çıkarma
+
+İşlem baytları validator tarafından UDP/QUIC üzerinden alınır. Ham baytlar tek
+bir pakete sığmalıdır (`PACKET_DATA_SIZE` = 1.232 bayt). Baytlar, imzalar
+dizisini ve bir `VersionedMessage` (legacy veya v0) içeren bir
+`VersionedTransaction` yapısına seri durumdan çıkarılır.
+
+[v1 formatı](/developers/docs/core/transactions/versioned-transactions#v1-format) sınırı 4.096 bayta çıkarır. QUIC akış boyutunu
+sınırlamaz; bu nedenle MTU'yu aşan bir v1 işlemi reddedilmek yerine alım
+sırasında birden fazla QUIC çerçevesine bölünür.
+
+### 2. İmza doğrulama (sigverify)
+
+İmzalar, işlem banking aşamasına girmeden önce
+[sigverify aşamasında](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs)
+doğrulanır. `i` indeksindeki her imza için doğrulama adımı Ed25519(`signatures[i]`,
+`account_keys[i]`, `message_bytes`) kontrolünü yapar. Herhangi bir imza
+geçersizse paket atılır.
+
+Doğrulama paralelleştirilir: validator, paket gruplarını
+[`VERIFY_PACKET_CHUNK_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs#L27)
+(128) boyutunda parçalara böler ve bunları paralel olarak işler.
+
+### 3. Sanitize
+
+Seri durumdan çıkarılan işlem, bir
+`SanitizedTransaction` (veya
+[`RuntimeTransaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/runtime_transaction.rs#L31)) üretmek üzere sanitize edilir.
+Sanitize işlemi yapısal değişmezleri doğrular:
+
+- İmza sayısı, başlıktaki `num_required_signatures` değeriyle eşleşir
+- Tüm talimatların `program_id_index` ve `account_indices` değerleri sınırlar içindedir
+- Ücret ödeyen (hesap indeksi 0) yazılabilir bir imzacıdır
+
+`RuntimeTransaction` sarmalayıcısı, [`TransactionMeta`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/transaction_meta.rs#L38-L44) içinden
+önceden hesaplanmış meta verileri önbelleğe alır:
+mesaj karması, oy işlemi bayrağı, precompile imza sayıları
+(Ed25519/secp256k1/secp256r1), hesaplama bütçesi talimat ayrıntıları ve toplam
+instruction data uzunluğu.
+
+### 4. Hesaplama bütçesini, yaşı ve durum önbelleğini kontrol etme
+
+[`check_transactions`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L55-L69)
+metodu her işlem için çeşitli kontroller yapar:
+
+**Hesaplama bütçesi**: İşlemin hesaplama bütçesi talimatları önce ayrıştırılır ve
+doğrulanır. Ücret ayrıntıları, bütçe limitlerinden ve önceliklendirme ücretinden
+hesaplanır. Hesaplama bütçesi geçersizse veya çelişkiliyse işlem,
+`DuplicateInstruction`, `InstructionError(..., InvalidInstructionData)` veya
+`InvalidLoadedAccountsDataSizeLimit` gibi hesaplama bütçesi ayrıştırma hatalarıyla
+başarısız olur.
+
+[v1 işlemleri](/developers/docs/core/transactions/versioned-transactions#v1-format) için
+ayrıştırılacak hesaplama bütçesi talimatı yoktur: limitler ve öncelik ücreti
+mesaj yapılandırmasından gelir ve mesajdaki ComputeBudget talimatları
+yapılandırma için yok sayılır. Ayarlanmamış bırakılan yapılandırma alanları
+varsayılan olarak sıfır olur; bu durum daha sonra [hesap yükleme](#6-load-accounts)
+aşamasında ortaya çıkar.
+
+**Blockhash yaşı**: İşlemin `recent_blockhash` değeri
+[`BlockhashQueue`](https://github.com/anza-xyz/agave/blob/v3.1.8/accounts-db/src/blockhash_queue.rs#L33) içinde aranır.
+Karma bulunursa ve yaşı `MAX_PROCESSING_AGE` (150 slot) içindeyse
+işlem devam eder. Bulunamazsa validator, geçerli bir
+[kalıcı nonce](/developers/docs/core/transactions/durable-nonces) olup olmadığını kontrol eder.
+
+**Durum önbelleği**: İşlemin mesaj karması bir durum önbelleğinde kontrol edilir.
+Bulunursa işlem `AlreadyProcessed` ile reddedilir.
+
+### 5. Nonce ve ücret ödeyeni doğrulama
+
+SVM'deki
+[`validate_transaction_nonce_and_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L580-L620)
+metodu iki doğrulamayı yürütür:
+
+**Nonce doğrulaması** (varsa): Nonce işlemleri için validator, nonce hesabını
+yükler ve şunları doğrular:
+
+- Hesabın sahibi System Program'dır
+- `State::Initialized` olarak ayrıştırılır
+- Saklanan kalıcı nonce, işlemin `recent_blockhash` değeriyle eşleşir
+- Nonce ilerletilebilir (mevcut kalıcı nonce değeri bir sonraki kalıcı nonce
+  değerinden farklıdır, yani nonce mevcut blokta daha önce kullanılmamıştır)
+- Nonce yetkilisi işlemi imzalamıştır
+
+Geçerliyse nonce, bir sonraki kalıcı nonce değerine ilerletilir. Bkz.
+[`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729).
+
+**Ücret ödeyen doğrulaması**: Ücret ödeyen hesap (her zaman indeks 0) yüklenir ve
+[`validate_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417) tarafından kontrol edilir:
+
+- Hesap mevcut olmalıdır (lamport miktarı > 0); aksi halde `AccountNotFound`
+- Hesap bir sistem hesabı veya nonce hesabı olmalıdır; aksi halde
+  `InvalidAccountForFee`
+- Hesaptaki lamport miktarı `min_balance + total_fee` tutarını karşılamalıdır; burada
+  `min_balance`, sistem hesapları için 0, nonce hesapları için
+  `rent.minimum_balance(NonceState::size())` değeridir; aksi halde
+  `InsufficientFundsForFee`
+- Ücret düşüldükten sonra hesap kira muafiyetli durumdan kira ödeyen duruma
+  geçemez: kira muafiyetli kalmalı veya 0 lamport'a boşaltılmalıdır; aksi halde
+  `InsufficientFundsForRent`
+
+Ücret bu aşamada ücret ödeyenden düşülür. Ücreti düşülmüş ücret ödeyenin (ve varsa
+ilerletilmiş nonce'un) anlık görüntüsü `RollbackAccounts` olarak kaydedilir; bunlar,
+yürütme başarısız olsa bile commit edilen hesaplardır.
+
+### 6. Hesapları yükleme
+
+[`load_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L419-L455)
+işlemin referans verdiği tüm hesapları yükler.
+[`AccountLoader`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L161-L165)
+harici hesap deposunu sarmalar ve aynı batch içinde önceki işlemler tarafından
+değiştirilen hesapların sonraki işlemlerce görülebilmesi için batch'e özel bir
+önbellek tutar.
+
+Ücret ödeyen dışındaki her hesap için yükleyici:
+
+1. Hesabı önbellekten veya accounts-db'den getirir
+2. Gerekirse kira muafiyeti durumunu günceller
+3. Hesabın veri boyutunu
+   [`loaded_accounts_data_size_limit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+   (varsayılan 64 MiB) sınırına doğru biriktirir. Her hesap,
+   [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
+   (64 bayt) temel yüküne ek olarak veri uzunluğunu da sayıma ekler
+
+İşlemin talimatları tarafından çağrılan her program için yükleyici, program
+account'un var olduğunu ve geçerli bir yükleyiciye (`NativeLoader` veya
+`PROGRAM_OWNERS` değerlerinden biri) ait olduğunu doğrular. Geçersiz programlar
+`ProgramAccountNotFound` veya `InvalidProgramForExecution` ile başarısız olur.
+
+LoaderV3 (yükseltilebilir) programlar, ilişkili programdata account'unu da örtük
+olarak yükler; bu hesap da yüklenen veri boyutu sınırına dahil edilir.
+
+<Warning>
+  **v1 işlemlerinde bu sınır varsayılan olarak sıfırdır**
+
+  64 MiB varsayılanı legacy ve v0 işlemler için geçerlidir. [v1
+  formatında](/developers/docs/core/transactions/versioned-transactions#v1-format) yüklenen
+  hesapların veri boyutu sınırı mesaj yapılandırmasından okunur ve ayarlanmamış
+  bir alan cömert bir varsayılan yerine **0 bayt** olur. Bu nedenle boş
+  yapılandırmaya sahip bir v1 işlemi bu aşamada
+`MaxLoadedAccountsDataSizeExceeded` ile başarısız olur — istenen bütçe yüklenen
+  ilk hesap için çok küçüktür; dolayısıyla hata hiçbir talimat çalışmadan önce
+  ortaya çıkar ve hata mesajında ne v1 ne de yapılandırma geçer. v1 işlemleri
+  oluştururken hesaplama birimi sınırını ve yüklenen hesapların veri boyutu
+  sınırını her zaman açıkça ayarlayın.
+</Warning>
+
+Hesap yükleme başarısız olursa ancak ücret ödeyen başarıyla doğrulanmışsa işlem
+bir
+[`FeesOnly`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L147-L152)
+sonucuna dönüşür: ücret yine tahsil edilir ancak hiçbir talimat yürütülmez.
+
+### 7. Talimatları yürütme
+
+[`execute_loaded_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L847)
+yüklenen tüm hesaplarla bir `TransactionContext` oluşturur ve
+[`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs)
+işlevini çağırır.
+Talimatlar, mesajda göründükleri sırayla sıralı olarak yürütülür. Her talimat
+çağrısı bir `InvokeContext` oluşturur ve hedef programı çağırır.
+
+#### Talimat işleme ayrıntıları
+
+Çalışma zamanının
+[`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15)
+işlevi her talimat üzerinde yinelenir ve hedef programı çağırır:
+
+1. Her talimat için çalışma zamanı
+   [`prepare_next_top_level_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436)
+   işlevini çağırır; bu işlev
+   [`InstructionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L519)
+   yapısını oluşturur. Bu bağlam, talimatın hesaplarına (derlenmiş indekslerden
+   çözümlenir), instruction data'ya ve program account indeksine referanslar içerir.
+2. Çalışma zamanı, programın bir
+   [precompile](/developers/docs/core/programs/precompiles) (Ed25519, Secp256k1,
+   Secp256r1) olup olmadığını kontrol eder. Precompile'lar BPF VM çağrılmadan
+   doğrudan doğrulanır.
+3. Diğer tüm programlar için çalışma zamanı,
+   [`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477)
+   işlevini çağırır; bu işlev programı önbellekten yükler ve BPF sanal
+   makinesinde yürütür.
+4. Talimat tamamlandıktan sonra çalışma zamanı, tüm talimat hesaplarındaki toplam
+   lamport bakiyesinin değişmediğini
+   [doğrular](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)
+   (`UnbalancedInstruction` kontrolü).
+5. Herhangi bir talimat başarısız olursa işlemin tamamı geri alınır. Hiçbir ara
+   durum değişikliği commit edilmez.
+
+Her talimat, talimat izini artırır. İz, hem üst düzey talimatları hem de bunların
+çağırdığı tüm [CPI'ları](/developers/docs/core/cpi) içerir. Toplam iz uzunluğu (üst düzey talimatlar
+artı tüm iç içe CPI'lar) 64'ü (`MAX_INSTRUCTION_TRACE_LENGTH`) aşamaz. Bu sınırın
+aşılması `InstructionError::MaxInstructionTraceLengthExceeded` döndürür.
+
+Yürütmeden sonra çalışma zamanı şunları doğrular:
+
+- Tüm hesaplardaki lamport toplamı değişmemiştir
+- Hiçbir hesap kira muafiyetli durumdan kira ödeyen duruma geçmemiştir
+
+### 8. Commit veya geri alma
+
+Yürütme başarılı olursa `TransactionContext` içindeki değiştirilmiş hesap durumları
+`AccountLoader`'ın batch'e özel önbelleğine geri yazılır. Yürütme başarısız
+olursa yalnızca `RollbackAccounts` (ücreti düşülmüş ücret ödeyen ve ilerletilmiş
+nonce) geri yazılır. Ücret yine tahsil edilir, ancak diğer tüm hesap
+değişiklikleri atılır.
+
+### Hat özeti
+
+```
+Receive packet (UDP/QUIC)
+  --> Deserialize into VersionedTransaction
+  --> Sigverify (parallel Ed25519 verification)
+  --> Sanitize (structural validation, metadata extraction)
+  --> Parse compute budget, calculate fees
+  --> Check blockhash age (or verify nonce account)
+  --> Check status cache (dedup)
+  --> Validate nonce authority and advanceability (if nonce transaction)
+  --> Validate fee payer (load, check balance, deduct fee)
+  --> Load all accounts (with data size limits)
+  --> Load programs (verify loaders)
+  --> Execute instructions sequentially
+  --> Verify post-conditions (lamport balance, rent state)
+  --> Commit account changes (or rollback on failure)
+```
+
+## İşlem hatası referansı
+
+Aşağıdaki tabloda tüm
+[`TransactionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L15)
+varyantları ve bunların hangi hat aşamasında ortaya çıktığı listelenmiştir:
+
+| Hata                                                                                                                                   | Aşama                  | Neden                                                                                                                                     |
+| --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| [`AccountInUse`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L18)                           | Zamanlama             | Hesap, aynı batch içindeki başka bir işlem tarafından zaten kilitlenmiş                                                                        |
+| [`AccountLoadedTwice`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L22)                     | Zamanlama             | Bir pubkey, işlemin `account_keys` listesinde iki kez yer alıyor                                                                                |
+| [`AccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L25)                        | Ücret ödeyen doğrulaması   | Ücret ödeyen hesap mevcut değil                                                                                                          |
+| [`ProgramAccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L28)                 | Hesap yükleme        | Çağrılan bir program mevcut değil                                                                                                         |
+| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | Ücret ödeyen doğrulaması   | Ücret ödeyen ücreti karşılayamıyor (nonce hesabı için ücret artı kira muafiyeti asgarisi)                                                |
+| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | Ücret ödeyen doğrulaması   | Ücret ödeyen bir sistem veya nonce hesabı değil                                                                                                |
+| [`AlreadyProcessed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L39)                       | Durum önbelleği           | İşlem zaten işlenmiş                                                                                                         |
+| [`BlockhashNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L43)                      | Yaş kontrolü              | Blockhash kuyrukta yok ve geçerli bir nonce değil                                                                                              |
+| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | Yürütme              | Bir talimat işlenirken hata oluştu (talimat indeksini ve belirli `InstructionError` değerini içerir)                            |
+| [`CallChainTooDeep`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L50)                       | Hesap yükleme        | Yükleyici çağrı zinciri çok derin                                                                                                             |
+| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | Sanitize               | İşlem ücret gerektiriyor ancak hiçbir imza yok                                                                                   |
+| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | Sanitize               | İşlem geçersiz bir hesap referansı içeriyor                                                                                         |
+| [`SignatureFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L59)                       | Sigverify              | Ed25519 imzası doğrulanamıyor (paket atılır)                                                                                   |
+| [`InvalidProgramForExecution`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L62)             | Hesap yükleme        | Programın sahibi geçerli bir yükleyici değil                                                                                                    |
+| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | Sanitize               | İşlem, hesap ofsetlerini doğru şekilde sanitize edemedi                                                                                 |
+| [`ClusterMaintenance`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L69)                     | Zamanlama             | Küme bakımı nedeniyle işlemler şu anda devre dışı                                                                            |
+| [`AccountBorrowOutstanding`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L72)               | Yürütme              | İşlem işleme sonrasında bir hesapta iade edilmemiş ödünç referansı kaldı                                                             |
+| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | Zamanlama             | İşlem, azami blok maliyet sınırını aşacaktı                                                                                             |
+| [`UnsupportedVersion`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L78)                     | Sanitize               | İşlem sürümü desteklenmiyor                                                                                                        |
+| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | Hesap yükleme        | İşlem, yazılamayan bir hesabı yazılabilir olarak yüklüyor                                                                               |
+| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | Zamanlama             | İşlem, blok içindeki azami hesap maliyet sınırını aşacaktı                                                                          |
+| [`WouldExceedAccountDataBlockLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L87)       | Zamanlama             | İşlem, blok içindeki hesap veri sınırını aşacaktı                                                                              |
+| [`TooManyAccountLocks`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L90)                    | Zamanlama             | İşlem çok fazla hesabı kilitledi                                                                                                      |
+| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | Hesap yükleme        | Adres arama tablosu hesabı mevcut değil                                                                                               |
+| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | Hesap yükleme        | Adres arama tablosunun sahibi yanlış program                                                                                        |
+| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | Hesap yükleme        | Adres arama tablosu geçersiz veri içeriyor                                                                                                |
+| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | Hesap yükleme        | Adres tablosu araması geçersiz bir indeks kullanıyor                                                                                                |
+| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | Yürütme sonrası kontrol   | Hesap kira muafiyetli durumdan kira ödeyen duruma geçti                                                                                      |
+| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | Zamanlama             | İşlem, azami oy maliyet sınırını aşacaktı                                                                                              |
+| [`WouldExceedAccountDataTotalLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L111)      | Zamanlama             | İşlem, toplam hesap veri sınırını aşacaktı                                                                                         |
+| [`DuplicateInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L114)                  | Hesaplama bütçesi ayrıştırma | Aynı işlemde yinelenen hesaplama bütçesi talimat varyantı                                                                      |
+| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | Yürütme sonrası kontrol   | Bir hesap, 0 lamport'tan veya kira muafiyetli durumdan kira ödeyen duruma (0'ın üzerinde ancak kira muafiyeti asgarisinin altında) geçecekti; örneğin çok az lamport ile fonlanan yeni bir hesap. Ücret düşülürken ücret ödeyen için de kontrol edilir |
+| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | Hesap yükleme        | Yüklenen toplam veri, işlemin yüklenen hesap veri boyutu sınırını aşıyor (varsayılan 64 MiB; v1'de mesaj yapılandırmasında ayarlanmadıkça 0) |
+| [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L125)    | Hesaplama bütçesi ayrıştırma | `SetLoadedAccountsDataSizeLimit` 0 olarak ayarlanmış                                                                                                 |
+| [`ResanitizationNeeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L128)                  | Sanitize               | İşlem, özellik etkinleştirmesinden önce ve sonra farklılık gösterdi ve yeniden sanitize edilmesi gerekiyor                                                             |
+| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | Hesap yükleme        | Başvurulan hesapta program yürütme geçici olarak kısıtlanmış                                                                     |
+| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | Yürütme sonrası kontrol   | İşlemden önceki toplam lamport bakiyesi, sonraki bakiyeye eşit değil                                                             |
+| [`ProgramCacheHitMaxLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L139)               | Hesap yükleme        | Program önbelleği azami isabet sınırına ulaştı                                                                                                               |
+| [`CommitCancelled`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L142)                       | Commit                 | Commit dahili olarak iptal edildi                                                                                                               |

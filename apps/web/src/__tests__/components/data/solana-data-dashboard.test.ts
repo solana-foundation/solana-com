@@ -17,6 +17,18 @@ import {
   updateProvidersParam,
 } from "@/app/[locale]/data/solana-data-dashboard";
 import {
+  getDefaultOffProviders,
+  getDefaultProviders,
+  getGrpcAvailableProviders,
+  hasInvalidProviderParam,
+  isGrpcProviderListReady,
+} from "@/app/[locale]/data/dashboard-providers";
+import { mapDefaultOff } from "@/app/[locale]/data/dashboard-query";
+import {
+  parseGrpcSort,
+  parseGrpcSortDirection,
+} from "@/app/[locale]/data/grpc-provider-metrics";
+import {
   getNextSenderComparison,
   getSenderComparisonSeries,
   sortSenderProviderItems,
@@ -133,10 +145,66 @@ describe("provider query state", () => {
     expect(params.get("method")).toBe("getMultipleAccounts");
   });
 
-  it("preserves provider selections between warehouse tabs", () => {
+  it("resets provider selections when switching warehouse tabs", () => {
     const params = new URLSearchParams("tab=overview&providers=Allium");
 
+    applyQueryUpdates(params, { tab: "defi" }, availableProviders);
+
+    expect(params.get("tab")).toBe("defi");
+    expect(params.has("providers")).toBe(false);
+  });
+
+  it("carries the gRPC table's sort in the URL, and leaves the default order out of it", () => {
+    const params = new URLSearchParams("tab=grpc");
+
+    applyQueryUpdates(
+      params,
+      { grpcSort: "P50", grpcSortDirection: "ascending" },
+      availableProviders,
+    );
+    expect(params.get("sort")).toBe("p50");
+    expect(params.get("dir")).toBe("asc");
+
+    applyQueryUpdates(
+      params,
+      { grpcSort: "P50", grpcSortDirection: "descending" },
+      availableProviders,
+    );
+    expect(params.get("dir")).toBe("desc");
+
+    applyQueryUpdates(
+      params,
+      { grpcSort: "ranking", grpcSortDirection: "ascending" },
+      availableProviders,
+    );
+    expect(params.has("sort")).toBe(false);
+    expect(params.has("dir")).toBe(false);
+  });
+
+  it("reads a shared sort from the URL and ignores one it does not know", () => {
+    expect(parseGrpcSort("p50")).toBe("P50");
+    expect(parseGrpcSort("miss")).toBe("Miss Rate");
+    expect(parseGrpcSort("P50")).toBe("P50");
+    expect(parseGrpcSort("nonsense")).toBe("ranking");
+    expect(parseGrpcSort(null)).toBe("ranking");
+    expect(parseGrpcSortDirection("desc")).toBe("descending");
+    expect(parseGrpcSortDirection("sideways")).toBe("ascending");
+  });
+
+  it("drops the gRPC table's sort when moving to another tab", () => {
+    const params = new URLSearchParams("tab=grpc&sort=p95&dir=asc");
+
     applyQueryUpdates(params, { tab: "network" }, availableProviders);
+
+    expect(params.get("tab")).toBe("network");
+    expect(params.has("sort")).toBe(false);
+    expect(params.has("dir")).toBe(false);
+  });
+
+  it("keeps the provider selection when the tab doesn't change", () => {
+    const params = new URLSearchParams("tab=overview&providers=Allium");
+
+    applyQueryUpdates(params, { tab: "overview" }, availableProviders);
 
     expect(params.get("providers")).toBe("Allium");
   });
@@ -174,6 +242,84 @@ describe("provider query state", () => {
   });
 });
 
+describe("default-off providers", () => {
+  const defaultProviders = getDefaultProviders(availableProviders, [
+    "New Provider",
+  ]);
+
+  it("leaves default-off providers out of the defaults", () => {
+    expect(defaultProviders).toEqual(["Allium", "DeFiLlama", "Dune"]);
+  });
+
+  it("lists only default-off providers that have data, in display order", () => {
+    expect(
+      getDefaultOffProviders(availableProviders, ["Unknown", "New Provider"]),
+    ).toEqual(["New Provider"]);
+  });
+
+  it("shows every provider when all of them are default-off", () => {
+    expect(getDefaultProviders(["Allium"], ["Allium"])).toEqual(["Allium"]);
+  });
+
+  it("parses a missing param as the default providers", () => {
+    expect(parseProviders(null, availableProviders, defaultProviders)).toEqual(
+      new Set(defaultProviders),
+    );
+  });
+
+  it("falls back to the default providers for unknown values", () => {
+    expect(
+      parseProviders("NotAProvider", availableProviders, defaultProviders),
+    ).toEqual(new Set(defaultProviders));
+  });
+
+  it("drops the param when the selection equals the defaults", () => {
+    const params = new URLSearchParams("providers=Allium");
+
+    updateProvidersParam(
+      params,
+      new Set(defaultProviders),
+      availableProviders,
+      defaultProviders,
+    );
+
+    expect(params.has("providers")).toBe(false);
+  });
+
+  it("writes an explicit list when a default-off provider is added", () => {
+    const params = new URLSearchParams();
+
+    updateProvidersParam(
+      params,
+      new Set(availableProviders),
+      availableProviders,
+      defaultProviders,
+    );
+
+    expect(params.get("providers")).toBe(availableProviders.join(","));
+    expect(
+      parseProviders(
+        params.get("providers"),
+        availableProviders,
+        defaultProviders,
+      ),
+    ).toEqual(new Set(availableProviders));
+  });
+
+  it("maps data-api tabs and provider names onto the dashboard", () => {
+    expect(
+      mapDefaultOff({
+        DeFi: ["Artemis"],
+        Overview: ["DefiLlama", "Uniblock"],
+        "Not A Tab": ["Dune"],
+      }),
+    ).toEqual({
+      defi: ["Artemis"],
+      overview: ["DeFiLlama", "Uniblock"],
+    });
+  });
+});
+
 describe("available providers", () => {
   it("derives provider names from SQL rows", () => {
     const rows: MetricRow[] = [
@@ -194,7 +340,21 @@ describe("available providers", () => {
       {
         date: "2026-06-01",
         metricName: "RPC Avg Latency",
+        providerName: "carbium",
+        unit: "Milliseconds",
+        value: 1,
+      },
+      {
+        date: "2026-06-01",
+        metricName: "RPC Avg Latency",
         providerName: "chainstack",
+        unit: "Milliseconds",
+        value: 1,
+      },
+      {
+        date: "2026-06-01",
+        metricName: "RPC Avg Latency",
+        providerName: "erpc",
         unit: "Milliseconds",
         value: 1,
       },
@@ -216,11 +376,19 @@ describe("available providers", () => {
 
     expect(getAvailableProviders(rows)).toEqual([
       "Brand New Provider",
+      "Carbium",
       "Chainstack",
       "DeFiLlama",
       "Dune",
+      "ERPC",
       "FluxRPC",
     ]);
+  });
+
+  it("selects ERPC from links shared under its former eRPC label", () => {
+    expect(parseProviders("eRPC", ["Alchemy", "ERPC"])).toEqual(
+      new Set(["ERPC"]),
+    );
   });
 });
 
@@ -538,6 +706,107 @@ describe("KPI aggregation", () => {
   });
 });
 
+describe("KPI day with at least half of the providers", () => {
+  const row = (
+    date: string,
+    providerName: ProviderName,
+    value: number,
+  ): MetricRow => ({
+    date: `${date}T00:00:00.000Z`,
+    metricName: "RPC Avg Latency",
+    providerName,
+    unit: "Milliseconds",
+    value,
+  });
+  // Four providers have data. Jun 3 has one provider, Jun 2 has two, Jun 1 has four.
+  const rows: MetricRow[] = [
+    row("2026-06-01", "Alchemy", 100),
+    row("2026-06-01", "Helius", 100),
+    row("2026-06-01", "QuickNode", 100),
+    row("2026-06-01", "Triton", 100),
+    row("2026-06-02", "Alchemy", 110),
+    row("2026-06-02", "Helius", 130),
+    row("2026-06-03", "Alchemy", 500),
+  ];
+  const selectedProviders = new Set<ProviderName>([
+    "Alchemy",
+    "Helius",
+    "QuickNode",
+    "Triton",
+  ]);
+
+  it("keeps the latest day from any provider by default", () => {
+    const kpi = getKpiValue(latencyChart, rows, selectedProviders);
+
+    expect(kpi.value).toBe(500);
+    expect(kpi.date?.toISOString()).toBe("2026-06-03T00:00:00.000Z");
+    expect(kpi.previousDate?.toISOString()).toBe("2026-06-02T00:00:00.000Z");
+  });
+
+  it("skips days on which fewer than half of the providers reported", () => {
+    const kpi = getKpiValue(latencyChart, rows, selectedProviders, "median", {
+      requireHalfOfProviders: true,
+    });
+
+    expect(kpi.value).toBe(120);
+    expect(kpi.delta).toBeCloseTo(0.2);
+    expect(kpi.date?.toISOString()).toBe("2026-06-02T00:00:00.000Z");
+    expect(kpi.previousDate?.toISOString()).toBe("2026-06-01T00:00:00.000Z");
+  });
+
+  it("counts only the selected providers", () => {
+    const kpi = getKpiValue(
+      latencyChart,
+      rows,
+      new Set<ProviderName>(["Alchemy", "Helius"]),
+      "median",
+      { requireHalfOfProviders: true },
+    );
+
+    expect(kpi.date?.toISOString()).toBe("2026-06-03T00:00:00.000Z");
+    expect(kpi.value).toBe(500);
+  });
+
+  it("counts only selected providers that have data for the chart", () => {
+    // QuickNode and Triton are selected but have no rows, so half of the two
+    // providers with data is enough. Counting all four would pick Jun 1.
+    const kpi = getKpiValue(
+      latencyChart,
+      [
+        row("2026-06-01", "Alchemy", 100),
+        row("2026-06-01", "Helius", 100),
+        row("2026-06-02", "Alchemy", 110),
+      ],
+      selectedProviders,
+      "median",
+      { requireHalfOfProviders: true },
+    );
+
+    expect(kpi.date?.toISOString()).toBe("2026-06-02T00:00:00.000Z");
+    expect(kpi.previousDate?.toISOString()).toBe("2026-06-01T00:00:00.000Z");
+    expect(kpi.value).toBe(110);
+  });
+
+  it("falls back to the latest day when no day reaches half", () => {
+    // Four providers with data, but each day has only one of them.
+    const kpi = getKpiValue(
+      latencyChart,
+      [
+        row("2026-06-01", "Alchemy", 100),
+        row("2026-06-02", "Helius", 120),
+        row("2026-06-03", "QuickNode", 90),
+        row("2026-06-04", "Triton", 80),
+      ],
+      selectedProviders,
+      "median",
+      { requireHalfOfProviders: true },
+    );
+
+    expect(kpi.date?.toISOString()).toBe("2026-06-04T00:00:00.000Z");
+    expect(kpi.value).toBe(80);
+  });
+});
+
 describe("RPC chart order", () => {
   it("places tail latency ahead of the other RPC charts", () => {
     expect(getChartsForTab("rpc").map((chart) => chart.id)).toEqual([
@@ -547,5 +816,55 @@ describe("RPC chart order", () => {
       "rpc-avg-latency",
       "rpc-error-rate",
     ]);
+  });
+});
+
+describe("gRPC provider list", () => {
+  const offlineRow: MetricRow = {
+    date: "2026-10-26T20:10:00.000Z",
+    metricName: "gRPC Downtime",
+    providerName: "Offline",
+    unit: "Seconds",
+    value: 3600,
+  };
+
+  it("keeps providers seen only in connection events selectable", () => {
+    const providers = getGrpcAvailableProviders(
+      ["Helius", "Alchemy"],
+      [offlineRow, { ...offlineRow, providerName: "Helius" }],
+    );
+    expect(providers).toEqual(["Alchemy", "Helius", "Offline"]);
+    expect(hasInvalidProviderParam("Offline", providers)).toBe(false);
+  });
+
+  it("waits for the data and the filters before judging a saved selection", () => {
+    expect(
+      isGrpcProviderListReady({
+        hasData: true,
+        hasFilters: false,
+        filtersFailed: false,
+      }),
+    ).toBe(false);
+    expect(
+      isGrpcProviderListReady({
+        hasData: false,
+        hasFilters: true,
+        filtersFailed: false,
+      }),
+    ).toBe(false);
+    expect(
+      isGrpcProviderListReady({
+        hasData: true,
+        hasFilters: true,
+        filtersFailed: false,
+      }),
+    ).toBe(true);
+    expect(
+      isGrpcProviderListReady({
+        hasData: true,
+        hasFilters: false,
+        filtersFailed: true,
+      }),
+    ).toBe(true);
   });
 });

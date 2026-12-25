@@ -1,0 +1,265 @@
+---
+title: Kieli ja syntaksi
+description: Kuvaa Surfpoolin hallinnoimat käyttöönotot txtx DSL:n avulla.
+---
+
+Tämä on txtx-kielen dokumentaatio. Kirjoittamasi Runbook-tiedostot
+kuvaavat, mitä lohkoketjuja ja verkkoja käytetään, mitä dataa haetaan ja mitä
+transaktioita lähetetään. txtx-kielen avulla voit myös määritellä resurssien
+välisiä riippuvuuksia ja luoda useita samankaltaisia rakenteita yhdestä lohkosta.
+
+## Syntaksi
+
+Runbookit koostuvat sarjasta koodilohkoja, jotka näyttävät suunnilleen tältä:
+
+```hcl
+variable "query_path" {
+  description = "An input that can be edited in the web UI!"
+  value = "details"
+  editable = true
+}
+
+action "http_query" "std::send_http_request" {
+  description = "This action will make a GET request to the specified URL!"
+  url = "https://example.com/${variable.query_path.value}"
+}
+
+output "status_code" {
+  description = "This output will be displayed in the Outputs section of the web UI!"
+  value = action.http_query.status_code
+}
+```
+
+Jokaisella lohkolla on komentotyyppi (tässä esimerkissä `variable`, `action` ja
+`output`), viittausnimi (`"query_path"`, `"http_query"` ja
+`"status_code"`) sekä lohkon sisäinen data (kaikki `{ ... }`-merkkien
+välissä oleva). Joidenkin komentotyyppien yhteydessä on lisäksi määritettävä
+tietty komento (`"std::send_http_request"`). Lohkon sisäisen datan sisältö
+määrittyy valitun komentotyypin ja komennon mukaan.
+
+### Komentoviittaukset
+
+Yksi komento voi viitata toisen komennon tulosteisiin, jolloin syntyy ketju
+toisistaan riippuvia komentoja. Kun suoritat Runbookin, Surfpool luo kaikista
+komennoista graafin varmistaakseen, että ne suoritetaan aina oikeassa
+järjestyksessä. Tämä tarkoittaa, että Runbookia luotaessa on vältettävä
+riippuvuussyklejä.
+
+Toisen komennon tulosteeseen voi viitata lohkossa muodossa
+`command_type.ref_name.output_name`. Tässä muutamia esimerkkejä:
+
+```hcl
+variable "my_var" {
+  description = variable.another_var.value // references the `value` output of a `variable` named `another_var`
+  value = action.my_action.data // references the `data` output of an `action` named `my_action`
+}
+```
+
+### Funktiot
+
+[Standardikirjasto](/developers/docs/tools/surfpool/iac/std/functions) tarjoaa joitakin
+funktioita, jotka voi kirjoittaa suoraan riville sen sijaan, että kirjoitettaisiin
+kokonaisia komentolohkoja nimetyillä argumenteilla. Näitä funktioita voi laajentaa
+laajennuksilla.
+
+Nämä funktiot voivat näyttää eksplisiittisiltä funktiokutsuilta (esim. `add(1, 3)`)
+tai suoraan riville kirjoitetuilta laskutoimituksilta (esim. `1 + 3`). Funktiot
+voivat viitata muiden komentojen tulosteisiin, tai ne voidaan tallentaa uusiin
+komentotulosteisiin. Tässä esimerkki muutamasta funktiosta:
+
+```hcl
+variable "one" {
+  value = 1
+}
+variable "two" {
+  value = 2
+}
+variable "addem_up" {
+  value = variable.one + variable.two
+}
+output "add_some_more" {
+  value = add(variable.addem_up + variable.one, variable.two)
+}
+```
+
+## Manifesti ja CLI-syötteet
+
+Runbookille voi antaa syötteitä välittämällä ne CLI-syötteinä tai määrittelemällä
+ne `txtx.yml`-manifestitiedostossa. Jos sama syöte annetaan sekä CLI:ssä että
+manifestissa, CLI-syöte on ensisijainen. Lisätietoja CLI:n käytöstä löydät
+[CLI-dokumentaatiosta](/developers/docs/tools/surfpool/toolchain/cli). Manifestissa nämä
+syötteet voi ryhmitellä ympäristöavaimen mukaan, mikä helpottaa saman
+Runbookin käyttöä useissa ympäristöissä.
+
+Tässä on esimerkki konfiguraatiosta, jossa on ympäristömuuttujia:
+
+```yaml
+---
+id: protocol-deployment
+name: protocol-deployment
+runbooks:
+  - name: Deploy Protocol
+    description: This runbook deploys the protocol.
+    location: ./deployment
+environments:
+  development:
+    network_id: localnet
+    rpc_api_url: http://localhost:8899
+  devnet:
+    network_id: devnet
+    rpc_api_url: https://api.devnet.solana.com
+  mainnet:
+    network_id: mainnet
+    rpc_api_url: https://api.mainnet.solana.com
+```
+
+Kaikissa tämän runbookin lataamissa `.tx`-tiedostoissa syötteet `input.network_id`
+ja `input.rpc_api_url` ovat käytettävissä globaalissa näkyvyysalueessa. Kun Web UI
+lataa tämän runbookin, ensimmäinen toimintokohde antaa valita, mikä
+ympäristö ladataan. Uuden ympäristön valinta lataa nykyisen runbookin uudelleen,
+ja uuden ympäristön muuttujat syötetään suoritukseen.
+
+### Tilanhallinta
+
+Surfpool voi hallita tilaa Runbook-suoritusten välillä. Kun suoritetaan
+sopimusten käyttöönottoja, tilanhallinnan avulla voidaan havaita sopimuskoodin
+ja Runbookin syötteiden muutokset ja päättää, täytyykö Runbook
+suorittaa uudelleen. Surfpool estää Runbookin uudelleensuorituksen, jos
+sopimuskoodissa tai Runbookin syötteissä ei ole muutoksia.
+
+Ota tilanhallinta käyttöön antamalla `txtx.yml`-tiedostossa `state`-arvo ja
+`location`, johon tilatiedosto tallennetaan:
+
+```yaml
+runbooks:
+  - name: Deploy Protocol
+    location: ./deployment
+    state:
+      location: states
+```
+
+## Muuttujat
+
+Muuttujilla voi tallentaa arvoja, joita muut rakenteet voivat käyttää ja joita
+käyttäjät voivat muokata Web UI:ssa. Jos muuttujan `editable`-kenttää ei ole
+määritetty tai se on asetettu arvoon `false`, muuttuja näkyy Web UI:ssa
+`Variables Review` -osiossa vain luku -arvona, jonka voi tarkistaa. Jos
+`editable`-kentän arvo on `true`, muuttuja näkyy Web UI:ssa
+muokattavana kenttänä. Valinnaisella `description`-kentällä voi antaa
+muuttujalle lisäkontekstia. Tässä on esimerkki muuttujasta:
+
+```hcl
+variable "my_var" {
+  description = "Enter your birthday"
+  value = "MM/DD/YYYY"
+  editable = true
+}
+```
+
+## Laajennukset ja oletusarvot
+
+Addon-lohkoilla voit määrittää, mitä laajennuksia Runbook käyttää. Mihin tahansa
+addon-lohkossa määriteltyyn kenttään voivat viitata kaikki toiminnot, jotka
+kuuluvat kyseiseen laajennukseen. Näin voit jättää kenttiä pois käyttäessäsi
+kyseisen laajennuksen mukautettuja toimintoja. Seuraava esimerkki määrittelee
+`svm`-laajennuksen ja asettaa kentät `network_id` ja `rpc_api_url` oletusarvoiksi:
+
+```hcl
+addon "svm" {
+  network_id = input.network_id
+  rpc_api_url = input.rpc_api_url
+}
+```
+
+Kun tämä oletusarvo on lisätty `.tx`-tiedostoon, SVM-laajennuksen toiminnoista voi jättää pois
+sekä `network_id`- että `rpc_api_url`-kentän.
+
+## Flow't
+
+Flow'iden avulla voit suorittaa Runbookin useita kertoja eri syötteillä
+jokaisella suorituskerralla. Mihin tahansa flow-lohkossa määritettyyn kenttään voivat
+viitata kaikki kyseiseen flow'hun kuuluvat toiminnot muodossa `flow.field_name`. Tätä voi
+käyttää yhdessä `addon`-lohkon kanssa hyödyllisillä tavoilla:
+
+```hcl
+// declare some flows
+flow "solana" {
+  rpc_api_url = "https://api.mainnet.solana.com"
+}
+flow "eclipse" {
+  rpc_api_url = "https://mainnetbeta-rpc.eclipse.xyz"
+}
+// declare the evm addon with
+addon "svm" {
+  network_id = "mainnet"
+  rpc_api_url = flow.rpc_api_url
+}
+// the rest of the runbook can now use the svm addon without specifying chain_id or rpc_api_url,
+// and will be executed once for each flow
+```
+
+## Allekirjoittajat
+
+Laajennukset voivat määritellä allekirjoittajia (signer), jotka tarjoavat erilaisia tapoja allekirjoittaa transaktioita
+Surfpoolia käytettäessä. Näillä allekirjoittajilla voi allekirjoittaa transaktioita mnemonisen
+lauseen tai salaisen avaimen avulla, pyytää käyttäjiä yhdistämään web-lompakkonsa ja allekirjoittamaan Surfpoolin
+Web UI:ssa, allekirjoittaa transaktioita asynkronisesti secure enclaven kautta, määritellä
+multisig-lompakoita ja muuta. Jokaisella laajennuksen allekirjoittajatoteutuksella on omat
+käyttötapauksensa ja dokumentaationsa.
+
+Tässä on esimerkki käytössä olevasta allekirjoittajasta:
+
+```hcl
+signer "alice" "svm::web_wallet" {
+  expected_address = input.expected_address
+}
+
+action "my_tx" "svm::process_instructions" {
+  ... instruction data
+  signers = [signer.alice]
+}
+```
+
+Tämä esimerkki määrittelee allekirjoittajan nimeltä `alice`, joka käyttää `svm::web_wallet`-
+allekirjoittajaa. Tämä allekirjoittajan määrittely luo Web UI:hin kehotteen yhdistää
+lompakko, antaa julkinen avain viestin allekirjoituksen kautta ja allekirjoittaa kaikki transaktiot
+tätä lompakkoa allekirjoittajana käyttäen.
+
+## Toiminnot
+
+Toiminnot ovat monikäyttöisiä rakenteita, jotka määritellään laajennuksissa ja
+[standardikirjastossa](/developers/docs/tools/surfpool/iac/std/actions). Jokainen toiminto määrittelee
+omat syötteensä (osa valinnaisia ja osa pakollisia), jotka toiminnolle voi antaa,
+sen, mitä toiminnon jokaisen kutsun aikana tapahtuu, ja sen, mitä tulosteita
+toiminto luo ja joihin seuraavat komennot voivat viitata.
+
+Esimerkkejä toimintotyypeistä ovat http-pyyntöjen tekeminen ja tuloksen tulostaminen,
+transaktiodatan koodaaminen tietyn ketjun koodekin mukaiseksi, transaktion
+allekirjoittaminen lompakolla ja allekirjoitettujen transaktiotavujen tulostaminen
+tai transaktion lähettäminen verkkoon.
+
+Tässä on esimerkki toiminnosta:
+
+```hcl
+action "deploy_hello_world" "svm::deploy_program" {
+    description = "Deploy the hello_world program"
+    program = svm::get_program_from_anchor_project("hello_world")
+    authority = signer.authority
+    payer = signer.payer
+}
+output "signature" {
+  value = action.deploy_hello_world.signature
+}
+```
+
+## Tulosteet
+
+Output-komennolla voi näyttää dataa runbookin suorituksen lopussa.
+Tässä on esimerkki output-komennosta:
+
+```hcl
+output "my_output" {
+  description = "An example output. I hope it equals 8."
+  value = 4 + 4
+}
+```

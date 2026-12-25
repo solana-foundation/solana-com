@@ -1,0 +1,141 @@
+---
+title: 手数料リファレンス
+description: Kora の手数料計算に関する完全なリファレンスです。
+---
+
+_最終更新: 2025-10-31_
+
+Kora は、`estimate_transaction_fee` および `sign_transaction` RPC メソッドの実行時にトランザクション手数料を見積もります。手数料を見積もるために、Kora は Solana 上でトランザクションを実行する際の総コストを計算します。これには、ネットワーク手数料、アカウント作成コスト、オプションの支払い処理手数料が含まれます。本ガイドでは、手数料計算の各要素を詳しく説明します。
+
+## 手数料の計算式
+
+手数料は、`kora.toml` で設定された料金モデルによって決まります。
+
+- `PriceModel::Free` - すべてのトランザクション手数料をスポンサーします(合計手数料 = 0)
+- `PriceModel::Fixed` - ネットワーク手数料に関係なく、特定のトークンで固定額を請求します
+- `PriceModel::Margin` - 合計手数料にパーセンテージのマージンを上乗せします。
+
+`PriceModel::Margin` で使用される合計手数料見積もりの主なエントリーポイントは、[`crates/lib/src/fee/fee.rs`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/fee/fee.rs) の `FeeConfigUtil::estimate_kora_fee()` です。次の一般化された計算式を使用します。
+
+```
+Total Fee = Base Fee
+          + Account Creation Fee
+          + Kora Signature Fee
+          + Fee Payer Outflow
+          + Payment Instruction Fee
+          + Transfer Fee Amount
+          + Margin Adjustment
+```
+
+## 手数料の構成要素
+
+| 構成要素                   | 説明                                                                               | 計算方法                                                                                                                         | 適用タイミング                                             |
+| --------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| **基本手数料**                | 署名の検証とトランザクションの処理にかかる、Solana の基本的なトランザクション手数料    | `RpcClient.get_fee_for_message()` - コンピュートユニットとプライオリティ手数料に基づく Solana の手数料計算を使用                                 | 常時                                                   |
+| **アカウント作成手数料**    | 新しい associated token account(ATA)を作成するための、rent免除の最低残高             | `Rent::default().minimum_balance(account_size)` - アカウントデータサイズ(token extensions に応じて 165〜355 バイト)に基づいて rent を計算 | トランザクションが新しい ATA を作成する場合                        |
+| **Kora 署名手数料**      | Kora が参加者ではない手数料支払者として署名する場合の追加手数料                             | 固定: 5,000 lamports(`LAMPORTS_PER_SIGNATURE`)                                                                                           | 手数料支払者がまだトランザクションの署名者になっていない場合       |
+| **手数料支払者の流出額**       | 手数料支払者がトランザクション内で送出する SOL の合計(送金、アカウント作成など) | 次の合計: 手数料支払者からの System Program による送金、手数料支払者が資金を提供する CreateAccount、手数料支払者からの Nonce 引き出し                               | 手数料支払者が System Program の操作を実行する場合        |
+| **支払いinstruction手数料** | ガスレストランザクションに支払いinstructionを追加するためのプライオリティ手数料の見積もりコスト     | 固定の見積もり: 50 lamports(`ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION`)                                                                 | 支払いが必要だが、トランザクションに含まれていない場合 |
+| **転送手数料**            | mint に設定された Token2022 の転送手数料(例: 転送額の 1%)              | `Token2022Mint.calculate_transfer_fee(amount, epoch)` - mint の転送手数料設定に基づく                                         | Kora の支払いアドレスへの Token2022 転送の場合のみ     |
+| **マージン調整**       | Kora の料金モデルによる上乗せ/調整                                                    | `validation.price` で設定されたマージン - 合計手数料に対する % として上乗せ可能                                                           | kora.toml で `[validation.price]` が指定されている場合       |
+
+## 料金モデルと手数料支払者の流出額
+
+Kora は、ユーザーへの課金方法を決定する 3 つの料金モデルをサポートしています。
+
+### マージン料金(デフォルト)
+
+- **計算式:** `Total Fee = (Base + Outflow + Other Components) × (1 + margin)`
+- **手数料支払者の流出額を含む:** はい
+- **最適な用途:** 手数料が実際のコストに運用マージンを加えたものになるべき本番環境へのデプロイ
+
+### 固定料金
+
+- **計算式:** `Total Fee = Fixed Amount (in specified token)`
+- **手数料支払者の流出額を含む:** いいえ
+- **最適な用途:** 管理された環境で、予測可能な料金によりシンプルな UX を実現する場合
+
+### 無料
+
+- **計算式:** `Total Fee = 0`
+- **手数料支払者の流出額を含む:** いいえ(オペレーターがすべてのコストを負担)
+- **最適な用途:** プロモーションキャンペーン、テスト、または完全にスポンサーされたアプリケーション
+
+---
+
+## ⚠️ セキュリティ警告: 固定/無料の料金モデル
+
+**重要:** 固定/無料の料金モデルでは、請求額に手数料支払者の流出額が**含まれません**。適切に設定しないと、重大なセキュリティリスクが生じます。手数料支払者のポリシーで送金やその他の流出を伴う操作が許可されている場合、攻撃者はこれを悪用して手数料支払者のアカウントを枯渇させる可能性があります。
+
+### 必須のセキュリティ対策
+
+固定/無料の料金を使用する場合は、あらゆる金銭的操作および権限を変更する操作をブロックするよう、手数料支払者のポリシーを厳格に設定する**必要があります**。Kora 2.0.5 では、含める各サブセクションのすべてのキーが必要です(サブセクションの一部だけを指定すると、`missing field allow_initialize` のようなエラーで読み込みに失敗します)。そのため、このブロックではすべてのキーを `false` に設定しています。
+
+```toml
+[validation.fee_payer_policy.system]
+allow_transfer = false              # Block SOL transfers
+allow_assign = false                # Block account ownership changes
+allow_create_account = false        # Block account creation with lamports
+allow_allocate = false              # Block space allocation
+
+[validation.fee_payer_policy.system.nonce]
+allow_initialize = false
+allow_advance = false
+allow_authorize = false
+allow_withdraw = false              # Block nonce account withdrawals
+
+[validation.fee_payer_policy.spl_token]
+allow_transfer = false              # Block SPL transfers
+allow_burn = false                  # Block SPL token burning
+allow_close_account = false         # Block SPL token account closures (returns rent)
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false               # Block unauthorized SPL token minting
+allow_initialize_mint = false
+allow_initialize_account = false    # Block account initialization
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+
+[validation.fee_payer_policy.token_2022]
+allow_transfer = false
+allow_burn = false
+allow_close_account = false
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false
+allow_initialize_mint = false
+allow_initialize_account = false
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+```
+
+### 追加の保護策
+
+1. **認証を有効にする:** 固定/無料の料金では、常に API キーまたは HMAC 認証を必須にしてください
+2. **低い上限を設定する:** `max_allowed_lamports` には保守的な値を使用してください
+3. **使用状況を監視する:** 流出額の大きいトランザクションの異常なパターンを追跡してください
+4. **マージン料金の検討:** マージン料金では、流出コストが自動的に手数料に含まれます
+
+### 検証時の警告
+
+Kora の設定バリデーターは、危険な設定について警告します。
+
+```bash
+kora --config kora.toml config validate
+```
+
+脆弱な設定で想定される警告:
+
+```
+⚠️  SECURITY: Fee payer policy allows System transfers (allow_transfer).
+    Risk: Users can make the fee payer transfer arbitrary SOL amounts.
+    This can drain your fee payer account.
+    Consider setting [validation.fee_payer_policy.system] allow_transfer=false to prevent abuse.
+⚠️  SECURITY: Fixed pricing with NO authentication enabled.
+    Without authentication, anyone can spam transactions at your expense.
+    Consider enabling api_key or hmac_secret in [kora.auth].
+```

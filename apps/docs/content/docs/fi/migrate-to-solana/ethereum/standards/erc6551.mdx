@@ -1,0 +1,174 @@
+---
+title: "ERC6551 Solanassa: tokeniin sidotut tilit"
+sidebarTitle: "ERC6551: Tokeniin sidotut tilit"
+description: "Anna NFT:lle oma lompakko Solanassa PDA:lla, joka johdetaan NFT:n mint-osoitteesta, ja ohjelmalla, joka valtuuttaa nykyisen haltijan."
+type: guide
+---
+
+ERC6551 antaa jokaiselle NFT:lle älysopimustilin, jota NFT:n omistaja hallitsee.
+Solanassa saat saman lopputuloksen PDA:lla, joka johdetaan NFT:n mint-
+osoitteesta, ja ohjelmalla, jonka avulla nykyinen haltija voi toimia sen puolesta.
+
+## Mitä ERC6551 määrittelee [#what-erc6551-defines]
+
+ERC6551 lisää rekisterisopimuksen, joka ottaa käyttöön tilisopimuksen mille tahansa ERC721-
+tokenille. Tilin osoite on deterministinen, ja sen koodin avulla NFT:n
+omistaja voi suorittaa kutsuja tililtä. Tilillä olevat varat siirtyvät NFT:n mukana,
+kun se myydään.
+
+<Steps>
+<Step title="Rekisteri luo tilin">
+
+Osoite lasketaan toteutuksesta, ketjun tunnuksesta, NFT-sopimuksesta,
+token ID:stä ja saltista.
+
+</Step>
+<Step title="Tili säilyttää varoja">
+
+Se voi vastaanottaa tokeneita ja muita NFT:itä.
+
+</Step>
+<Step title="Omistaja suorittaa kutsun">
+
+Tili tarkistaa `ownerOf(tokenId)`-arvon ja välittää kutsun eteenpäin.
+
+</Step>
+<Step title="NFT myydään">
+
+Uusi omistaja hallitsee tiliä ja kaikkea sen sisältöä.
+
+</Step>
+</Steps>
+
+## PDA jokaiselle NFT:lle [#pda-per-nft]
+
+[PDA](/developers/docs/core/pda) on osoite, joka johdetaan ohjelman tunnuksesta ja
+seed-arvoista. Kun käytät NFT:n mint-osoitetta seed-arvona, jokainen NFT saa yhden deterministisen
+osoitteen. Rekisteritransaktiota ei tarvita: voit johtaa osoitteen ja lähettää
+sinne SOL-varoja heti. PDA:n omistamat token account -tilit täytyy silti luoda
+ja rahoittaa.
+
+```mermaid
+flowchart TD
+    P["Wallet program<br/>Verifies the holder, then signs for the PDA"]
+    P -->|derives| P0["NFT wallet PDA<br/>Seeds: a prefix and the mint address"]
+    P -->|derives| P1["Token accounts<br/>Owned by the PDA"]
+    P -->|derives| P2["SOL balance<br/>Held by the PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a7f6f7b2ca47">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm.svg" alt="One program gives every NFT a wallet." />
+</div>
+
+<p className="sol-caption">Yksi ohjelma antaa jokaiselle NFT:lle lompakon.</p>
+
+| ERC6551 | Solana |
+| --- | --- |
+| Rekisterisopimus | PDA:n johtaminen ilman transaktiota |
+| Tilin toteutussopimus | Lompakko-ohjelmasi, joka otetaan käyttöön kerran |
+| `ownerOf(tokenId)`-tarkistus | Tarkistus, että allekirjoittajan token account -tili sisältää NFT:n |
+| `execute()` | Instruktio, joka allekirjoittaa PDA:n puolesta CPI-kutsussa |
+
+## Valtuuta nykyinen haltija [#authorize-the-holder]
+
+Ohjelman on todistettava, että allekirjoittaja omistaa NFT:n, ennen kuin se toimii PDA:n puolesta.
+Anchor-kehyksessä tilirajoitteet ilmaisevat tarkistukset: mint on NFT, jonka
+supply on 1 ja desimaaleja 0, token account -tili kuuluu allekirjoittajalle, se on
+tälle mintille ja se sisältää yhden yksikön.
+
+```rust
+#[derive(Accounts)]
+pub struct Execute<'info> {
+    pub holder: Signer<'info>,
+
+    // Only an NFT qualifies: one unit, no decimals.
+    #[account(
+        constraint = nft_mint.supply == 1 && nft_mint.decimals == 0 @ WalletError::NotAnNft,
+    )]
+    pub nft_mint: InterfaceAccount<'info, Mint>,
+
+    // Proves that the signer holds the NFT right now.
+    #[account(
+        token::mint = nft_mint,
+        token::authority = holder,
+        constraint = nft_token_account.amount == 1 @ WalletError::NotHolder,
+    )]
+    pub nft_token_account: InterfaceAccount<'info, TokenAccount>,
+
+    /// CHECK: The NFT's wallet. Only this program can sign for it.
+    #[account(seeds = [b"nft-wallet", nft_mint.key().as_ref()], bump)]
+    pub nft_wallet: UncheckedAccount<'info>,
+}
+```
+
+Kun tarkistukset on läpäisty, instruktio kutsuu toista ohjelmaa funktiolla
+`CpiContext::new_with_signer` ja PDA:n seed-arvoilla. Esimerkiksi se voi siirtää
+tokeneita pois token account -tililtä, jonka PDA omistaa. Itse siirrosta lisää kohdassa [token-
+CPI:t](/developers/docs/tokens/advanced/cpi).
+
+## Vertailu rinnakkain [#comparison]
+
+<Columns cols={2}>
+<Card title="ERC6551">
+
+- Rekisteri ottaa käyttöön yhden tilisopimuksen NFT:tä kohti.
+- Tili voi kutsua mitä tahansa sopimusta mielivaltaisella calldatalla.
+- Toimii olemassa olevien ERC721-kokoelmien kanssa ilman muutoksia.
+
+</Card>
+<Card title="Solana">
+
+- Yksi ohjelma palvelee kaikkia NFT:itä, eikä PDA:n johtaminen vaadi transaktiota.
+- Ohjelma määrittää, mitä toimintoja PDA voi tehdä, koska jokaisessa CPI-kutsussa
+  tilit on lueteltava.
+- Toimii minkä tahansa NFT:n kanssa, jolla on mint-osoite, NFT:tä muuttamatta.
+
+</Card>
+</Columns>
+
+## Tarkistettavat sudenkuopat [#pitfalls]
+
+Käy nämä läpi ennen lompakko-ohjelman käyttöönottoa.
+
+- Tarkista, että mint on NFT: supply on 1, desimaaleja 0 eikä mint-valtuutta,
+  jolla voisi lyödä lisää. Metaplex-NFT:illä master edition hallitsee
+  tätä valtuutta. Muuten useampi kuin yksi haltija voi läpäistä tarkistuksen
+  samalle lompakolle.
+- Tarkista NFT:n token account -tilin määrä, mint ja omistaja. Token account, jonka
+  saldo on nolla, on olemassa myös NFT:n myynnin jälkeen.
+- Kiinnitä seed-etuliite ohjelmaan, jotta kutsuja ei voi johtaa PDA:ta
+  toiseen tarkoitukseen.
+- Rajoita, mitä ohjelmia PDA voi kutsua, tai tarkista jokaisen kohdeohjelman tunnus. Avoin
+  execute-instruktio antaa lompakon PDA:n allekirjoittaa minkä tahansa kutsujan antaman
+  ohjelman puolesta, myös front endin tarjoaman haitallisen ohjelman.
+- Varoita ostajia, että lompakon sisältö siirtyy NFT:n mukana. Myyjä voi tyhjentää
+  lompakon heti ennen myyntiä, joten anna ostajan transaktion tarkistaa
+  sisältö.
+- Metaplex Core- tai pakattujen NFT:iden kohdalla varmista omistajuus kyseisen standardin
+  tilin tai todisteen avulla, koska niillä ei ole token account -tiliä.
+
+## Seuraavat vaiheet [#next-steps]
+
+<Columns cols={3}>
+<Card title="Program Derived Addresses" href="/developers/docs/core/pda" arrow>
+
+Opi, miten seed-arvot ja bumpit johtavat osoitteen.
+
+</Card>
+<Card title="ERC721 Solanassa" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+Vertaile Solanassa saatavilla olevia NFT-standardeja.
+
+</Card>
+<Card title="ERC4337 Solanassa" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Rakenna älylompakko samalla PDA-mallilla.
+
+</Card>
+</Columns>

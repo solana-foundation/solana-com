@@ -1,0 +1,211 @@
+---
+title: React
+description:
+  通过 @solana/react 和钱包插件 hooks,在整个 React 应用中共享 Kit 客户端。
+---
+
+`@solana/react` 通过一个 provider 将 Kit 客户端发布到组件树中,随后各个 hooks 从中读取 RPC 数据、订阅内容和钱包状态。浏览器钱包 hooks 位于 `@solana/kit-plugin-wallet/react`,并读取同一个 provider,不需要单独的钱包 provider。
+
+## 安装
+
+```bash Terminal
+npm install react@latest react-dom@latest @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-wallet @solana/react @solana-program/system
+```
+
+`@solana/kit-plugin-wallet` 0.23 需要 React 19.3.1 或更高版本,因此该命令也会同时更新 React;否则,使用旧版 React 创建的项目会因 `ERESOLVE` 而失败。`@solana-program/system` 提供了[发送交易](#send-a-transaction)中使用的转账指令。
+
+## 构建客户端
+
+在模块作用域中、React 树之外只构建一次客户端。在浏览器中,`walletSigner` 会让已连接的钱包同时成为手续费支付方和身份标识。
+
+```tsx client.ts
+import { createClient } from "@solana/kit";
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+import { walletSigner } from "@solana/kit-plugin-wallet";
+
+export const client = createClient()
+  .use(walletSigner({ chain: "solana:devnet" }))
+  .use(solanaRpc({ rpcUrl: "https://api.devnet.solana.com" }));
+
+export type AppClient = Awaited<typeof client>;
+```
+
+`walletSigner` 会添加 `client.wallet`(Wallet Standard 的发现与连接),`solanaRpc` 会添加 `client.rpc` 以及 `client.sendTransaction` 辅助方法。请用 `Awaited<>` 包装并导出客户端类型,这样即使日后添加异步解析的插件,类型也依然正确,并将该 `AppClient` 传给每一次 `useClient` 调用。
+
+## 只需包裹一次组件树
+
+`ClientProvider` 负责发布客户端。数据 hooks(`useRequest`、`useSubscription`、`useTrackedData`)通过 `useClient` 读取它。而下面的钱包 hooks 需要将同一个客户端作为第一个参数显式传入。
+
+```tsx providers.tsx
+"use client";
+
+import { ClientProvider } from "@solana/react";
+import { client } from "./client";
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  return <ClientProvider client={client}>{children}</ClientProvider>;
+}
+```
+
+## 钱包 hooks
+
+钱包 hooks 需要一个已安装钱包插件的客户端(例如 `walletSigner`)。通过 `useClient<AppClient>()` 获取它,并将其作为每个 hook 的第一个参数传入——这样可以让应用端到端保持完整的类型支持,而不必依赖上下文查找。
+
+- `useWallets(client)` — 返回针对该客户端所在链发现的 Wallet Standard 钱包。
+- `useWalletStatus(client)` — 返回
+  `"pending" | "disconnected" | "connecting" | "connected" | "disconnecting" | "reconnecting"`。
+- `useConnectedWallet(client)` — 返回 `{ account, signer, wallet }` 或 `null`。对于只读钱包,`signer` 为 `null`。
+- `useConnect(client)` / `useDisconnect(client)` — 返回一个 `ActionResult`,其 `dispatch`(以及 `dispatchAsync`)用于执行操作,`isRunning`、`status`、`data`、`error` 和 `reset` 用于跟踪操作结果。
+
+```tsx
+"use client";
+
+import {
+  useConnect,
+  useConnectedWallet,
+  useDisconnect,
+  useWallets,
+  useWalletStatus
+} from "@solana/kit-plugin-wallet/react";
+import { useClient } from "@solana/react";
+import type { AppClient } from "./client";
+
+function WalletPanel() {
+  const client = useClient<AppClient>();
+  const status = useWalletStatus(client);
+  const wallets = useWallets(client);
+  const connected = useConnectedWallet(client);
+  const connect = useConnect(client);
+  const disconnect = useDisconnect(client);
+
+  if (status === "pending") return null; // wait out auto-reconnect
+
+  if (connected) {
+    return (
+      <div>
+        <p>{connected.account.address}</p>
+        <button onClick={() => disconnect.dispatch()}>Disconnect</button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {wallets.map((wallet) => (
+        <button
+          key={wallet.name}
+          disabled={connect.isRunning}
+          onClick={() => connect.dispatch(wallet)}
+        >
+          Connect {wallet.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+```
+
+<Security title="A connected wallet isn't a signed-in user">
+  `useConnectedWallet` 返回的是钱包向此页面报告的地址。您的服务器从未见过这一连接,而且任何客户端都可以向它发送任意地址。在服务器返回用户数据或代表用户执行操作之前,请让钱包对一个质询(challenge)进行签名,并在服务器端验证该签名。请参阅[签署消息并验证用户身份](/developers/docs/frontend/messages-and-auth)。
+</Security>
+
+## 发送交易
+
+`useClient` 返回的就是您发布的同一个客户端。使用生成的程序客户端构建指令,并通过 `client.sendTransaction` 发送。
+
+```tsx
+"use client";
+
+import { address, lamports } from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { useClient } from "@solana/react";
+import { useConnectedWallet } from "@solana/kit-plugin-wallet/react";
+import type { AppClient } from "./client";
+
+function SendSol({ destination }: { destination: string }) {
+  const client = useClient<AppClient>();
+  const connected = useConnectedWallet(client);
+
+  async function handleSend() {
+    if (!connected?.signer) return;
+    const transfer = getTransferSolInstruction({
+      source: connected.signer,
+      destination: address(destination),
+      amount: lamports(10_000_000n) // 0.01 SOL
+    });
+    const result = await client.sendTransaction([transfer]);
+    console.log("sent", result.context.signature);
+  }
+
+  return (
+    <button disabled={!connected?.signer} onClick={handleSend}>
+      Send 0.01 SOL
+    </button>
+  );
+}
+```
+
+将导出的 `AppClient` 类型传给 `useClient`,可以让该 hook 获得经过插件扩展的完整客户端,从而使 `client.rpc` 和 `client.sendTransaction` 具备类型支持。
+
+<Security title="Build only what the user asked for">
+  大多数钱包向用户展示的是交易的模拟结果,而不是您的界面所承诺的内容。请确保两者保持一致:
+
+  - 根据屏幕上的值构建交易:用户可以看到的收款方、金额和代币。
+  - 只添加用户操作所需的指令。许多钱包会就代币授权和权限变更向用户发出警告,因此除非操作确实需要,否则不要添加这类指令。
+  - 使用 `address()` 解析输入,地址格式错误时它会抛出异常;并在发送前检查收款方是哪种类型的账户(请参阅[验证地址](/developers/docs/payments/send-payments/verify-address))。
+  - 对服务器或第三方 API 返回的任何交易进行解码,并在将其传给钱包之前检查其手续费支付方、程序和指令。
+</Security>
+
+## 读取数据
+
+`@solana/react` 提供了通过客户端读取数据的 hooks:
+
+- `useRequest(source)` — 一次性 RPC 读取;返回 `{ data, error, status, refresh }`。
+- `useSubscription(source)` — 实时订阅;返回 `{ data, error, reconnect, status }`。
+- `useTrackedData(spec)` — 先通过 RPC 获取初始值,再由订阅持续保持最新。
+
+```tsx
+"use client";
+
+import { address } from "@solana/kit";
+import { useClient, useRequest } from "@solana/react";
+import { useMemo } from "react";
+import type { AppClient } from "./client";
+
+function Balance({ owner }: { owner: string }) {
+  const client = useClient<AppClient>();
+  const source = useMemo(
+    () => client.rpc.getBalance(address(owner)),
+    [client, owner]
+  );
+  const { data, status, refresh } = useRequest(source);
+
+  if (status === "fetching") return <p>Loading…</p>;
+  if (status === "error") return <p role="alert">RPC error</p>;
+
+  return (
+    <div>
+      <p>Lamports: {data?.value.toString()}</p>
+      <button onClick={() => refresh()}>Refresh</button>
+    </div>
+  );
+}
+```
+
+请对数据源进行记忆化(使用 `useMemo`,函数则使用 `useCallback`),这样 hook 只会在输入变化时重新获取数据,而不是每次渲染都重新获取。
+
+若需要缓存和重新验证,可使用 `@solana/react/swr` 和 `@solana/react/query` 子路径,它们为 [SWR](https://swr.vercel.app) 和 [TanStack Query](https://tanstack.com/query) 封装了相同的 hooks。
+
+## Solana 开发者的常见模式
+
+- **单一 provider**:`ClientProvider` 是您唯一需要的 provider;通过 `useClient<AppClient>()` 获取客户端,并将其传入钱包 hooks。
+- **兼容服务器组件**:只需为调用 hooks 的叶子组件标记 `"use client"`;服务器端读取可以使用不带钱包的普通 Kit RPC 客户端。
+- **测试**:通过 `ClientProvider` 发布模拟客户端,以模拟钱包和 RPC 响应。
+
+<Warning>
+  **两组 hooks,名称相同**
+
+  `useSignIn` 和 `useSignMessage` 同时存在于 `@solana/react`(接收 `UiWalletAccount` 参数)和 `@solana/kit-plugin-wallet/react`(改为接收 `client`,并返回 `ActionResult`)中。请按照上述客户端模式使用 `@solana/kit-plugin-wallet/react` 中的版本;较早的 `@solana/react` 钱包 hooks 正在被取代。
+</Warning>
+
+请将本指南与[Kit 客户端概览](/developers/docs/frontend/client)搭配阅读,以了解每个 hook 所读取的客户端。

@@ -55,6 +55,16 @@ export function formatMetricValue(
     }).format(value);
   }
 
+  if (unit === "min") {
+    return new Intl.NumberFormat(locale, {
+      ...rounding,
+      style: "unit",
+      unit: "minute",
+      unitDisplay: "short",
+      maximumFractionDigits: 1,
+    }).format(value);
+  }
+
   if (unit === "percent") {
     return new Intl.NumberFormat(locale, {
       ...rounding,

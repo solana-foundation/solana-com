@@ -1,0 +1,426 @@
+---
+title: Confidential Balances 統合ガイド
+sidebarTitle: "Confidential Balances 統合ガイド"
+description:
+  Confidential Balancesを使用するトークンを、ウォレット、エクスプローラー、取引所、その他のアプリケーションに統合する方法を学びます。
+---
+
+## 背景
+
+Confidential Balances拡張機能により、Token-2022のミントは、転送額とアカウント残高をオンチェーンで暗号化したまま保持できます。残高は暗号化されているため、表示にはオーナーの復号鍵が必要で、送信にはクライアント側でゼロ知識証明を生成する必要があります。
+
+このガイドは、ミントを設定する発行者ではなく、Confidential Balancesトークンを**統合する**チーム(ウォレット、エクスプローラー、取引所、カストディアン、インデクサー)向けです。基盤となるフローをゼロから構築する場合は、以下にリンクされているステップバイステップのページから始めてください。このガイドでは、これらのトークンを適切にサポートするためにプロダクトで必要となる対応に焦点を当てます。
+
+アカウントアドレス、ミント、各アカウントのオーナーは**公開**されたままです。暗号化されるのは金額と残高のみで、誰が誰と取引しているかを含むそれ以外のすべては可視のままです。これにより公開された観測者に対する機密性は得られますが、匿名性は得られません。
+
+### リソース
+
+- [Confidential Balancesの概要とステップバイステップガイド](/developers/docs/tokens/extensions/confidential-transfer)
+- [拡張機能のRustコード](https://github.com/solana-program/token-2022/tree/main/program/src/extension/confidential_transfer)
+- [`@solana-program/token-2022` JSクライアント](https://github.com/solana-program/token-2022/tree/main/clients/js)
+  (instructions、アカウント状態のパース、鍵導出、高レベルのコンフィデンシャル転送ヘルパー)
+- [`@solana/zk-sdk` WASM SDK](https://github.com/solana-program/zk-elgamal-proof/tree/main/zk-sdk-wasm-js)
+  (暗号プリミティブとプルーフデータの生成)
+- [`@solana-program/zk-elgamal-proof` JSクライアント](https://github.com/solana-program/zk-elgamal-proof/tree/main/clients-js)
+  (プルーフ検証のinstructions)
+- [`spl-token-client` Rustクレート](https://github.com/solana-program/token-2022/tree/main/clients/rust-legacy)
+  (Rustの高レベルなエンドツーエンドヘルパー)
+
+## 要点
+
+- すべてのコンフィデンシャルtoken accountには、引き続き**公開残高**に加えて、暗号化された**保留中**残高と**利用可能**残高があります。トークンは公開状態とコンフィデンシャル状態の間を自由に移動できます。
+- コンフィデンシャル残高を**表示**するには、オーナーの鍵が必要です。推奨される方法は、オーナーのウォレットから鍵を導出し、AES鍵で利用可能残高を復号(高速)し、必要に応じてElGamal鍵で保留中の金額を復号することです。
+- コンフィデンシャルに**送信**するには、クライアント側でZK証明(等価性、暗号文の有効性、範囲)を生成し、通常は一時的な**プルーフコンテキスト状態アカウント**に配置してから、転送を送信します。`@solana-program/token-2022`(JS)と`spl-token-client`(Rust)の両方が、プルーフの構築とトランザクションの順序付けを行う高レベルのヘルパーを提供しています。
+- コンフィデンシャル転送は、プルーフがトランザクションサイズの上限を超えていたため、従来は互いに依存する複数のトランザクションにまたがっていました。トランザクションv1フォーマットではこの上限が引き上げられ、コンフィデンシャル転送を1回のオンチェーントランザクションで実行できます。
+- サポートを追加していないウォレットも引き続き動作します。公開残高が表示され、標準の転送も機能し続けます。コンフィデンシャル資金は、オーナーの鍵を持つコンフィデンシャル対応クライアントからアクセスできます。
+
+## 用語
+
+- **ElGamal keypair**: 残高の暗号化とZK証明の構築に使用される、オーナーの公開鍵keypair。公開鍵は、設定された各アカウントに保存されます。
+- **AES鍵**: 「復号可能な利用可能残高」を暗号化するために使用されるオーナーの対称鍵。これにより、オーナーは離散対数を解くことなく、一定時間で利用可能残高を読み取れます。
+- **保留中残高**: 入金または受信した転送によって受け取った、まだ適用されていない資金の暗号化された残高。直接使用することはできません。
+- **利用可能残高**: 転送または引き出しが可能な暗号化された残高。
+- **適用(Apply)**: 保留中残高を利用可能残高に移すステップ。
+- **プルーフコンテキスト状態アカウント**: 検証済みのZK証明を保持する一時的なオンチェーンアカウント。コンフィデンシャルinstructionから参照され、その後クローズしてrentを回収します。
+- **監査人(Auditor)**: ミントに設定できる任意のグローバルElGamal鍵。設定されている場合、すべての転送で金額がこの鍵でも追加で暗号化され、指定された当事者が復号できます。
+
+## アカウントモデルと残高
+
+アカウントがConfidential Balances用に設定されると、`ConfidentialTransferAccount`拡張機能に(他のフィールドとともに)次の情報が保存されます。
+
+- `elgamal_pubkey`: アカウントのElGamal公開鍵。
+- `pending_balance_lo` / `pending_balance_hi`: 保留中残高のElGamal暗号文。下位ビットと上位ビットに分割されています(上位ビットの復号はコストが高いため、別々に保持されます)。
+- `available_balance`: 使用可能な残高のElGamal暗号文。
+- `decryptable_available_balance`: オーナーが即座に復号できる、同じ利用可能残高の**AES**暗号文。表示にはこのフィールドを使用します。
+- `allow_confidential_credits` / `allow_non_confidential_credits`: アカウントが現在、コンフィデンシャルまたは公開のクレジットを受け入れるかどうか。
+- `pending_balance_credit_counter`と`maximum_pending_balance_credit_counter`: 保留中残高に累積したクレジット数と、適用が必要になるまでの上限。
+
+これらのフィールドはすべて、標準のRPCを通じてパース済みアカウント状態で返されます。暗号文は誰でも読み取れますが、元の金額を復元できるのは鍵の保持者だけです。
+
+## 鍵管理
+
+各コンフィデンシャルアカウントは2つの鍵を使用します。暗号化と証明のための**ElGamal keypair**と、高速な残高復号のための**AES鍵**です。これらの鍵をどのように生成・保管するかは、統合時の選択事項です。一般的な選択肢をいくつか紹介します。
+
+- **ウォレット署名から導出する(推奨のデフォルト)。** オーナーが正規のドメイン分離されたメッセージに署名し、その署名から鍵を導出します。そのためウォレットだけで再現でき、鍵を保管する必要がありません。標準の導出では、鍵はメインウォレットのみに紐付けられ、seedは一切使用しないため、クライアントが誤って異なる鍵を導出することはありません。1つのウォレットが、すべてのミントとtoken accountを通じて、1つのElGamal keypairと1つのAES鍵に対応します。
+- **独立した鍵素材から導出する。** パスキー、セキュアエンクレーブ、MPCの構成では、WebAuthn PRFの出力やその他の入力鍵素材から鍵を導出することで、コンフィデンシャル鍵がアカウントの署名鍵に紐付かないようにします。`@solana/zk-sdk`は、このために`ConfidentialKeys.fromIkm`と`ConfidentialKeys.fromPrf`を公開しています。
+- **直接生成して管理する。** カストディアルやMPCプロバイダーは、鍵を自分で生成し、他の機密性の高い鍵素材と同様に管理することを好む場合があります。
+
+`@solana-program/token-2022`クライアントには、推奨される方法向けのヘルパーが含まれています。
+
+<CodeGroup>
+
+```ts JS-derive-keys.ts
+import { deriveConfidentialKeys } from "@solana-program/token-2022/confidential";
+
+// `owner` signs the constant message "solana-conf-bal/v1" once; both keys are
+// derived from that single signature and bound to the wallet alone.
+const { aeKey, elgamalKeypair } = await deriveConfidentialKeys({
+  signer: owner
+});
+```
+
+```rust rust-derive-keys.rs
+use solana_zk_sdk::encryption::derivation::derive_confidential_keys;
+
+// `signer` is the account owner. The standard derivation passes an empty seed
+// (`&[]`): it signs the constant message "solana-conf-bal/v1", so the keys match across
+// every standard client for the same wallet.
+let (elgamal_keypair, aes_key) = derive_confidential_keys(&signer, &[])
+    .expect("Failed to derive confidential keys");
+```
+
+</CodeGroup>
+
+<Warning>
+  コンフィデンシャル鍵は復号鍵です。導出メッセージへの署名リクエストは、ユーザーの残高の非公開ビューのロックを解除するものとして扱ってください。保存するよりも、必要に応じて導出することを推奨します。保存する場合(たとえばカストディアルサービス)は、署名鍵と同等の厳格さで保護してください。ウォレットは、この署名を専用の導出フローを通じて提供し、`solana-conf-bal/v1`で始まるメッセージに対する汎用のsignMessageリクエストは拒否してください。この署名がユーザーの復号鍵の入力鍵素材となるためです。
+</Warning>
+
+導出ヘルパーはシリアライズされた鍵素材を返します。高レベルの操作ヘルパー(後述)はWASMの`ElGamalKeypair`および`AeKey`オブジェクトを受け取るため、必要に応じてバイト列から再構築してください。
+
+```ts JS-rebuild-keys.ts
+import {
+  ElGamalKeypair,
+  ElGamalSecretKey,
+  AeKey
+} from "@solana/zk-sdk/bundler";
+
+const elgamalKeypairObject = ElGamalKeypair.fromSecretKey(
+  ElGamalSecretKey.fromBytes(elgamalKeypair.secretKey)
+);
+const aesKeyObject = AeKey.fromBytes(aeKey);
+```
+
+## アカウントの作成と設定
+
+アカウントがコンフィデンシャル残高を保持するには、`ConfidentialTransferAccount`拡張機能が必要です。これによりtoken accountに約295バイトが追加されます(追加のrentは約0.0015 SOL程度)。セットアップは2つのステップです。token accountを作成し、その後に拡張機能を設定します。
+
+設定には通常、**アカウントのオーナー**による署名と、アカウントに設定するElGamal公開鍵を所有していることの証明の提供が必要です。ウォレットや取引所はユーザーのために素のtoken accountを作成して資金を入れることはできますが、この署名なしにユーザーに代わってコンフィデンシャル拡張機能を設定することはできません。
+
+このため、すべてのユーザーに対してコンフィデンシャルアカウントを黙ってプロビジョニングするのは避けてください。追加のrentがかかり、それでもオーナーの関与が必要です。初回の使用時、またはユーザーがConfidential Balancesを選択したときに設定してください。
+
+**ElGamalレジストリ**は、アカウントごとのオーナーによる手順を不要にします。ユーザーはElGamal公開鍵を一度だけ登録し(登録時に証明に署名)、そのレジストリエントリはすべてのミントで再利用できます。その後は、第三者が`ConfigureAccountWithRegistry`を使ってユーザーのコンフィデンシャルアカウントを設定でき、設定時にオーナーの署名や証明は不要で、rentの支払者だけが必要です。ユーザーのコンフィデンシャルアカウントをスムーズにプロビジョニングしたい場合は、この仕組みを使用してください。
+
+ElGamalレジストリプログラム(`spl-elgamal-registry`)は、メインネットとdevnetの`regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg`にデプロイされています。
+
+<Info>
+  Rustの`spl-token-client`には、レジストリからtoken accountを設定するヘルパー(`confidential_transfer_configure_token_account_with_registry`)があります。`@solana-program/token-2022` JSクライアントには、低レベルの`getConfigureConfidentialTransferAccountWithRegistryInstruction`ビルダーしかありません。レジストリプログラム用のクライアントも、登録証明を構築するヘルパーもありません。レジストリアカウントの作成と更新は、`spl-elgamal-registry-interface`の`create_registry`および`update_registry` instructionsを使用して、Rustから行ってください。
+</Info>
+
+## 残高の表示
+
+堅牢な統合では、標準のトークン残高を使って公開残高を表示し、コンフィデンシャル拡張機能を検出し、ユーザーが鍵のロックを解除している場合は、利用可能残高を復号して表示します。
+
+利用可能残高は、AES鍵を使って`decryptable_available_balance`から読み取るのが最適で、これは一定時間で完了します。ElGamalの`available_balance`を直接復号するには離散対数を解く必要があるため、通常の表示では避けてください。
+
+<CodeGroup>
+
+```ts JS-display-balance.ts
+import { AeCiphertext } from "@solana/zk-sdk/bundler";
+import { fetchToken } from "@solana-program/token-2022";
+import { unwrapOption } from "@solana/kit";
+
+const account = await fetchToken(rpc, tokenAccountAddress);
+
+// `extensions` is an Option<Array<Extension>>; each extension is a tagged union.
+const extensions = unwrapOption(account.data.extensions) ?? [];
+const ct = extensions.find((e) => e.__kind === "ConfidentialTransferAccount");
+
+if (ct) {
+  // Fast path: decrypt the AES "decryptable available balance" for display.
+  const ciphertext = AeCiphertext.fromBytes(
+    new Uint8Array(ct.decryptableAvailableBalance)
+  );
+  // `aesKeyObject` is the rebuilt AeKey object (see the rebuild snippet above), not raw bytes.
+  const availableBalance = ciphertext?.decrypt(aesKeyObject); // bigint | undefined
+  console.log("Available (confidential):", availableBalance);
+}
+```
+
+```rust rust-display-balance.rs
+// `token` is an spl_token_client `Token`. These helpers decrypt for you.
+let pending = token
+    .confidential_transfer_get_pending_balance(&token_account, elgamal_keypair.secret())
+    .await?;
+let available = token
+    .confidential_transfer_get_available_balance(&token_account, &aes_key)
+    .await?;
+let total = token
+    .confidential_transfer_get_total_balance(&token_account, elgamal_keypair.secret(), &aes_key)
+    .await?;
+```
+
+</CodeGroup>
+
+ユーザーが鍵のロックを解除していない場合は、公開残高を表示し、ゼロと表示するのではなく、コンフィデンシャル残高が存在するもののロックされていることを示してください。
+
+## 転送の受信
+
+受信した入金や転送は**保留中**残高に入り、適用されるまで使用できません。各クレジットごとに`pending_balance_credit_counter`が加算され、`maximum_pending_balance_credit_counter`に達すると、オーナーが保留中残高を適用するまで、アカウントはそれ以上コンフィデンシャルクレジットを受け取れません。
+
+ユーザーに代わって資金を保管する統合では、次のことを行ってください。
+
+- 保留中残高と利用可能残高を別々に表示し、受け取ったばかりの金額がまだ使用できない理由をユーザーが理解できるようにする。
+- 残高が滞留しないよう、適切なタイミング(たとえば送信前)で、ユーザーに代わって保留中残高を適用する。
+
+<CodeGroup>
+
+```ts JS-apply-pending.ts
+import {
+  getApplyConfidentialPendingBalanceInstructionFromToken
+} from "@solana-program/token-2022/confidential";
+
+// Builds a single instruction; no proofs are needed to apply.
+const instruction = getApplyConfidentialPendingBalanceInstructionFromToken({
+  token: tokenAccountAddress,
+  tokenAccount, // decoded Token account
+  authority: owner,
+  elgamalSecretKey: elgamalKeypairObject.secret(),
+  aesKey: aesKeyObject
+});
+```
+
+```rust rust-apply-pending.rs
+token
+    .confidential_transfer_apply_pending_balance(
+        &token_account,
+        &owner,
+        None, // account info, fetched if None
+        elgamal_keypair.secret(),
+        &aes_key,
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+完全なフローについては、[保留中残高の適用](/developers/docs/tokens/extensions/confidential-transfer/apply-pending-balance)ページをご覧ください。
+
+## 転送の送信
+
+コンフィデンシャル転送には、クライアント側で生成される3つのゼロ知識証明が必要です。
+
+- **等価性証明**: 送信者の新しい残高の暗号文が、送信者が開示できる新規コミットメントと同じ値を暗号化していることの証明。
+- **暗号文有効性証明**: 転送額の暗号文が、送信元、送信先、および(設定されている場合は)監査人の鍵のもとで正しく構成されていることの証明。
+- **範囲証明**: 金額と送信者の残額が有効な非負整数であることの証明。これにより、無から価値を生み出すことが防止されます。
+
+これらの証明は、レガシーおよびv0のトランザクションサイズ上限ではインラインに収まらないほど大きいため、通常は**プルーフコンテキスト状態アカウント**を作成し、各証明をそこに検証し、転送instructionから参照し、その後クローズしてrentを回収するというパターンになります。これは互いに依存する複数のトランザクションにまたがります。トランザクションv1フォーマットではこの上限が引き上げられ、コンフィデンシャル転送を1回のオンチェーントランザクションで実行でき、このフローが簡素化されます。
+
+証明を手作業で組み立てる必要はありません。どちらのクライアントも、証明を構築し、送信するinstructionsを生成する高レベルのヘルパーを提供しています。
+
+<CodeGroup>
+
+```ts JS-transfer.ts
+import {
+  getConfidentialTransferInstructionPlan
+} from "@solana-program/token-2022/confidential";
+
+// Returns an instruction plan covering proof setup, the transfer, and cleanup.
+const plan = await getConfidentialTransferInstructionPlan({
+  rpc,
+  payer, // funds rent for the temporary proof context state accounts
+  sourceToken,
+  mint,
+  destinationToken,
+  sourceTokenAccount, // decoded Token account for the source
+  destinationTokenAccount, // decoded Token account for the destination,
+  // or pass `destinationElgamalPubkey` directly instead
+  authority: owner,
+  amount,
+  sourceElgamalKeypair: elgamalKeypairObject, // ElGamal keypair for the source account
+  aesKey: aesKeyObject, // AES key for the source account
+  auditorElgamalPubkey // optional, read from the mint config
+});
+
+// Execute the plan with your instruction-plan executor of choice.
+```
+
+```rust rust-transfer.rs
+// Verify the three proofs into context state accounts first (see the Transfer
+// Tokens page), then reference them here. Passing None for a proof account
+// inlines that proof instead, which a full transfer cannot fit within today's
+// transaction size limit.
+token
+    .confidential_transfer_transfer(
+        &source_token_account,
+        &destination_token_account,
+        &owner,
+        Some(&equality_proof_account), // pre-verified proof context accounts
+        Some(&ciphertext_validity_proof),
+        Some(&range_proof_account),
+        amount,
+        None, // source account info, fetched if None
+        &source_elgamal_keypair,
+        &source_aes_key,
+        destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option, read from the mint
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+より細かい制御が必要な場合は、低レベルの構成要素も利用できます。`@solana/zk-sdk`は各証明のデータ(`CiphertextCommitmentEqualityProofData`、`BatchedGroupedCiphertext3HandlesValidityProofData`、`BatchedRangeProofU128Data`)を生成し、`@solana-program/zk-elgamal-proof`は証明検証のinstructionsを提供し、`@solana-program/token-2022`は`confidentialTransfer`およびコンテキスト状態アカウントのinstructionsを提供します。
+
+詳しいinstructionの順序については、[トークンの転送](/developers/docs/tokens/extensions/confidential-transfer/transfer-tokens)ページをご覧ください。
+
+## 引き出し
+
+引き出しでは、資金がコンフィデンシャルな利用可能残高から公開残高に戻り、その後は通常のトークン残高と同様に扱えます。引き出しにも証明(等価性証明と範囲証明)が必要で、JSクライアントでは`getConfidentialWithdrawInstructionPlan`、Rustクライアントでは`confidential_transfer_withdraw`として提供されています。全額を利用可能にするため、先に保留中残高を適用してください。[トークンの引き出し](/developers/docs/tokens/extensions/confidential-transfer/withdraw-tokens)もご覧ください。
+
+## 関連するコンフィデンシャル拡張機能
+
+Confidential Balancesをベースにした2つのオプションの拡張機能があります。どちらも主に発行者の責任ですが、それぞれインテグレーターが対処すべき変更点があります。
+
+- **コンフィデンシャル転送手数料。** ミントがコンフィデンシャル転送と[転送手数料](/developers/docs/tokens/extensions/transfer-fees)を組み合わせている場合、送信には手数料付きの転送パス(Rustクライアントでは`confidential_transfer_transfer_with_fee`)が使用され、差し引かれた手数料は金額と同様に暗号化されます。差し引かれた手数料の回収(ハーベストと引き出し)は、手数料権限者の役割であり、インテグレーターの役割ではありません。
+- **コンフィデンシャルなミントとバーン。** この拡張機能を持つミントは、供給量の発行とバーンをコンフィデンシャルに行い、公開の入金・引き出しパスが無効になります。そのようなミントでは、トークンを公開残高とコンフィデンシャル残高の間で移動できないため、入金や引き出しを表示しないでください。
+
+両方のプロトコルレベルの詳細については、[コンフィデンシャル残高のドキュメント](https://www.solana-program.com/docs/confidential-balances)をご覧ください。
+
+## コンフィデンシャル転送トランザクションのパース
+
+エクスプローラーとインデクサーは、金額を読み取れなくても、コンフィデンシャル転送のアクティビティを認識してラベル付けする必要があります。`@solana-program/token-2022`クライアントは、各Token-2022 instructionを分類する`identifyToken2022Instruction`と、アカウントや秘密でないフィールドをデコードするinstructionごとのパーサー(例: `parseConfidentialTransferInstruction`)を公開しています。暗号化された金額は暗号文のままです。バイト列を数値として表示するのではなく、コンフィデンシャルであることを表示してください。
+
+```ts JS-parse-instruction.ts
+import {
+  identifyToken2022Instruction,
+  Token2022Instruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+for (const ix of instructions) {
+  if (ix.programAddress !== TOKEN_2022_PROGRAM_ADDRESS) continue;
+
+  const kind = identifyToken2022Instruction(ix);
+  switch (kind) {
+    case Token2022Instruction.ConfidentialTransfer:
+    case Token2022Instruction.ConfidentialTransferWithFee:
+      console.log("Confidential transfer (amount encrypted)");
+      break;
+    case Token2022Instruction.ConfidentialDeposit:
+      console.log("Deposit to confidential balance");
+      break;
+    case Token2022Instruction.ConfidentialWithdraw:
+      console.log("Withdraw from confidential balance");
+      break;
+    case Token2022Instruction.ApplyConfidentialPendingBalance:
+      console.log("Apply pending balance");
+      break;
+    default:
+      break;
+  }
+}
+```
+
+計画しておくべきインデックス作成上の制限:
+
+- **コンフィデンシャル転送には金額がない。** `ConfidentialTransfer`には暗号化された金額が含まれるため、ボリューム、フロー、転送サイズの分析はそこから算出できません。ゼロや生の暗号文を記録するのではなく、これらの転送をコンフィデンシャルとしてマークしてください。
+- **残高の差分がない。** コンフィデンシャルな移動は公開トークン残高を変化させないため、転送インデックス作成の大部分で使われている、トークン残高の前後差分では捕捉できません。保留中残高と利用可能残高は暗号文です。
+- **入金と引き出しは平文である。** `ConfidentialDeposit`と`ConfidentialWithdraw`には平文の金額が含まれるため、コンフィデンシャルプールへの流入と流出はインデックス化できますが、プール内の転送はできません。
+- **現在、1回の転送が複数のトランザクションにまたがる。** プルーフコンテキスト状態アカウントが転送の前後で作成、使用、クローズされるため、各トランザクションを個別に扱うのではなく、関連するトランザクションを相関させてください。これは、単一トランザクションのコンフィデンシャル転送が導入されれば解消されます(上記参照)。
+- **監査人付きミントは復号可能。** ミントにグローバル監査人が設定されていて、監査人の鍵を保持している場合、そのミントの転送金額を復号できます(下記参照)。
+
+## 監査とコンプライアンス
+
+ミントには、**グローバル監査人**のElGamal公開鍵を設定できます。設定されている場合、すべてのコンフィデンシャル転送に、監査人の鍵で暗号化された金額を含める必要があり、監査人の秘密鍵の保持者は、そのミントのすべての転送金額を復号できます。有効性証明は監査人の暗号文も対象としているため、インテグレーターとして送信パスで特別なことをする必要はなく、ミント設定から監査人の鍵を渡すだけです(高レベルのヘルパーが自動的に読み取ります)。
+
+プロダクト自体が監査人である場合(たとえば規制対象の発行者やコンプライアンスプロバイダー)、オーナーが自分の残高を復号するのと同じ方法で、監査人の秘密鍵を使って転送金額を復号します。オーナーは、特定の当事者に鍵を選択的に共有することもでき、公開する必要はありません。ただし、標準のウォレットに紐付けられた導出では、同じ鍵がオーナーのすべてのコンフィデンシャル残高をカバーするため、鍵を共有するとすべてのコンフィデンシャルアカウントが開示され、1つだけにはなりません。
+
+### トランザクション監視(KYT)
+
+KYT(Know Your Transaction)やAMLのプロバイダーにとって、コンフィデンシャル転送が変えるのは観測可能な内容であり、全体的なモデルではありません。
+
+- **アドレスとグラフの分析は影響を受けない。** 送信者、受信者、ミント、アカウントオーナーは公開されたままなので、アドレスのスクリーニング、制裁対象との照合、カウンターパーティのグラフ分析は、他のトークンと同様に機能します。
+- **金額ベースのヒューリスティクスには監査人の鍵が必要。** 構造化(ストラクチャリング)、しきい値報告、ボリュームベースのリスクスコアリングは、コンフィデンシャル転送の金額を単独では読み取れません。入金と引き出しの金額は平文のままなので、コンフィデンシャルプールに出入りするフローの規模は引き続き確認できます。
+- **カバレッジは監査人モデルに依存する。** グローバル監査人を設定しているミントでは、監査人の鍵で運用する(またはユーザーや発行者から選択的開示を受ける)プロバイダーが転送金額を復元できます。規制対象の環境にある発行者は、監視が可能になるよう、監査人の設定または選択的開示のサポートを計画してください。
+
+## 後方互換性
+
+- コンフィデンシャルtoken accountには常に公開残高があります。拡張機能をサポートしないウォレットやアプリも引き続き動作し、公開残高を表示します。
+- 送信先が非コンフィデンシャルクレジットを許可している限り、公開残高に対する標準の転送は引き続き機能します。
+- コンフィデンシャル残高は、非対応のツールからは見えませんが、資金が失われるわけではありません。コンフィデンシャル対応のクライアントであれば、オーナーの鍵でアクセスできます。
+- 金額が暗号化されているため、転送金額の読み取りに依存する供給量やボリュームレベルの分析では、コンフィデンシャルなアクティビティは確認できません。ダッシュボードや会計はこれを前提に計画してください。
+
+## プラットフォームごとの推奨される統合優先度
+
+### 一般要件
+
+| 要件                   | 説明                                                                                                                                                     | 優先度 |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| 拡張機能の検出          | ミントとアカウントでConfidential Balancesを認識し、公開のみのモデルを前提とせず、これらのトークンを明示的に処理します。                              | **P0**   |
+| コンフィデンシャル資金を決して失わない | 完全にはサポートしていない場合でも、ユーザーがアカウントは空だと思い込まないよう、機密残高が存在することを表示してください。                                            | **P0**   |
+| 適切な鍵管理          | ElGamal鍵とAES鍵の管理方針を選択してください。所有者のウォレットから導出する方法が推奨のデフォルトです。鍵を保存する場合は、署名鍵と同様に保護してください。 | **P0**   |
+
+---
+
+### ウォレット
+
+| 要件                          | 説明                                                                                                          | 優先度 |
+| :----------------------------------- | :------------------------------------------------------------------------------------------------------------------- | :------- |
+| 公開残高の表示               | 標準的なトークン残高の読み取りを使用して、常に公開残高を表示します。                                                   | **P0**   |
+| ロック解除と利用可能残高の表示 | ユーザーが署名によって鍵のロックを解除できるようにし、(AESで復号可能な残高を使用して)復号した利用可能残高を表示します。 | **P0**   |
+| 保留中残高と利用可能残高の区別表示            | 保留中の残高を別々に表示し、資金を受け取った際に適用するよう促します。                                     | **P1**   |
+| 保留中残高の自動適用          | 送金前など適切なタイミングで保留中の残高を適用し、資金が滞留しないようにします。                           | **P1**   |
+| 機密送金                  | クライアント側でのプルーフ生成を伴う、入金、転送、出金のフローをサポートします。                                     | **P1**   |
+| ロック状態のUX                      | 鍵のロックが解除されていない場合は、ゼロと表示するのではなく、機密残高が存在することを明確に示します。                 | **P1**   |
+| オンボーディング/教育               | 非公開のまま保たれる情報(金額と残高)と、鍵のロック解除の手順をユーザーが理解できるようにサポートします。                             | **P2**   |
+
+---
+
+### エクスプローラーとインデクサー
+
+| 要件                                 | 説明                                                                                                     | 優先度 |
+| :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- | :------- |
+| 機密アカウントとミントのラベル付け       | この拡張機能を使用しているアカウントとミントを明確に示し、公開残高を表示します。                            | **P0**   |
+| 機密 instructions の解析             | configure、deposit、apply、transfer、withdraw の instructions をデコードし、その種類を表示します(金額は表示しません)。 | **P0**   |
+| 暗号化された金額を数値として表示しない | 暗号文フィールドを平文の残高のように表示してはいけません。機密情報として表示してください。                   | **P0**   |
+| 公開の入金/出金フローのインデックス化         | 入金時と出金時の平文の金額を記録し、機密プールへの資金の流入と流出を追跡します。         | **P1**   |
+| 複数トランザクションにまたがる転送の関連付け       | 1回の機密転送を構成する、プルーフのセットアップ、転送、クリーンアップの各トランザクションをグループ化します。               | **P1**   |
+| 監査人設定の表示                  | ミントにグローバル監査人が設定されているかどうかを表示します。                                                         | **P1**   |
+| プルーフアカウントのライフサイクル                     | プルーフコンテキスト状態アカウントの作成とクローズを認識し、トランザクションが分かりやすく表示されるようにします。                       | **P2**   |
+
+---
+
+### 取引所とカストディアン
+
+| 要件                         | 説明                                                                                                                                                            | 優先度 |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| 公開状態と機密状態の追跡 | 入金を反映し保有額を計算する際は、公開残高と機密残高の両方を考慮します。                                                                      | **P0**   |
+| 入金時の保留中残高の適用           | 機密入金が到着した際に保留中の残高を適用し、反映される金額が正確になるようにします。                                                                             | **P0**   |
+| 安全な鍵の取り扱い                 | 機密資金をカストディとして保有する場合は、ElGamal/AES鍵を署名鍵と同等の厳格さで管理します。                                                                | **P0**   |
+| レジストリ経由のアカウントプロビジョニング   | ユーザー向けの機密アカウントを設定する際は、アカウントごとに署名を求めるのではなく、ユーザーにElGamal鍵を一度登録してもらい、レジストリ経由でプロビジョニングします。 | **P1**   |
+| ユーザーへの出金                | 宛先アカウントの設定に応じて、機密出金または公開出金をサポートします。                                                                         | **P1**   |
+| コンプライアンス/監査人サポート        | 必要に応じて、監査人鍵や選択的開示を使用して報告義務を果たします。                                                                                | **P1**   |
+| 生の金額に基づく内部会計  | 境界部分で復号した金額と照合してそれらを保存します。暗号文を集計しようとしないでください。                                                               | **P1**   |
+
+---
+
+### コンプライアンスおよびKYTプロバイダー
+
+| 要件                   | 説明                                                                                                      | 優先度 |
+| :---------------------------- | :--------------------------------------------------------------------------------------------------------------- | :------- |
+| アドレスおよびグラフのスクリーニング   | 送信者、受信者、ミント、所有者をスクリーニングし、カウンターパーティのグラフ分析を実行します。これらは公開されたままです。            | **P0**   |
+| 公開の入金/出金の追跡 | 機密プールの観測可能な入口と出口として、平文の入金額と出金額を監視します。 | **P0**   |
+| 監査人鍵による金額の可視化 | 監査人が有効なミントでは、監査人鍵を使用して転送額を復号し、金額ベースの検知を支援します。     | **P1**   |
+| 選択的開示の受付   | ユーザーや発行者が所有者の鍵を通じて共有する金額の開示をサポートします。                                      | **P2**   |

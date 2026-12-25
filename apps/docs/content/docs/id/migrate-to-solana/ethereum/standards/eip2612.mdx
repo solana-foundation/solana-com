@@ -1,0 +1,181 @@
+---
+title: "EIP-2612 di Solana: Setujui dan Eksekusi dalam Satu Transaksi"
+sidebarTitle: "EIP-2612: Persetujuan permit"
+description: "Pahami mengapa Solana tidak membutuhkan fungsi permit: gabungkan persetujuan dan aksi dalam satu transaksi, lalu biarkan sponsor membayar biayanya."
+type: guide
+---
+
+EIP-2612 menambahkan `permit` ke ERC20 agar pemegang token dapat menyetujui spender
+dengan tanda tangan offchain. Fitur ini menghilangkan transaksi persetujuan terpisah dan memungkinkan
+pihak lain membayar gas. Transaksi Solana menyediakan kedua kemampuan tersebut tanpa
+ekstensi token.
+
+## Masalah yang diselesaikan permit di Ethereum [#what-permit-solves]
+
+Alur ERC20 standar membutuhkan dua transaksi: pemegang token menyetujui sebuah kontrak,
+lalu memanggil kontrak yang membelanjakan token tersebut. Pemegang token membayar gas untuk keduanya.
+Dengan EIP-2612, pemegang token menandatangani pesan EIP-712, dan satu panggilan `permit`
+menetapkan allowance berdasarkan tanda tangan tersebut.
+
+<Columns cols={2}>
+<Card title="ERC20 tanpa permit">
+
+- Transaksi 1: `approve(spender, amount)`.
+- Transaksi 2: aksi yang memanggil `transferFrom`.
+- Pemegang token membutuhkan ETH untuk keduanya.
+
+</Card>
+<Card title="ERC20 dengan EIP-2612">
+
+- Pemegang token menandatangani pesan bertipe secara offchain.
+- Satu transaksi memanggil `permit` lalu menjalankan aksi.
+- Relayer dapat mengirimkannya dan membayar gas.
+
+</Card>
+</Columns>
+
+## Bagaimana Solana memenuhi kebutuhan yang sama [#solana-equivalents]
+
+Tiga fitur protokol menggantikan ekstensi permit, dan Token Program
+tidak perlu diubah:
+
+<Columns cols={3}>
+<Card title="Beberapa instruksi per transaksi" href="/developers/docs/core/transactions" arrow>
+
+Letakkan persetujuan dan aksi dalam satu transaksi. Keduanya berhasil atau keduanya gagal.
+
+</Card>
+<Card title="Fee payer terpisah" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Relayer atau backend Anda membayar biaya, sementara pemegang token hanya menandatangani untuk memberi otorisasi.
+
+</Card>
+<Card title="Delegate" href="/developers/docs/tokens/basics/approve-delegate" arrow>
+
+Jika spender harus bertindak nanti, setujui sebagai delegate dengan jumlah tetap.
+
+</Card>
+</Columns>
+
+| Kebutuhan | EIP-2612 | Solana |
+| --- | --- | --- |
+| Satu langkah untuk menyetujui dan bertindak | `permit` beserta aksinya dalam satu panggilan | Dua instruksi dalam satu transaksi |
+| Pemegang token tidak membayar biaya | Relayer mengirimkan permit yang sudah ditandatangani | Relayer menandatangani sebagai fee payer |
+| Perlindungan replay | Nonce per pemilik dan batas waktu dalam pesan yang ditandatangani | Recent blockhash transaksi, yang sekaligus menentukan masa kedaluwarsanya |
+| Format tanda tangan | Data bertipe EIP-712 yang terikat pada domain token | Tanda tangan pemegang token pada transaksi itu sendiri |
+| Perubahan pada token | Token harus mengimplementasikan ekstensi | Tidak ada. Setiap token bekerja dengan cara yang sama. |
+
+## Setujui dan eksekusi dalam satu transaksi [#approve-and-act]
+
+Tambahkan instruksi [`ApproveChecked`](/developers/docs/tokens/basics/approve-delegate)
+dan instruksi program Anda ke transaksi yang sama. Setujui
+tepat sejumlah yang dibelanjakan oleh instruksi berikutnya, sehingga tidak ada allowance yang tersisa. Jika
+jumlah yang dibelanjakan mungkin lebih kecil, tambahkan instruksi `Revoke` di akhir. Sebuah token account memiliki
+satu delegate, sehingga persetujuan baru akan menggantikan yang sudah ada.
+
+```ts
+const instructions = [
+  // Lets the vault's PDA pull up to 1 token from the user's token account.
+  getApproveCheckedInstruction({
+    source: userTokenAccount,
+    mint,
+    delegate: vaultAuthority,
+    owner: user,
+    amount: 1_000_000n,
+    decimals: 6,
+  }),
+  // Your program's instruction, which spends the allowance in the same transaction.
+  depositInstruction,
+];
+```
+
+<Note>
+
+**Sering kali Anda dapat melewati persetujuan**
+
+Tanda tangan pemegang token berlaku untuk setiap instruksi yang mencantumkan pemegang token sebagai
+signer, dan berlanjut ke CPI yang dibuat instruksi tersebut. Dengan demikian, program Anda
+dapat langsung mentransfer token pemegang token, tanpa delegate. Gunakan
+persetujuan jika Anda ingin membatasi jumlah yang dapat dipindahkan program.
+
+</Note>
+
+## Biarkan sponsor membayar biaya [#sponsored-transactions]
+
+Untuk memberikan alur tanpa gas bagi pemegang token, tetapkan sponsor sebagai fee payer. Pemegang token
+dan sponsor menandatangani transaksi yang sama, dan pemegang token tidak membutuhkan SOL untuk
+biaya. Sponsor juga dapat mendanai deposit rent untuk setiap akun yang dibuat
+oleh transaksi.
+
+<Steps>
+<Step title="Susun">
+
+Tetapkan sponsor sebagai fee payer dan tambahkan instruksi pemegang token.
+
+</Step>
+<Step title="Pemegang token menandatangani">
+
+Tanda tangan ini mengotorisasi persetujuan dan aksi.
+
+</Step>
+<Step title="Sponsor menandatangani">
+
+Tanda tangan ini mengotorisasi pembayaran biaya.
+
+</Step>
+<Step title="Kirim">
+
+Jaringan menagihkan biaya kepada sponsor.
+
+</Step>
+</Steps>
+
+```ts
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  // The sponsor pays the fee. The user only authorizes the instructions.
+  (m) => setTransactionMessageFeePayerSigner(sponsor, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m),
+);
+
+// Signs with every signer attached to the message: the user and the sponsor.
+const transaction = await signTransactionMessageWithSigners(message);
+```
+
+## Kapan Anda masih membutuhkan tanda tangan offchain [#offchain-signatures]
+
+Beberapa desain mengumpulkan tanda tangan sekarang dan bertindak berdasarkan tanda tangan itu nanti, misalnya order
+book atau sistem intent. Dua alat berikut mencakup kebutuhan ini:
+
+- **Pesan yang ditandatangani:** pemegang token menandatangani pesan offchain dengan dompetnya,
+  dan program Anda memverifikasinya dengan memeriksa instruksi verifikasi tanda tangan Ed25519
+  dalam transaksi yang sama. Sertakan nonce atau ID pesanan dalam
+  pesan, lalu minta program Anda mencatatnya sebagai sudah digunakan agar setiap pesan yang ditandatangani
+  hanya berlaku sekali. Tambahkan masa kedaluwarsa untuk membatasi berapa lama tanda tangan yang belum digunakan tetap valid.
+- **[Durable nonce](/developers/docs/core/transactions/durable-nonces):** transaksi
+  yang menggunakan durable nonce sebagai pengganti recent blockhash tidak
+  kedaluwarsa, sehingga relayer dapat mengirimkannya nanti. Transaksi ini membutuhkan nonce account, dan
+  tetap valid sampai nonce authority memajukan nonce. Durable nonce
+  direncanakan akan diganti sekitar awal 2027, jadi periksa halaman terkait sebelum Anda
+  membangun di atasnya.
+
+## Langkah berikutnya [#next-steps]
+
+<Columns cols={3}>
+<Card title="Persetujuan dalam panduan ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#approvals">
+
+Bandingkan allowance ERC20 dengan delegate Solana.
+
+</Card>
+<Card title="ERC4337 di Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Petakan paymaster dan smart account ke Solana.
+
+</Card>
+<Card title="Sponsor biaya" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Lihat contoh transfer bersponsor yang telah diuji.
+
+</Card>
+</Columns>

@@ -1,0 +1,305 @@
+---
+title: مسار معالجة المعاملات
+sidebarTitle: "مسار معالجة المعاملات"
+description:
+  كيف تتم معالجة معاملات سولانا من الإرسال حتى التثبيت، بما في ذلك مسار التحقق الكامل المكوَّن من 8 مراحل، وقراءة تفاصيل المعاملة من الشبكة، وأخطاء التحقق الشائعة.
+type: reference
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/fees/fee-structure
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
+---
+
+<Info>
+  **الملخص**
+
+  تمر المعاملات عبر 8 مراحل: الاستلام، والتحقق من التوقيع (sigverify)، والتنقية (sanitize)، وفحوصات الميزانية
+  والعمر، والتحقق من دافع الرسوم، وتحميل الحسابات، وتنفيذ التعليمات، ثم
+  التثبيت.
+</Info>
+
+## مسار معالجة المعاملات
+
+عندما تصل معاملة إلى validator، فإنها تمر بسلسلة من مراحل
+التحقق والتنفيذ. يصف ما يلي المسار الكامل من الاستلام
+حتى التثبيت، مع مراجع لملفات المصدر في عميل
+[agave](https://github.com/anza-xyz/agave/tree/v3.1.8) الخاص بـ validator.
+
+### 1. الاستلام وفك التسلسل
+
+يستلم validator بايتات المعاملة عبر UDP/QUIC. يجب أن تتسع البايتات الخام
+ضمن حزمة واحدة (`PACKET_DATA_SIZE` = 1,232 بايت). يتم فك تسلسل البايتات
+إلى `VersionedTransaction`، التي تحتوي على مصفوفة التواقيع
+و`VersionedMessage` (إما legacy أو v0).
+
+يرفع [تنسيق v1](/developers/docs/core/transactions/versioned-transactions#v1-format)
+الحد إلى 4,096 بايت. لا يضع QUIC حدًا لحجم التدفق، لذا فإن معاملة v1
+التي تتجاوز MTU تُقسَّم عبر عدة إطارات QUIC عند الاستقبال بدلًا من
+أن تُرفض.
+
+### 2. التحقق من التوقيع (sigverify)
+
+يتم التحقق من التواقيع في
+[مرحلة sigverify](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs)
+قبل دخول المعاملة إلى مرحلة banking. لكل توقيع عند الفهرس
+`i`، يتحقق المدقِّق من Ed25519(`signatures[i]`, `account_keys[i]`,
+`message_bytes`). إذا كان أي توقيع غير صالح، يتم تجاهل الحزمة.
+
+يتم التحقق بالتوازي: يقسّم validator دفعات الحزم إلى أجزاء بحجم
+[`VERIFY_PACKET_CHUNK_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs#L27)
+(128) ويعالجها بالتوازي.
+
+### 3. التنقية (Sanitize)
+
+تتم تنقية المعاملة التي فُكّ تسلسلها لإنتاج
+`SanitizedTransaction` (أو
+[`RuntimeTransaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/runtime_transaction.rs#L31)).
+تتحقق التنقية من الثوابت البنيوية:
+
+- يتطابق عدد التواقيع مع `num_required_signatures` في الترويسة
+- جميع قيم `program_id_index` و`account_indices` للتعليمات ضمن الحدود المسموحة
+- دافع الرسوم (الحساب ذو الفهرس 0) هو موقِّع قابل للكتابة
+
+يخزّن غلاف `RuntimeTransaction` مؤقتًا البيانات الوصفية المحسوبة مسبقًا من
+[`TransactionMeta`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/transaction_meta.rs#L38-L44):
+تجزئة الرسالة، وعلامة معاملة التصويت، وأعداد توقيعات precompile
+(Ed25519/secp256k1/secp256r1)، وتفاصيل تعليمات ميزانية الحوسبة، والطول الإجمالي
+لـ instruction data.
+
+### 4. فحص ميزانية الحوسبة والعمر وذاكرة الحالة المؤقتة
+
+تجري الدالة
+[`check_transactions`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L55-L69)
+عدة فحوصات لكل معاملة:
+
+**ميزانية الحوسبة**: يتم تحليل تعليمات ميزانية الحوسبة الخاصة بالمعاملة
+والتحقق منها أولًا. تُحسب تفاصيل الرسوم من حدود الميزانية
+ورسوم الأولوية. إذا كانت ميزانية الحوسبة غير صالحة أو متعارضة، تفشل
+المعاملة بأخطاء تحليل ميزانية الحوسبة مثل
+`DuplicateInstruction` أو `InstructionError(..., InvalidInstructionData)` أو
+`InvalidLoadedAccountsDataSizeLimit`.
+
+بالنسبة إلى [معاملات v1](/developers/docs/core/transactions/versioned-transactions#v1-format)
+لا توجد تعليمات ميزانية حوسبة لتحليلها: فالحدود ورسوم الأولوية
+تأتي من إعدادات الرسالة، ويتم تجاهل أي تعليمات ComputeBudget في الرسالة
+فيما يخص الإعدادات. تأخذ حقول الإعدادات غير المحددة القيمة الافتراضية صفر، وهو ما
+يظهر لاحقًا عند [تحميل الحسابات](#6-load-accounts).
+
+**عمر blockhash**: يتم البحث عن `recent_blockhash` الخاص بالمعاملة في
+[`BlockhashQueue`](https://github.com/anza-xyz/agave/blob/v3.1.8/accounts-db/src/blockhash_queue.rs#L33).
+إذا وُجدت التجزئة وكان عمرها ضمن `MAX_PROCESSING_AGE` (150 slot)،
+تتابع المعاملة. وإن لم توجد، يتحقق validator من وجود
+[durable nonce](/developers/docs/core/transactions/durable-nonces) صالح.
+
+**ذاكرة الحالة المؤقتة**: تتم مقارنة تجزئة رسالة المعاملة بذاكرة
+الحالة المؤقتة. إذا وُجدت، تُرفض المعاملة بالخطأ `AlreadyProcessed`.
+
+### 5. التحقق من nonce ودافع الرسوم
+
+تتعامل الدالة
+[`validate_transaction_nonce_and_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L580-L620)
+في SVM مع نوعين من التحقق:
+
+**التحقق من nonce** (إن وُجد): بالنسبة إلى معاملات nonce، يقوم validator
+بتحميل حساب nonce ويتحقق من:
+
+- أن الحساب مملوك لـ System Program
+- أنه يُحلَّل على أنه `State::Initialized`
+- أن durable nonce المخزَّن يطابق `recent_blockhash` الخاص بالمعاملة
+- أنه يمكن تقديم nonce (أي أن durable nonce الحالي يختلف عن durable nonce
+  التالي، بمعنى أن nonce لم يُستخدم بالفعل في الكتلة الحالية)
+- أن صاحب صلاحية nonce قد وقّع المعاملة
+
+إذا كان صالحًا، يتم تقديم nonce إلى قيمة durable nonce التالية. راجع
+[`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729).
+
+**التحقق من دافع الرسوم**: يتم تحميل حساب دافع الرسوم (دائمًا الفهرس 0)
+والتحقق منه بواسطة
+[`validate_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417):
+
+- يجب أن يكون الحساب موجودًا (lamports > 0)، وإلا `AccountNotFound`
+- يجب أن يكون الحساب حساب نظام أو حساب nonce، وإلا
+  `InvalidAccountForFee`
+- يجب أن تغطي lamports القيمة `min_balance + total_fee`، حيث `min_balance` تساوي 0 لحسابات
+  النظام أو `rent.minimum_balance(NonceState::size())` لحسابات
+  nonce؛ وإلا `InsufficientFundsForFee`
+- بعد خصم الرسوم، لا يمكن أن ينتقل الحساب من معفى من الإيجار إلى
+  دافع للإيجار: يجب أن يبقى معفى من الإيجار أو يُفرَّغ إلى 0 lamports؛ وإلا
+  `InsufficientFundsForRent`
+
+تُخصم الرسوم من دافع الرسوم في هذه المرحلة. تُحفظ لقطة من
+دافع الرسوم بعد خصم الرسوم (وnonce المُقدَّم، إن وُجد) باسم
+`RollbackAccounts`، وهي الحسابات التي يتم تثبيتها حتى لو فشل
+التنفيذ.
+
+### 6. تحميل الحسابات
+
+تقوم الدالة [`load_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L419-L455)
+بتحميل جميع الحسابات التي تشير إليها المعاملة. يقوم
+[`AccountLoader`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L161-L165)
+بتغليف مخزن الحسابات الخارجي ويحتفظ بذاكرة مؤقتة محلية للدفعة بحيث
+تكون الحسابات التي عدّلتها معاملات سابقة في الدفعة نفسها مرئية للمعاملات
+اللاحقة.
+
+لكل حساب غير دافع للرسوم، يقوم المحمِّل بما يلي:
+
+1. جلب الحساب من الذاكرة المؤقتة أو من accounts-db
+2. تحديث حالة الإعفاء من الإيجار عند الحاجة
+3. احتساب حجم بيانات الحساب ضمن
+   [`loaded_accounts_data_size_limit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+   (الافتراضي 64 MiB). يتحمل كل حساب تكلفة أساسية قدرها
+   [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
+   (64 بايت) بالإضافة إلى طول بياناته
+
+لكل برنامج تستدعيه تعليمات المعاملة، يتحقق المحمِّل
+من أن program account موجود ومملوك لمحمِّل صالح (`NativeLoader`
+أو أحد `PROGRAM_OWNERS`). تفشل البرامج غير الصالحة بالخطأ
+`ProgramAccountNotFound` أو `InvalidProgramForExecution`.
+
+تحمّل برامج LoaderV3 (القابلة للترقية) ضمنيًا programdata account المرتبط بها،
+وهو يُحتسب أيضًا ضمن حد حجم البيانات المحمَّلة.
+
+<Warning>
+  **معاملات v1 تضبط هذا الحد افتراضيًا على صفر**
+
+  ينطبق الحد الافتراضي 64 MiB على معاملات legacy وv0. في [تنسيق
+  v1](/developers/docs/core/transactions/versioned-transactions#v1-format) تُقرأ قيمة حد حجم بيانات
+  الحسابات المحمَّلة من إعدادات الرسالة، ويأخذ الحقل غير المحدد القيمة **0 بايت** بدلًا من
+  قيمة افتراضية سخية. لذلك تفشل معاملة
+  v1 ذات إعدادات فارغة في هذه المرحلة بالخطأ
+`MaxLoadedAccountsDataSizeExceeded` — فالميزانية المطلوبة صغيرة جدًا
+  للحساب الأول المحمَّل، ولذلك يحدث الفشل قبل تشغيل أي تعليمة،
+  برسالة خطأ لا تذكر v1 ولا الإعدادات. احرص دائمًا على تعيين
+  حد وحدات الحوسبة وحد حجم بيانات الحسابات المحمَّلة بشكل صريح عند
+  بناء معاملات v1.
+</Warning>
+
+إذا فشل تحميل الحسابات لكن تم التحقق من دافع الرسوم بنجاح،
+تصبح المعاملة نتيجة
+[`FeesOnly`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L147-L152):
+تُحصَّل الرسوم لكن لا تُنفَّذ أي تعليمات.
+
+### 7. تنفيذ التعليمات
+
+تنشئ الدالة [`execute_loaded_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L847)
+`TransactionContext` يضم جميع الحسابات المحمَّلة، ثم تستدعي
+[`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs).
+تُنفَّذ التعليمات بالتتابع بالترتيب الذي ترد به في الرسالة. ينشئ كل
+استدعاء تعليمة `InvokeContext` ويستدعي البرنامج
+المستهدف.
+
+#### تفاصيل معالجة التعليمات
+
+تقوم الدالة
+[`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15)
+في runtime بالمرور على كل تعليمة واستدعاء البرنامج المستهدف:
+
+1. لكل تعليمة، يستدعي runtime الدالة
+   [`prepare_next_top_level_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436)،
+   التي تبني
+   [`InstructionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L519).
+   يحتوي هذا السياق على مراجع لحسابات التعليمة (المحلولة من
+   الفهارس المترجمة)، وinstruction data، وفهرس program account.
+2. يتحقق runtime مما إذا كان البرنامج
+   [precompile](/developers/docs/core/programs/precompiles) (Ed25519 أو Secp256k1 أو
+   Secp256r1). يتم التحقق من precompiles مباشرة دون استدعاء BPF VM.
+3. بالنسبة إلى جميع البرامج الأخرى، يستدعي runtime الدالة
+   [`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477)،
+   التي تحمّل البرنامج من الذاكرة المؤقتة وتنفذه في الآلة الافتراضية
+   BPF.
+4. بعد اكتمال التعليمة، يتحقق runtime
+   [من](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)
+   أن إجمالي رصيد lamport عبر جميع حسابات التعليمة لم
+   يتغير (فحص `UnbalancedInstruction`).
+5. إذا فشلت أي تعليمة، يتم التراجع عن المعاملة بأكملها. لا يتم تثبيت أي
+   تغييرات وسيطة في الحالة.
+
+تزيد كل تعليمة من سجل التتبع. يشمل السجل التعليمات ذات المستوى الأعلى
+وأي [CPIs](/developers/docs/core/cpi) تستدعيها. لا يمكن أن يتجاوز إجمالي
+طول السجل (التعليمات ذات المستوى الأعلى بالإضافة إلى جميع CPIs المتداخلة) 64
+(`MAX_INSTRUCTION_TRACE_LENGTH`). يؤدي تجاوز هذا الحد إلى إرجاع
+`InstructionError::MaxInstructionTraceLengthExceeded`.
+
+بعد التنفيذ، يتحقق runtime من أن:
+
+- مجموع lamports عبر جميع الحسابات لم يتغير
+- لم ينتقل أي حساب من معفى من الإيجار إلى دافع للإيجار
+
+### 8. التثبيت أو التراجع
+
+إذا نجح التنفيذ، تُكتب حالات الحسابات المعدَّلة من `TransactionContext`
+مرة أخرى إلى الذاكرة المؤقتة المحلية للدفعة في `AccountLoader`. وإذا
+فشل التنفيذ، تُكتب فقط `RollbackAccounts` (دافع الرسوم بعد خصم الرسوم وnonce
+المُقدَّم). تُحصَّل الرسوم رغم ذلك، لكن تُهمَل جميع تغييرات
+الحسابات الأخرى.
+
+### ملخص المسار
+
+```
+Receive packet (UDP/QUIC)
+  --> Deserialize into VersionedTransaction
+  --> Sigverify (parallel Ed25519 verification)
+  --> Sanitize (structural validation, metadata extraction)
+  --> Parse compute budget, calculate fees
+  --> Check blockhash age (or verify nonce account)
+  --> Check status cache (dedup)
+  --> Validate nonce authority and advanceability (if nonce transaction)
+  --> Validate fee payer (load, check balance, deduct fee)
+  --> Load all accounts (with data size limits)
+  --> Load programs (verify loaders)
+  --> Execute instructions sequentially
+  --> Verify post-conditions (lamport balance, rent state)
+  --> Commit account changes (or rollback on failure)
+```
+
+## مرجع أخطاء المعاملات
+
+يسرد الجدول التالي جميع متغيرات
+[`TransactionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L15)
+والمرحلة التي تحدث فيها من المسار:
+
+| الخطأ                                                                                                                                   | المرحلة                  | السبب                                                                                                                                     |
+| --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| [`AccountInUse`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L18)                           | الجدولة             | الحساب مقفل بالفعل بواسطة معاملة أخرى في الدفعة نفسها                                                                        |
+| [`AccountLoadedTwice`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L22)                     | الجدولة             | يظهر pubkey مرتين في `account_keys` الخاصة بالمعاملة                                                                                |
+| [`AccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L25)                        | التحقق من دافع الرسوم   | حساب دافع الرسوم غير موجود                                                                                                          |
+| [`ProgramAccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L28)                 | تحميل الحسابات        | برنامج مستدعى غير موجود                                                                                                         |
+| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | التحقق من دافع الرسوم   | لا يستطيع دافع الرسوم تغطية الرسوم (وفي حالة حساب nonce، الرسوم بالإضافة إلى الحد الأدنى للإعفاء من الإيجار)                                                |
+| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | التحقق من دافع الرسوم   | دافع الرسوم ليس حساب نظام ولا حساب nonce                                                                                                |
+| [`AlreadyProcessed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L39)                       | ذاكرة الحالة المؤقتة           | تمت معالجة المعاملة بالفعل                                                                                                         |
+| [`BlockhashNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L43)                      | فحص العمر              | blockhash غير موجود في القائمة وليس nonce صالحًا                                                                                              |
+| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | التنفيذ              | حدث خطأ أثناء معالجة تعليمة (يتضمن فهرس التعليمة و`InstructionError` المحدد)                            |
+| [`CallChainTooDeep`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L50)                       | تحميل الحسابات        | سلسلة استدعاءات المحمِّل عميقة جدًا                                                                                                             |
+| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | التنقية               | تتطلب المعاملة رسومًا لكن لا يوجد توقيع                                                                                   |
+| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | التنقية               | تحتوي المعاملة على مرجع حساب غير صالح                                                                                         |
+| [`SignatureFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L59)                       | Sigverify              | توقيع Ed25519 غير صالح (يتم تجاهل الحزمة)                                                                                   |
+| [`InvalidProgramForExecution`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L62)             | تحميل الحسابات        | البرنامج غير مملوك لمحمِّل صالح                                                                                                    |
+| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | التنقية               | فشلت المعاملة في تنقية إزاحات الحسابات بشكل صحيح                                                                                 |
+| [`ClusterMaintenance`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L69)                     | الجدولة             | المعاملات معطلة حاليًا بسبب صيانة المجموعة (cluster)                                                                            |
+| [`AccountBorrowOutstanding`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L72)               | التنفيذ              | تركت معالجة المعاملة حسابًا بمرجع مستعار لم يُحرَّر بعد                                                             |
+| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | الجدولة             | ستتجاوز المعاملة الحد الأقصى لتكلفة الكتلة                                                                                             |
+| [`UnsupportedVersion`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L78)                     | التنقية               | إصدار المعاملة غير مدعوم                                                                                                        |
+| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | تحميل الحسابات        | تحمّل المعاملة حسابًا قابلًا للكتابة لا يمكن الكتابة إليه                                                                               |
+| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | الجدولة             | ستتجاوز المعاملة الحد الأقصى لتكلفة الحساب ضمن الكتلة                                                                          |
+| [`WouldExceedAccountDataBlockLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L87)       | الجدولة             | ستتجاوز المعاملة حد بيانات الحساب ضمن الكتلة                                                                              |
+| [`TooManyAccountLocks`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L90)                    | الجدولة             | قفلت المعاملة عددًا كبيرًا جدًا من الحسابات                                                                                                      |
+| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | تحميل الحسابات        | حساب جدول بحث العناوين غير موجود                                                                                               |
+| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | تحميل الحسابات        | جدول بحث العناوين مملوك لبرنامج خاطئ                                                                                        |
+| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | تحميل الحسابات        | يحتوي جدول بحث العناوين على بيانات غير صالحة                                                                                                |
+| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | تحميل الحسابات        | يستخدم البحث في جدول العناوين فهرسًا غير صالح                                                                                                |
+| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | فحص ما بعد التنفيذ   | انتقل الحساب من معفى من الإيجار إلى دافع للإيجار                                                                                      |
+| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | الجدولة             | ستتجاوز المعاملة الحد الأقصى لتكلفة التصويت                                                                                              |
+| [`WouldExceedAccountDataTotalLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L111)      | الجدولة             | ستتجاوز المعاملة الحد الإجمالي لبيانات الحساب                                                                                         |
+| [`DuplicateInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L114)                  | تحليل ميزانية الحوسبة | نوع تعليمة ميزانية حوسبة مكرر في المعاملة نفسها                                                                      |
+| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | فحص ما بعد التنفيذ   | سيدخل حساب في حالة دفع الإيجار (أعلى من 0 لكن أقل من الحد الأدنى للإعفاء من الإيجار) قادمًا من 0 lamports أو من حالة معفى من الإيجار، مثل حساب جديد جرى تمويله بعدد قليل جدًا من lamports. يُفحص أيضًا لدافع الرسوم عند خصم الرسوم |
+| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | تحميل الحسابات        | تجاوز إجمالي البيانات المحمَّلة حد حجم بيانات الحسابات المحمَّلة للمعاملة (64 MiB افتراضيًا؛ و0 في v1 ما لم يُحدد في إعدادات الرسالة) |
+| [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L125)    | تحليل ميزانية الحوسبة | تم ضبط `SetLoadedAccountsDataSizeLimit` على 0                                                                                                 |
+| [`ResanitizationNeeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L128)                  | التنقية               | اختلفت المعاملة قبل/بعد تفعيل الميزة وتحتاج إلى إعادة التنقية                                                             |
+| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | تحميل الحسابات        | تنفيذ البرنامج مقيَّد مؤقتًا على الحساب المشار إليه                                                                     |
+| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | فحص ما بعد التنفيذ   | إجمالي رصيد lamport قبل المعاملة لا يساوي الرصيد بعدها                                                             |
+| [`ProgramCacheHitMaxLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L139)               | تحميل الحسابات        | بلغت إصابات ذاكرة البرامج المؤقتة الحد الأقصى                                                                                                               |
+| [`CommitCancelled`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L142)                       | التثبيت                 | أُلغي التثبيت داخليًا                                                                                                               |

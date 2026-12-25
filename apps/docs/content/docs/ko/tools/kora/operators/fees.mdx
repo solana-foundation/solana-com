@@ -1,0 +1,158 @@
+---
+title: 수수료 레퍼런스
+description: Kora 수수료 계산에 대한 전체 레퍼런스입니다.
+---
+
+_최종 업데이트: 2025-10-31_
+
+Kora는 `estimate_transaction_fee` 및 `sign_transaction` RPC 메서드를 수행할 때
+트랜잭션 수수료를 추정합니다. 수수료를 추정하기 위해 Kora는 네트워크 수수료, 계정 생성 비용,
+선택적 결제 처리 수수료를 포함하여 Solana에서 트랜잭션을 실행하는 데 드는 총비용을
+계산합니다. 이 가이드에서는 수수료 계산의 각 구성 요소를 자세히 설명합니다.
+
+## 수수료 계산 공식
+
+수수료는 `kora.toml`에 설정된 가격 모델에 따라 결정됩니다:
+
+- `PriceModel::Free` - 모든 트랜잭션 수수료를 후원합니다(총 수수료 = 0)
+- `PriceModel::Fixed` - 네트워크 수수료와 관계없이 특정 토큰으로 고정 금액을
+  청구합니다
+- `PriceModel::Margin` - 총 수수료에 일정 비율의 마진을 추가합니다.
+
+`PriceModel::Margin`에서 사용되는 총 수수료 추정의 주요 진입점은
+[`crates/lib/src/fee/fee.rs`](https://github.com/solana-foundation/kora/blob/v2.0.5/crates/lib/src/fee/fee.rs)의
+`FeeConfigUtil::estimate_kora_fee()`입니다.
+이 함수는 다음과 같은 일반화된 공식을 사용합니다:
+
+```
+Total Fee = Base Fee
+          + Account Creation Fee
+          + Kora Signature Fee
+          + Fee Payer Outflow
+          + Payment Instruction Fee
+          + Transfer Fee Amount
+          + Margin Adjustment
+```
+
+## 수수료 구성 요소
+
+| 구성 요소                   | 설명                                                                               | 계산 방법                                                                                                                         | 적용 시점                                             |
+| --------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| **기본 수수료**                | 서명 검증과 트랜잭션 처리를 포함하는 Solana 핵심 트랜잭션 수수료    | `RpcClient.get_fee_for_message()` - 컴퓨트 유닛과 우선순위 수수료를 기반으로 한 Solana의 수수료 계산 방식을 사용합니다                                 | 항상                                                   |
+| **계정 생성 수수료**    | 새 associated token account(ATA)를 생성하기 위한 rent 면제 최소 잔액             | `Rent::default().minimum_balance(account_size)` - 계정 데이터 크기(token extensions에 따라 165~355바이트)를 기준으로 rent를 계산합니다 | 트랜잭션에서 새 ATA를 생성하는 경우                        |
+| **Kora 서명 수수료**      | Kora가 비참여자 수수료 지불자로서 서명할 때 추가되는 수수료                             | 고정: 5,000 lamports(`LAMPORTS_PER_SIGNATURE`)                                                                                           | 수수료 지불자가 아직 트랜잭션 서명자가 아닌 경우       |
+| **수수료 지불자 유출액**       | 수수료 지불자가 트랜잭션에서 내보내는 SOL 총량(전송, 계정 생성 등) | 다음의 합계: 수수료 지불자의 System 전송, 수수료 지불자가 자금을 부담하는 CreateAccount, 수수료 지불자의 Nonce 출금                               | 수수료 지불자가 System Program 작업을 수행하는 경우        |
+| **결제 인스트럭션 수수료** | 가스리스 트랜잭션을 위해 결제 인스트럭션을 추가하는 데 드는 우선순위 수수료의 추정 비용     | 고정 추정치: 50 lamports(`ESTIMATED_LAMPORTS_FOR_PAYMENT_INSTRUCTION`)                                                                 | 결제가 필요하지만 트랜잭션에 포함되지 않은 경우 |
+| **전송 수수료**            | 민트에 설정된 Token2022 전송 수수료(예: 전송 금액의 1%)              | `Token2022Mint.calculate_transfer_fee(amount, epoch)` - 민트의 전송 수수료 설정을 기반으로 합니다                                         | Kora 결제 주소로 향하는 Token2022 전송에만 해당     |
+| **마진 조정**       | Kora 가격 모델의 마크업/조정                                                    | `validation.price`에 설정된 마진 - 총 수수료의 일정 비율(%)로 마크업을 추가할 수 있습니다                                                           | kora.toml에 `[validation.price]`가 지정된 경우       |
+
+## 가격 모델 및 수수료 지불자 유출액
+
+Kora는 사용자에게 트랜잭션 비용을 청구하는 방식을 결정하는 세 가지 가격 모델을
+지원합니다:
+
+### 마진 가격 모델(기본값)
+
+- **공식:** `Total Fee = (Base + Outflow + Other Components) × (1 + margin)`
+- **수수료 지불자 유출액 포함:** 예
+- **적합한 용도:** 수수료가 실제 비용에 운영 마진을 더한 금액을 반영해야 하는
+  프로덕션 배포 환경
+
+### 고정 가격 모델
+
+- **공식:** `Total Fee = Fixed Amount (in specified token)`
+- **수수료 지불자 유출액 포함:** 아니요
+- **적합한 용도:** 통제된 환경에서 예측 가능한 가격으로 간소화된 UX를 제공하는 경우
+
+### 무료 가격 모델
+
+- **공식:** `Total Fee = 0`
+- **수수료 지불자 유출액 포함:** 아니요(운영자가 모든 비용을 부담)
+- **적합한 용도:** 프로모션 캠페인, 테스트 또는 전액 후원 애플리케이션
+
+---
+
+## ⚠️ 보안 경고: 고정/무료 가격 모델
+
+**중요:** 고정/무료 가격 모델은 청구 금액에 수수료 지불자 유출액을 **포함하지 않습니다**.
+적절히 구성하지 않으면 심각한 보안 위험이 발생합니다. 수수료 지불자 정책이 전송 또는
+기타 유출 작업을 허용하는 경우, 공격자가 이를 악용하여 수수료 지불자 계정의 자금을
+탈취할 수 있습니다.
+
+### 필수 보안 제어
+
+고정/무료 가격 모델을 사용할 때는 모든 금전 및 권한 변경 작업을 차단하도록 제한적인
+수수료 지불자 정책을 **반드시** 구성해야 합니다. Kora 2.0.5는 포함하는 각 하위 섹션의
+모든 키를 요구하므로(일부만 포함된 하위 섹션은 `missing field allow_initialize`와 같은
+오류와 함께 로드에 실패합니다), 이 블록에서는 모든 키를 `false`로 설정합니다:
+
+```toml
+[validation.fee_payer_policy.system]
+allow_transfer = false              # Block SOL transfers
+allow_assign = false                # Block account ownership changes
+allow_create_account = false        # Block account creation with lamports
+allow_allocate = false              # Block space allocation
+
+[validation.fee_payer_policy.system.nonce]
+allow_initialize = false
+allow_advance = false
+allow_authorize = false
+allow_withdraw = false              # Block nonce account withdrawals
+
+[validation.fee_payer_policy.spl_token]
+allow_transfer = false              # Block SPL transfers
+allow_burn = false                  # Block SPL token burning
+allow_close_account = false         # Block SPL token account closures (returns rent)
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false               # Block unauthorized SPL token minting
+allow_initialize_mint = false
+allow_initialize_account = false    # Block account initialization
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+
+[validation.fee_payer_policy.token_2022]
+allow_transfer = false
+allow_burn = false
+allow_close_account = false
+allow_approve = false
+allow_revoke = false
+allow_set_authority = false
+allow_mint_to = false
+allow_initialize_mint = false
+allow_initialize_account = false
+allow_initialize_multisig = false
+allow_freeze_account = false
+allow_thaw_account = false
+```
+
+### 추가 보호 조치
+
+1. **인증 활성화:** 고정/무료 가격 모델에서는 항상 API 키 또는 HMAC 인증을
+   요구하세요
+2. **낮은 한도 설정:** 보수적인 `max_allowed_lamports` 값을 사용하세요
+3. **사용량 모니터링:** 유출액이 큰 트랜잭션의 비정상적인 패턴을 추적하세요
+4. **마진 가격 모델 고려:** 마진 가격 모델은 유출 비용을 수수료에 자동으로
+   포함합니다
+
+### 검증 경고
+
+Kora의 설정 검증기는 위험한 구성에 대해 경고합니다:
+
+```bash
+kora --config kora.toml config validate
+```
+
+취약한 구성에서 예상되는 경고:
+
+```
+⚠️  SECURITY: Fee payer policy allows System transfers (allow_transfer).
+    Risk: Users can make the fee payer transfer arbitrary SOL amounts.
+    This can drain your fee payer account.
+    Consider setting [validation.fee_payer_policy.system] allow_transfer=false to prevent abuse.
+⚠️  SECURITY: Fixed pricing with NO authentication enabled.
+    Without authentication, anyone can spam transactions at your expense.
+    Consider enabling api_key or hmac_secret in [kora.auth].
+```

@@ -1,0 +1,117 @@
+---
+title: Sparse Merkle Tree
+description:
+  Miten Private Channels käyttää Sparse Merkle Treetä kaksoiskulutuksen estämiseen nostoissa
+---
+
+<Info>
+  Käyttäjät ja kehittäjät eivät ole suoraan tekemisissä SMT:n kanssa; poissulkemistodisteet
+  lasketaan ja lähetetään automaattisesti `operator-private-channel`-palvelussa.
+  Tämä sivu on viitemateriaalia operaattoreille ja kaikille, jotka rakentavat
+  operaattorityökaluja.
+</Info>
+
+<Info>
+  Tällä sivulla dokumentoidaan Sparse Merkle Tree -rakenne solana-private-channels-
+  commitissa `c9e2240`, joka on devnetiin otetun ohjelman lähdekoodi (katso
+  [Asennus](/developers/docs/tools/private-channels/quickstart/installation)).
+  Commitista `46a8e24` (2026-09-09) alkaen upstreamin `main` käyttää sen sijaan
+  onchain-nostobittikarttaa, eivätkä `mainista` generoidut asiakasohjelmat sisällä
+  SMT-parametreja tai `ResetSmtRoot`-kutsua.
+</Info>
+
+## Tarkoitus
+
+Private Channels käyttää Sparse Merkle Treetä (SMT) varmistaakseen, että jokainen
+noston nonce voidaan toteuttaa vain kerran. Kun operaattori kutsuu
+`ReleaseFunds`-toimintoa, sen täytyy antaa kaksi todistetta: poissulkemistodiste siitä,
+että nonce EI vielä ole olemassa nykyisessä juuressa, sekä sisällyttämistodiste siitä,
+että nonce ON olemassa kutsujan antamassa uudessa juuressa. Vasta kun molemmat
+tarkistukset menevät läpi, ohjelma tallentaa uuden juuren, minkä jälkeen kaikki
+myöhemmät yritykset käyttää noncea uudelleen ovat todistettavasti virheellisiä.
+
+## Puun parametrit
+
+- Puun korkeus: `16`
+- Lehtien enimmäismäärä: `65,536` (2^16)
+- Tiivistefunktio: SHA-256
+- Tyhjän lehden arvo: `[0u8; 32]` (32 nollatavua)
+- Ei-tyhjän lehden arvo: `SHA256([1u8; 32])`, tallennettuna vakiona
+  `NON_EMPTY_LEAF_HASH`
+
+```text
+                        Root Hash (32 bytes)
+                       /                    \
+                 Hash(L, R)                Hash(L, R)
+                /         \                /         \
+          Hash(L, R)   Hash(L, R)   Hash(L, R)   Hash(L, R)
+          /      \      /      \      /      \      /      \
+        ...    ...    ...    ...    ...    ...    ...    ...
+       /  \   /  \   /  \   /  \   /  \   /  \   /  \   /  \
+   Leaf0  1  2   3  4   5  6   7  8   9  10 11 12 13 14 15 ...
+   (nonces recorded as leaf positions using their value modulo 65536)
+```
+
+## Lehden rakenne
+
+Jokainen nosto vie täsmälleen yhden lehden. Lehden paikan määrittää:
+
+```
+leaf_position = transaction_nonce % 65536
+```
+
+Lehti katsotaan ei-tyhjäksi, kun sen arvo on `NON_EMPTY_LEAF_HASH`
+(eli `SHA256([1u8; 32])`). Tyhjä lehti koostuu pelkistä nollista.
+
+## Nonce ja lehden paikka
+
+`ReleaseFunds`-toiminnon `transaction_nonce` on `u64`. Sen paikka puussa
+on `nonce % 65536`. Sen odotettu kausi on `nonce / 65536`. Onchain-ohjelma
+tarkistaa, että laskettu kausi vastaa arvoa `Instance.current_tree_index`;
+epäsuhta aiheuttaa virheen `InvalidTransactionNonceForCurrentTreeIndex`.
+
+## Puun kierrätys
+
+```text
+Tree Index 0 (nonces 0-65,535)              Tree Index 1 (nonces 65,536-131,071)
+┌────────────────────────────┐             ┌────────────────────────────┐
+│ Root: 0x8fe6...            │             │  Root: 0x8fe6... (reset)   │
+│ Nonces Used: 65,536/65,536 │   Rotate    │  Nonces Used: 0/65,536     │
+│ Status: FULL               │   ──────>   │  Status: ACTIVE            │
+└────────────────────────────┘             └────────────────────────────┘
+         (Tree exhausted)                          (Fresh tree)
+```
+
+SMT:n kapasiteetti on kiinteä 65 536 lehteä. Operaattoripalvelu tunnistaa, milloin
+kierrätys on tarpeen, tarkistamalla, onko `nonce % 65536 == 0` (kun `nonce > 0`);
+tämä raja ilmaisee uuden kauden alkamisen. Tässä vaiheessa
+`operator-private-channel` kutsuu `ResetSmtRoot`-toimintoa ennen seuraavan
+`ReleaseFunds`-kutsun lähettämistä:
+
+- `Instance.current_tree_index` kasvaa yhdellä
+- Nostojuuri palautuu tyhjäksi puuksi
+- Edellisen puukauden noncet mitätöidään
+
+Operaattoripalvelu varmistaa myös ennen jokaista `ReleaseFunds`-kutsua, että sen
+paikallinen SMT-juuri vastaa onchain-arvoa `Instance.withdrawal_transactions_root`;
+epäsuhta laukaisee turvallisuussulkemisen sen sijaan, että mahdollisesti
+virheellinen todiste lähetettäisiin.
+
+Puun kierrätystä seurataan onchain-tallennetulla kentällä `Instance.current_tree_index: u64`.
+
+## Vahvistus ReleaseFunds-toiminnossa
+
+`ReleaseFunds`-toiminnon `sibling_proofs`-argumentti on täsmälleen `[u8; 512]`: 16
+sisarustiivistettä × 32 tavua kukin, mikä vastaa puun korkeutta 16.
+
+Onchain-vahvistusprosessi suorittaa kaksi erillistä tarkistusta peräkkäin:
+
+1. `verify_smt_exclusion_proof` todistaa, että nonce-lehti on tällä hetkellä tyhjä
+   nykyisessä juuressa `Instance.withdrawal_transactions_root`
+2. `verify_smt_inclusion_proof` todistaa, että nonce-lehti on olemassa
+   kutsujan antamassa `new_withdrawal_root`-argumentissa
+3. Vain jos molemmat tarkistukset menevät läpi, ohjelma tallentaa arvon `new_withdrawal_root`
+   uudeksi arvoksi `Instance.withdrawal_transactions_root` ja vapauttaa tokenit
+
+Jos kumpi tahansa tarkistus epäonnistuu, seurauksena on virhe `InvalidSmtProof`. Vaiheen 3 juuripäivitys
+on atominen jokaisen `ReleaseFunds`-kutsun kanssa.

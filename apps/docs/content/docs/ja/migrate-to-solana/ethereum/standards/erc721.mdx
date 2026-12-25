@@ -1,0 +1,192 @@
+---
+title: "Solana上のERC721：コントラクト不要のNFT"
+sidebarTitle: "ERC721：非代替性トークン"
+description: "ERC721をSolana NFTにマッピング：トークンIDの代わりのmintアドレス、Metaplexメタデータ、NFT標準、転送、@solana/kitの例。"
+type: guide
+---
+
+ERC721コレクションは、各トークンIDの所有者を追跡するコントラクトです。Solana NFTは独自のアカウント群で構成され、独自のアドレスで識別されます。コレクション用のコントラクトは存在しません。このガイドでは、ERC721の各概念をSolanaの対応するものにマッピングします。
+
+## SolanaでのNFTの仕組み [#how-nfts-work]
+
+Solanaの従来のNFTモデルでは、NFTは供給量が1のトークンです。[Token Program](/developers/docs/tokens)がmintと保有者のtoken accountを所有し、メタデータアカウントが名前、シンボル、URIを追加します。トークンIDは存在せず、各NFTが固有のmintアドレスを持ちます。
+
+[ERC20ガイド](/developers/docs/migrate-to-solana/ethereum/standards/erc20)をまだ読んでいない場合は、そちらから始めてください。NFTが再利用するmint accountとtoken accountについて説明しています。
+
+| 要素 | ERC721 | Solana |
+| --- | --- | --- |
+| 識別子 | コントラクトアドレスと`tokenId` | NFTのmintアドレス |
+| 所有権 | コントラクト内のオーナーマッピング | 唯一の1ユニットを保持するtoken accountのオーナー |
+| メタデータ | コントラクトの`tokenURI()` | 名前、シンボル、URIを持つメタデータアカウント |
+| コレクション | コントラクト | 各アイテムが参照し、コレクションのオーソリティが検証するコレクションNFT |
+| 供給量の上限 | コントラクトのロジック | 供給量1、小数点以下桁数0。master editionアカウントがミント権限を保持するため、これ以上ミントできません。 |
+| ロイヤリティ | ERC2981（マーケットプレイスでは任意） | メタデータ内のセラーフィー。一部の標準では、これを支払うプログラムへの転送のみに制限されます。 |
+
+## NFT標準を選ぶ [#standards]
+
+ERC721は単一のインターフェースです。SolanaにはNFT標準が複数あり、ウォレットのサポート、コスト、機能の面でトレードオフがあります：
+
+<Columns cols={2}>
+<Card title="Metaplex Token Metadata" href="/developers/docs/tokens/metaplex" arrow>
+
+供給量1のToken Program mintに、メタデータアカウントとエディションアカウントを加えたもの。ウォレットやマーケットプレイスで広くサポートされています。
+
+</Card>
+<Card title="Metaplex Core" href="https://www.metaplex.com/docs/smart-contracts/core">
+
+NFTごとに1つのアカウントで、ロイヤリティ、フリーズ、属性用のプラグインを利用できます。作成されるアカウントが少ないため、ミントのコストを抑えられます。
+
+</Card>
+<Card title="圧縮NFT" href="https://www.metaplex.com/docs/smart-contracts/bubblegum-v2">
+
+各NFTのハッシュのみが、Metaplex Bubblegumが管理するMerkleツリーアカウントにオンチェーンで保存されます。NFTデータはインデクサーが提供します。アイテム数が非常に多いコレクションに適しています。
+
+</Card>
+<Card title="Token Extensions" href="/developers/docs/tokens/extensions/dynamic-metadata-nft" arrow>
+
+メタデータをmint自体に保存するToken Extensions mint。別のメタデータプログラムは不要です。
+
+</Card>
+</Columns>
+
+このガイドの以降では、ERC721開発者のmintや転送に対する考え方に最も近いMetaplex Token Metadataを使用します。Coreおよび圧縮NFTでは、同じ操作に対して独自のinstructionsを使用します。
+
+## Solana上のERC721関数 [#function-map]
+
+Token Metadataでは、ERC721の関数はアカウントの読み取りとToken Program instructionsに対応します。
+
+| ERC721 | Solana | 対応のしかた |
+| --- | --- | --- |
+| `name()`、`symbol()` | メタデータのフィールド | NFTのメタデータアカウントから`name`と`symbol`を読み取ります。 |
+| `tokenURI()` | メタデータの`uri` | メタデータアカウントから`uri`を読み取ります。画像と属性を含むオフチェーンのJSONを指します。 |
+| `ownerOf()` | token accountのオーナー | NFTの唯一の1ユニットを保持するtoken accountを見つけ、そのオーナーを読み取ります。 |
+| `balanceOf()` | インデクサーへのクエリ | Digital Asset Standard（DAS）APIをサポートするRPCプロバイダー経由で、ウォレットのNFTを一覧表示します。 |
+| `transferFrom()` | `TransferChecked` | 小数点以下桁数0で、1ユニットを受取人のtoken accountに転送します。 |
+| `safeTransferFrom()` | 対応するものなし | Solanaにはレシーバーコールバックがありません。転送先は既存のtoken accountである必要がありますが、そのオーナーがNFTを移動できるかどうかは確認されないため、受取人のアドレスはご自身で検証してください。 |
+| `approve()` | デリゲート | NFTのtoken accountに対して、1つのデリゲートを承認します。 |
+| `setApprovalForAll()` | 対応するものなし | 委任はtoken accountごとに行われます。ウォレットが保有するすべてのNFTを移動できるオペレーターは存在しません。 |
+
+## NFTをミントする [#mint-an-nft]
+
+ERC721トークンのミントは、コレクションコントラクトの関数を呼び出します。Token Metadataでのミントでは、NFTのアカウントが1回のトランザクションで作成されます。SDKがこれらのinstructionsを構築してくれますが、以下のステップでその内容を示します：
+
+<Steps>
+<Step title="mintを作成する">
+
+小数点以下桁数0のmint accountを作成します。そのアドレスがNFTを識別します。
+
+</Step>
+<Step title="1ユニットをミントする">
+
+最初の保有者のtoken accountに、ちょうど1トークンをミントします。
+
+</Step>
+<Step title="メタデータを添付する">
+
+名前、シンボル、オフチェーンのJSONを指すURIを持つメタデータアカウントを作成します。コレクションには、コレクションNFTのmintアドレスを設定します。その後、コレクションのオーソリティがアイテムを検証します。アプリは検証済みのコレクション参照のみを信頼します。
+
+</Step>
+<Step title="master editionを作成する">
+
+master editionアカウントがミント権限を引き継ぐため、供給量は1のまま維持されます。
+
+</Step>
+</Steps>
+
+## NFTデータを読み取る [#read-nft-data]
+
+名前、シンボル、URIは、メタデータアカウントを取得して読み取ります。所有者を調べるには、NFTを保持するtoken accountを検索し、その`owner`フィールドを読み取ります。この検索では`getTokenLargestAccounts`を呼び出しますが、パブリックRPCエンドポイントはレート制限エラーで拒否するため、この例ではRPCプロバイダーのURLを使用します：
+
+```ts
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchToken } from "@solana-program/token";
+import { fetchMetadataFromSeeds } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+const rpc = createSolanaRpc("<RPC_PROVIDER_URL>");
+const mint = address("<NFT_MINT_ADDRESS>");
+
+// name(), symbol(), and tokenURI()
+const metadata = await fetchMetadataFromSeeds(rpc, { mint });
+console.log(metadata.data.name, metadata.data.symbol, metadata.data.uri);
+
+// ownerOf(): the owner of the token account that holds the single unit
+const { value } = await rpc.getTokenLargestAccounts(mint).send();
+const [largest] = value;
+if (largest?.amount !== "1") throw new Error("No token account holds this NFT");
+const tokenAccount = await fetchToken(rpc, largest.address);
+console.log(tokenAccount.data.owner);
+```
+
+<Note>
+
+**オーナーやコレクションのクエリにはインデクサーを使用する**
+
+NFTの所有者、ウォレットが保有するNFT、コレクションに属するNFTといった問いは、多数のアカウントにまたがります。RPCプロバイダーは[Digital Asset Standard API](https://www.metaplex.com/docs/dev-tools/das-api)を通じてこれらに答えます。このAPIはCoreや圧縮NFTにも対応しています。
+
+</Note>
+
+## 転送と承認 [#transfer]
+
+NFTの転送は、代替可能トークンの[トークン転送](/developers/docs/migrate-to-solana/ethereum/standards/erc20#transfer)と同じで、数量は1、小数点以下桁数は0です。受取人のassociated token accountが存在しない場合は、同じトランザクション内で作成してください。
+
+```ts
+getTransferCheckedInstruction({
+  source, // the current holder's token account
+  mint,
+  destination, // the recipient's token account
+  authority: holder,
+  amount: 1n,
+  decimals: 0,
+});
+```
+
+<Warning>
+
+**通常のトークン転送を使わないNFTもあります**
+
+[Programmable NFT](https://www.metaplex.com/docs/smart-contracts/token-metadata/pnfts)は、ロイヤリティルールが適用されるよう、Token Metadataプログラム経由で転送されます。Coreおよび圧縮NFTには独自の転送instructionsがあります。トランザクションを構築する前に、標準を確認してください。
+
+</Warning>
+
+Ethereumのマーケットプレイスは`setApprovalForAll`を要求します。Solanaのマーケットプレイスは、NFTごとに動作します。保有者がマーケットプレイスプログラムのPDAをそのNFTのtoken accountの[デリゲート](/developers/docs/tokens/basics/approve-delegate)として承認するか、プログラムが管理するエスクローアカウントにNFTを移します。
+
+## トレードオフ [#tradeoffs]
+
+<Columns cols={2}>
+<Card title="ERC721：コレクションごとのコントラクト">
+
+- 各コレクションでミントや転送のロジックをカスタマイズできます。
+- トークンIDは1つのコントラクト内に存在するため、そのコントラクトのイベントと任意の列挙関数でコレクション全体を網羅できます。
+- すべてのコレクションが個別のデプロイであり、それぞれにレビューが必要です。
+- ロイヤリティは、各マーケットプレイスがERC2981を尊重するかどうかに依存します。
+
+</Card>
+<Card title="Solana NFT：共有プログラム、NFTごとに1つのアドレス">
+
+- ミントは、監査済みプログラムに対するトランザクションです。
+- 各NFTは独自のアカウント群なので、コレクションのクエリにはインデクサーが必要です。
+- 複数の標準があり、選んだ標準をウォレットやマーケットプレイスがサポートしている必要があります。
+- Programmable NFTやCoreプラグインは、ロイヤリティを支払うプログラムへの転送のみに制限できます。
+
+</Card>
+</Columns>
+
+## 次のステップ [#next-steps]
+
+<Columns cols={3}>
+<Card title="Solana上のERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+mint account、token account、転送について学びます。
+
+</Card>
+<Card title="Metaplexメタデータ" href="/developers/docs/tokens/metaplex" arrow>
+
+トークンのメタデータアカウントを作成・更新します。
+
+</Card>
+<Card title="完全ガイド" href="/developers/docs/migrate-to-solana/ethereum/complete-guide">
+
+アカウント、プログラム、PDAを復習します。
+
+</Card>
+</Columns>

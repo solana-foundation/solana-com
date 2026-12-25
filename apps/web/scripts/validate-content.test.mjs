@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   validateClaims,
+  applyFigures,
   validateFinancialProjectStats,
   validateLinks,
   readMetricRegistry,
@@ -507,4 +508,36 @@ test("unverified figures publish without a source but need a note", () => {
   ).join("\n");
   assert.match(errors, /possible\.accounts: unverified figures need a note/);
   assert.match(errors, /possible\.nfts: source name is required/);
+});
+
+test("figure pointers take their value and dates from the figures file", () => {
+  const entry = {
+    unit: "count",
+    definition: "Completed assessments.",
+    period: { kind: "point" },
+    owner: "Ecosystem Engineering",
+    verification: "unverified",
+    note: "Program data.",
+  };
+  const registry = {
+    "security.assessments": { ...entry, figure: "stride.assessments" },
+    "security.missing": { ...entry, figure: "stride.typo" },
+  };
+  const resolved = applyFigures(registry, {
+    asOf: "2026-11-30",
+    stride: { assessments: 56 },
+  });
+  assert.deepEqual(resolved["security.assessments"].snapshot, {
+    value: 56,
+    asOf: "2026-11-30",
+  });
+  assert.equal(resolved["security.assessments"].reviewBy, "2027-02-28");
+
+  const errors = validateMetricRegistry(resolved, "2026-12-02").join("\n");
+  assert.doesNotMatch(errors, /security\.assessments/);
+  assert.match(errors, /security\.missing: snapshot value must be a number/);
+  assert.match(
+    validateMetricRegistry(resolved, "2027-03-01").join("\n"),
+    /security\.assessments: review deadline has passed/,
+  );
 });

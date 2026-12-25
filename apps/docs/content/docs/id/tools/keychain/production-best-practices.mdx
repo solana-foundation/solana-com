@@ -1,0 +1,105 @@
+---
+title: Praktik terbaik untuk produksi
+description:
+  Operasikan backend penandatanganan Keychain dengan aman di lingkungan produksi, mencakup pemisahan tugas, rotasi kunci, akses dengan hak istimewa minimum, ketersediaan, keamanan transportasi, pemantauan, dan audit.
+related:
+  - /developers/docs/tools/keychain/choosing-a-backend
+  - /developers/docs/tools/security
+---
+
+Keychain mengabstraksi backend penandatanganan, tetapi mengoperasikan signer di
+lingkungan produksi tetap menjadi tanggung jawab operator. Praktik-praktik ini berlaku untuk semua backend;
+lihat [Memilih backend](/developers/docs/tools/keychain/choosing-a-backend) untuk
+memilih salah satunya.
+
+## Pisahkan signer hot dan cold
+
+Gunakan signer operasional ("hot") dengan saldo rendah untuk transaksi otomatis
+yang sering dilakukan, dan signer ("cold") bernilai tinggi yang terpisah untuk pergerakan dana treasury.
+Dukung signer cold dengan kustodi MPC atau HSM cloud dan wajibkan kebijakan
+persetujuan sebelum menandatangani. Karena antarmukanya identik, setiap peran dapat menggunakan
+backend yang berbeda tanpa mengubah titik pemanggilan.
+
+## Rotasi kunci secara terencana
+
+Untuk akun keypair, alamatnya adalah kunci publik, sehingga merotasi kunci
+akan menghasilkan alamat baru. Rencanakan rotasi sebagai migrasi: siapkan kunci baru, tetapkan ulang
+otoritas terkait (atau pindahkan dana) ke alamat baru, lalu nonaktifkan yang
+lama. Gunakan kunci yang berbeda untuk setiap lingkungan agar kunci devnet tidak pernah digunakan ulang di
+mainnet.
+
+## Berikan akses dengan hak istimewa minimum
+
+Batasi kredensial setiap backend hanya pada yang diperlukan untuk menandatangani. Untuk AWS KMS,
+yaitu `kms:Sign`, `kms:DescribeKey`, dan `kms:GetPublicKey` pada kunci spesifik
+(pemeriksaan ketersediaan menggunakan dua yang terakhir); utamakan peran IAM daripada
+kredensial statis. Terapkan prinsip yang sama pada kebijakan Vault dan kunci API
+wallet terkelola.
+
+## Rencanakan ketersediaan
+
+Backend jarak jauh bergantung pada layanan jaringan. Periksa ketersediaan sebelum mengandalkan
+signer (`isAvailable()` di TypeScript, `is_available()` di Rust dan
+Python, serta `IsAvailable(ctx)` di Go), coba ulang kegagalan yang hanya menandatangani dengan backoff,
+dan tentukan jalur cadangan untuk saat terjadi gangguan. Jangan mencoba ulang secara membabi buta pada backend
+yang menyiarkan transaksi (Crossmint, mode auto native Fordefi): lihat
+[Menangani siaran yang belum terkonfirmasi](#handle-unconfirmed-broadcasts).
+
+## Menangani siaran yang belum terkonfirmasi
+
+Mode auto native Crossmint dan Fordefi menandatangani dan menyiarkan di sisi server, sehingga panggilan
+yang gagal tidak berarti tidak ada yang masuk. Ketika penyedia mungkin telah menerima
+transaksi, Keychain melaporkan `BROADCAST_UNCONFIRMED`
+(`SignerError::BroadcastUnconfirmed` di Rust). Error ini membawa id transaksi
+penyedia saat permintaan pembuatan diterima, dan selalu membawa kunci
+idempotensi yang digunakan saat permintaan pembuatan dikirim, yang diturunkan dari pesan.
+
+- Rekonsiliasi dengan penyedia menggunakan id transaksi sebelum melakukan hal
+  lainnya.
+- Mengirim ulang transaksi yang identik byte demi byte aman dilakukan: kunci idempotensi
+  mencegah duplikasi.
+- Membangun ulang transaksi (misalnya dengan blockhash baru) menghasilkan kunci baru
+  dan karena itu transfer baru.
+
+## Lindungi secret dan transportasi
+
+- Backend jarak jauh menerapkan HTTPS pada base URL yang dikonfigurasi, menolak pengalihan, dan
+  menerapkan batas waktu permintaan default. Vault tidak terkecuali: setiap bahasa menolak
+  alamat HTTP biasa secara default, termasuk `vault server -dev` loopback. Untuk
+  pengembangan lokal, jalankan `vault server -dev-tls` dan percayai sertifikat CA yang
+  dicetaknya sebagai `VAULT_CACERT`. Hanya Rust dan Go yang dapat memilih HTTP biasa:
+  - Rust: bangun signer dengan `VaultSigner::with_client_builder`. Fungsi ini mempertahankan
+    kebijakan tanpa pengalihan dan menyerahkan TLS kepada builder yang Anda berikan.
+  - Go: atur `HTTPClient` di `vault.Config`. Klien yang Anda sediakan melewati pemeriksaan HTTPS
+    dan pengalihan, jadi tolak pengalihan di `CheckRedirect`-nya.
+  - TypeScript dan Python tidak memiliki opsi HTTP biasa. Gunakan `vault server -dev-tls`.
+- Sediakan kunci API, token, dan kredensial dari secret manager atau variabel
+  lingkungan. Jangan pernah menuliskannya langsung di kode atau meng-commit-nya ke kontrol sumber.
+- Keychain membersihkan respons error untuk menghindari kebocoran secret ke dalam log; jaga
+  agar logging Anda sendiri bebas dari kredensial mentah dan materi kunci.
+
+## Pantau dan audit penandatanganan
+
+Lacak tingkat keberhasilan penandatanganan, latensi, dan jumlah kegagalan, serta beri peringatan saat terjadi lonjakan.
+Lihat metrik di
+[Kesiapan produksi](/developers/docs/tools/security#monitoring).
+Aktifkan log audit di sisi penyedia (KMS, Vault, atau kustodian) dan rekonsiliasikan
+dengan transaksi yang dikirim aplikasi Anda.
+
+## Ketahui apa yang diperiksa Keychain
+
+- Keychain memvalidasi tahap penandatanganan, bukan transaksi Anda: tidak ada
+  simulasi, tidak ada pemeriksaan isi transaksi, dan tidak ada mesin kebijakan. Terapkan hal-hal tersebut
+  di aplikasi Anda atau di kontrol kebijakan penyedia.
+- Mode manual native Fordefi menulis ulang transaksi (blockhash, instruksi biaya Compute Budget)
+  sebelum menandatanganinya. Lanjutkan dari transaksi yang dikembalikan,
+  bukan yang Anda kirimkan, dan jalankan sebelum signer lainnya.
+- Rust melakukan zeroize pada buffer kunci perantara; Python dan Go tidak bisa. Dengan backend Memory
+  di bahasa-bahasa tersebut, perlakukan seluruh memori proses sebagai sensitif.
+- Dengan Ledger, layar perangkat adalah satu-satunya deskripsi yang dapat dipercaya tentang apa yang
+  sedang ditandatangani. Jangan aktifkan fitur `unsafe-debug` atau logging `TRACE` untuk
+  `solana_remote_wallet` di produksi, karena keduanya mencatat detail perangkat dan transaksi.
+
+Lihat
+[model keamanan](https://github.com/solana-foundation/solana-keychain/blob/main/docs/SECURITY_MODEL.md)
+untuk gambaran lengkapnya.

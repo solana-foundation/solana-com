@@ -1,0 +1,235 @@
+---
+title: Anchor 事件
+sidebarTitle: "Anchor 事件"
+description:
+  定义、触发、解码、订阅、版本化和测试 Anchor 事件，并提供日志截断和 CPI 事件的相关指南。
+type: guide
+prerequisites:
+  - /developers/docs/programs
+  - /developers/docs/programs/idls
+related:
+  - /developers/docs/core/transactions/transaction-introspection
+---
+
+Anchor 事件是带类型、经 Borsh 序列化的记录，包含在程序的 IDL 中。
+客户端无需解析人类可读的日志消息，即可解读程序活动。
+
+事件适用于索引和通知，但它们不是程序状态。程序需要再次读取的任何值都应存储在账户中，
+并将事件视为从成功交易中派生出的记录。
+
+## 定义并触发事件
+
+为结构体添加 `#[event]`，并在状态变更成功后调用 `emit!`。
+
+```rust lib.rs
+use anchor_lang::prelude::*;
+
+// Replace with your program ID (`anchor keys sync` sets it for you)
+declare_id!("11111111111111111111111111111111");
+
+#[program]
+pub mod payments {
+    use super::*;
+
+    pub fn record_payment(ctx: Context<RecordPayment>, amount: u64) -> Result<()> {
+        emit!(PaymentRecorded {
+            authority: ctx.accounts.authority.key(),
+            amount,
+        });
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct RecordPayment<'info> {
+    pub authority: Signer<'info>,
+}
+
+#[event]
+pub struct PaymentRecorded {
+    pub authority: Pubkey,
+    pub amount: u64,
+}
+```
+
+`emit!` 通过 Solana 的 `sol_log_data` 系统调用写入事件字节。交易日志会将结果显示为 `Program data: <base64>`。
+编码后的值以事件判别符开头，后面是经 Borsh 序列化的字段。
+
+请保持事件精简。较大的字符串和向量会消耗计算资源，增加交易元数据，
+并且更容易受到日志截断的影响。
+
+## 在日志事件和 CPI 事件之间选择
+
+Anchor 支持两种触发路径：
+
+| 路径        | 存储位置                  | 权衡                                               |
+| ----------- | --------------------------------- | ------------------------------------------------------ |
+| `emit!`     | 程序数据日志                 | 更简单、成本更低，但日志可能被截断         |
+| `emit_cpi!` | 来自 CPI 的内部指令 instruction data | 元数据更持久，但需要额外的账户和计算资源 |
+
+要使用 CPI 事件，请启用 Anchor 的 `event-cpi` 功能：
+
+```toml Cargo.toml
+[dependencies]
+anchor-lang = { version = "1.1.2", features = ["event-cpi"] }
+```
+
+然后使用 `#[event_cpi]` 标注指令的账户结构体，并在上下文变量名为 `ctx` 的处理函数中触发事件：
+
+```rust lib.rs
+pub fn record_payment(ctx: Context<RecordPayment>, amount: u64) -> Result<()> {
+    emit_cpi!(PaymentRecorded {
+        authority: ctx.accounts.authority.key(),
+        amount,
+    });
+    Ok(())
+}
+
+#[event_cpi]
+#[derive(Accounts)]
+pub struct RecordPayment<'info> {
+    pub authority: Signer<'info>,
+}
+```
+
+`#[event_cpi]` 会添加带签名的自 CPI 所需的 event authority 账户和当前程序账户。
+无法通过 Anchor 的日志事件订阅来消费 CPI 事件；
+请改为获取交易并解码匹配的内部指令。
+
+<Info>
+  **以账本为准**
+
+  RPC 提供商可能会截断程序日志。如果遗漏某个事件会影响余额、权限或其他对正确性要求严格的工作流，
+  请从 program accounts 或交易的 instruction data 中推导结果。
+  使用事件是为了提高索引效率，而不是将其作为状态的唯一记录。
+</Info>
+
+## 通过 TypeScript 订阅
+
+当前的 Anchor TypeScript 客户端是 `@anchor-lang/core`。根据程序 IDL 创建的 `Program`
+实例可以解码匹配的日志事件，并通过 RPC 日志订阅进行传递：
+
+```ts
+const listenerId = program.addEventListener(
+  "paymentRecorded",
+  (event, slot, signature) => {
+    console.log({ event, slot, signature });
+  },
+  "confirmed"
+);
+
+// Remove the websocket subscription when it is no longer needed.
+await program.removeEventListener(listenerId);
+```
+
+请传入驼峰式（camelCase）事件名称（`"paymentRecorded"`），因为 TypeScript 客户端会规范化 IDL 名称。
+帕斯卡式（PascalCase）名称永远无法匹配，并且会静默失败。解码后的 `event.name` 同样是驼峰式。
+回调会接收解码后的事件数据、slot 以及交易签名。订阅只覆盖连接处于活动状态期间传递的日志。
+如果消费方需要完整历史记录，请持久化已处理的签名，并在断开连接后回填遗漏的交易。
+
+## 解码已获取的交易日志
+
+对于回填和一次性检查，可获取交易，并将每个 `Program data:` 载荷传给事件编码器：
+
+```ts
+const transaction = await connection.getTransaction(signature, {
+  commitment: "confirmed",
+  maxSupportedTransactionVersion: 1
+});
+
+if (!transaction?.meta || transaction.meta.err) {
+  throw new Error("Transaction was not found or did not succeed");
+}
+
+for (const log of transaction.meta.logMessages ?? []) {
+  const prefix = "Program data: ";
+  if (!log.startsWith(prefix)) continue;
+
+  const decoded = program.coder.events.decode(log.slice(prefix.length));
+  if (decoded) console.log(decoded.name, decoded.data);
+}
+```
+
+`maxSupportedTransactionVersion: 1` 可让 RPC 返回旧版、版本 0 和版本 1 的交易。
+如果该值更低，获取版本 1 的交易会失败，并返回错误 `-32015`（不支持该交易版本）。
+
+一笔交易可能会调用多个程序。对于生产环境的解析器，请跟踪
+`Program <address> invoke` 和 `success` 日志边界，或使用 Anchor 的事件解析器，
+以免将其他程序的 `Program data:` 条目误解码为你的程序的事件。
+失败的交易可能会保留错误发生前已完成工作的日志和内部指令，
+因此在为任何一种事件形式建立索引之前，务必拒绝 `err` 非空的交易元数据。
+Anchor 的日志订阅会在触发事件回调之前执行此检查。
+
+对于 `emit_cpi!` 事件，请在 `meta.innerInstructions` 中找到自 CPI，
+确认其程序 ID 是你的程序，并对其 instruction data 进行 base58 解码。
+在去除任何字节之前，先验证 Anchor 的
+[`EVENT_IX_TAG_LE`](https://github.com/solana-foundation/anchor/blob/v1.1.2/lang/src/event.rs#L1-L3)：
+
+```ts
+import bs58 from "bs58";
+
+const EVENT_IX_TAG_LE = Buffer.from("e445a52e51cb9a1d", "hex");
+const instructionData = Buffer.from(bs58.decode(innerInstruction.data));
+
+if (!instructionData.subarray(0, 8).equals(EVENT_IX_TAG_LE)) {
+  // This is an ordinary self-CPI, not an emit_cpi! event.
+  continue;
+}
+
+const eventData = instructionData.subarray(8).toString("base64");
+const decoded = program.coder.events.decode(eventData);
+```
+
+同时检查程序 ID 和标签，可防止将普通的自 CPI 误认为事件。
+
+## 事件模式的版本管理
+
+默认情况下，Anchor 会根据事件名称派生 8 字节的事件判别符。
+Anchor 也支持通过 `#[event(discriminator = ...)]` 显式指定判别符。
+判别符在程序内必须保持唯一，并且对每个解码该事件的客户端都必须保持稳定。
+
+更改已触发结构体的字段会改变其 Borsh 布局。对于破坏性的模式变更，
+请定义新的事件（例如 `PaymentRecordedV2`），而不要悄悄修改 `PaymentRecorded`。
+如果现有索引器仍依赖旧事件，请在迁移期内继续触发旧事件。
+
+对于需要演进的数据，建议使用定长字段和标识符，以便索引器单独获取更丰富的账户数据。
+请在程序升级之前或同时发布更新后的 IDL，以便消费方能立即解码新事件。
+
+## 测试事件
+
+测试的应是解码后的约定，而不是 base64 字符串。请在发送指令之前注册监听器，
+断言解码后的字段和交易签名，并且务必移除监听器：
+
+```ts
+let listenerId = 0;
+const received = new Promise<{
+  event: { authority: PublicKey; amount: BN };
+  signature: string;
+}>((resolve) => {
+  listenerId = program.addEventListener(
+    "paymentRecorded",
+    (event, _slot, signature) => resolve({ event, signature }),
+    "confirmed"
+  );
+});
+
+try {
+  const signature = await program.methods.recordPayment(new BN(500)).rpc();
+  const result = await received;
+
+  assert.equal(result.signature, signature);
+  assert.equal(result.event.amount.toString(), "500");
+} finally {
+  await program.removeEventListener(listenerId);
+}
+```
+
+此外，还要测试索引器是否会忽略失败交易元数据中保留的事件字节，并为每个受支持的事件版本添加测试夹具。
+如果使用 `emit_cpi!`，请测试从 `innerInstructions` 解码的过程，因为日志监听器无法直接接收这些事件。
+
+## 延伸阅读
+
+- [Anchor 事件文档](https://www.anchor-lang.com/docs/features/events)
+- [Anchor TypeScript 客户端](https://www.anchor-lang.com/docs/clients/typescript)
+- [Anchor 事件宏源码](https://github.com/solana-foundation/anchor/blob/master/lang/attribute/event/src/lib.rs)
+- [通过 Anchor 事件发送 Telegram 提醒](https://youtu.be/B9IFkFjB5qI)（视频，5:49）

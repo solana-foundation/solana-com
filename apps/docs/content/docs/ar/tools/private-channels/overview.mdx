@@ -1,0 +1,293 @@
+---
+title: نظرة عامة
+description: البنية المعمارية وتدفق البيانات في بروتوكول Private Channels
+---
+
+<Warning>
+  أجرت OtterSec تدقيقًا أمنيًا على Private Channels (ثلاثة تقارير بتاريخ 2 سبتمبر 2026 على الإصدارين
+  `977327b` و`d2a25b3`)، وأعادت Cantina مراجعته (بتاريخ 19 أكتوبر
+  2026 على الإصدار `641a5f1b`)؛ وتوجد التقارير في المجلد
+  [`audits`](https://github.com/solana-foundation/solana-private-channels/tree/main/audits)
+  ضمن المستودع. تستهدف هذه الوثائق الإصدار `c9e2240`، وهو مصدر برنامج devnet،
+  وقد أُدرجت بعده إصلاحات كثيرة لنتائج التدقيق. احرص على مراجعة الإصدار والإعدادات
+  اللذين ستنشرهما بدقة قبل استخدامهما مع أموال حقيقية.
+</Warning>
+
+<Info>
+  **هل تريد نشر نسخة؟** انتقل إلى [دليل المشغّلين](/developers/docs/tools/private-channels/operators). **هل تريد التكامل مع نسخة
+  قائمة؟** انتقل إلى
+  [البدء السريع](/developers/docs/tools/private-channels/quickstart/installation). هذه الصفحة
+  هي المرجع المعماري للفئتين.
+</Info>
+
+## البنية المعمارية
+
+يتكوّن Private Channels من أربعة مكونات: برنامجان على السلسلة لدى سولانا
+(Escrow وWithdraw) وخدمتان خارج السلسلة (Gateway وAuth Service).
+وتشكّل معًا بروتوكول قنوات حالة تبقى فيه الأموال على Mainnet
+بينما تتم تسوية التحويلات خارج السلسلة.
+
+### برنامج Escrow
+
+برنامج Escrow هو برنامج على السلسلة لدى سولانا يحتفظ برموز SPL
+المودعة. وهو أساس الثقة في النظام: تبقى جميع الأموال في
+الضمان إلى أن يقدّم المشغّل إثبات استبعاد صالحًا من نوع Sparse Merkle Tree
+لإطلاقها.
+
+- معرّف البرنامج: `9tgHa1DcnaSSUtmMsst8ovKTe1Gfxzezn27KnH9xXYeU`
+- يُضمَّن هذا المعرّف في الملف التنفيذي للبرنامج عبر `declare_id!()`. وتقرأ الخدمات خارج السلسلة
+  المعرّف نفسه وقت الترجمة من حزمة العميل المولَّدة، وليس
+  من متغير بيئة.
+- يدير حسابات PDA من النوع `Instance` و`AllowedMint` و`Operator`
+- التعليمات: `CreateInstance` و`AllowMint` و`BlockMint` و`AddOperator` و
+  `RemoveOperator` و`SetNewAdmin` و`Deposit` و`ReleaseFunds` و`ResetSmtRoot`
+
+### برنامج Withdraw
+
+يعمل برنامج Withdraw على شبكة القناة الخاصة، وليس على سولانا Mainnet.
+يستدعي المستخدمون `WithdrawFunds` لحرق رصيد الرمز الخاص بهم داخل القناة. ولا يؤدي هذا الحرق
+إلى إطلاق الأموال تلقائيًا؛ بل يُعلم المشغّل بأن
+عملية سحب قيد الانتظار. ثم يستدعي المشغّل `ReleaseFunds` في برنامج
+Escrow مع إثبات SMT صالح لإتمام التسوية.
+
+- معرّف البرنامج: `J231K9UEpS4y4KAPwGc4gsMNCjKFRMYcQBcjVW7vBhVi`
+- يُضمَّن هذا المعرّف في الملف التنفيذي للبرنامج. وتقرأ الخدمات خارج السلسلة المعرّف
+  نفسه وقت الترجمة من حزمة العميل المولَّدة، وليس من متغير
+  بيئة.
+
+### Gateway
+
+Gateway هو وكيل (proxy) متوافق مع JSON-RPC لدى سولانا، يوجّه طلبات العملاء إلى
+عقدة الكتابة في شبكة القناة (لإرسال المعاملات) وعقدة القراءة (للاستعلامات).
+ويُضبط عبر متغيرات البيئة: `GATEWAY_PORT` و
+`GATEWAY_WRITE_URL` و`GATEWAY_READ_URL`.
+
+نقاط فحص الحالة (لا تتطلب مصادقة):
+
+- `GET /health` - فحص الحيوية؛ يعيد `200 {"status":"ok"}`
+- `GET /ready` - فحص جاهزية معمّق، يختبر عقدتي الكتابة والقراءة؛ يعيد
+  `200 {"status":"ready"}` أو `503 {"status":"degraded"}`
+
+#### توجيه أساليب RPC والوصول إليها
+
+يوجّه Gateway الأسلوب `sendTransaction` إلى عقدة الكتابة وجميع الأساليب الأخرى إلى
+عقدة القراءة. تُرفض الطلبات التي يتجاوز حجمها 64 كيلوبايت برمز HTTP 413. وعند تفعيل
+المصادقة، يُقيَّد الوصول إلى الأساليب بحسب دور JWT. راجع
+**[المصادقة والأدوار](/developers/docs/tools/private-channels/concepts/auth)** للاطلاع على
+جدول الأساليب الكامل.
+
+### Auth Service
+
+Auth Service مكوّن اختياري يُصدر رموز JWT بخوارزمية HS256 (صلاحية 24 ساعة)
+للتحكم في الوصول إلى Gateway. ويُفعَّل عند ضبط متغير البيئة `JWT_SECRET`.
+وبدونه، يقبل Gateway جميع الاتصالات.
+
+مطالبات JWT: `sub` (معرّف UUID للمستخدم) و`role` (`"user"` أو `"operator"`) و`iss`
+(`"private-channel-auth"`) و`aud` (`"private-channel-gateway"`) و`exp` (الطابع الزمني
+بنظام Unix). يتحقق Gateway من `iss` و`aud` عبر إعدادات JWT الخاصة به،
+ولا يتم تحليلهما إلى بنية المطالبات في التطبيق: فلا يتاح لشيفرة طبقة التطبيق
+سوى `sub` و`role` و`exp`.
+
+الأدوار:
+
+- `user` - يقتصر الوصول على المحافظ الموثَّقة الخاصة به؛ ولا يمكنه استدعاء `getBlock` أو
+  `getTransaction` أو `simulateTransaction`
+- `operator` - يتجاوز جميع فحوصات الملكية؛ وصول كامل إلى أساليب RPC؛ ويجب
+  تهيئته في قاعدة البيانات (لا يمكن رفع الصلاحيات ذاتيًا)
+
+### Streamer
+
+Streamer هو خادم WebSocket يدفع تحديثات حالة القناة إلى
+العملاء المتصلين في الوقت الفعلي، مما يغني عن الاستعلام الدوري من RPC. وهو يستعلم دوريًا من
+PostgreSQL عن تغيّرات الحالة. وهو جزء من حزمة Docker Compose الأساسية، وليس
+من حزمة devnet التي يتناولها هذا الدليل؛ راجع
+[مرجع الإعدادات](/developers/docs/tools/private-channels/operators/configuration#service-port-reference).
+
+- المنفذ: `8902`، قابل للضبط عبر `STREAMER_PORT`
+- الاتصال: `ws://localhost:8902`
+- نقطة فحص الحالة: `GET /health` - تعيد `503` إذا توقفت أي حلقة استعلام داخلية
+  لأكثر من 30 ثانية
+
+<Warning>
+  مخطط أحداث WebSocket غير موثَّق علنًا بعد. ارجع إلى
+  [`core/src/bin/streamer.rs`](https://github.com/solana-foundation/solana-private-channels/blob/c9e2240/core/src/bin/streamer.rs)
+  للاطلاع على تفاصيل التنفيذ إلى حين توفر وثائق رسمية.
+</Warning>
+
+```mermaid
+flowchart TB
+    Wallet([User Wallet])
+    Escrow[Escrow Program<br/><i>Solana Mainnet</i>]
+    IS[Solana Mainnet Indexer]
+    IC[Private Channel Indexer]
+    PG_I[(Indexer DB)]
+    OS[Operator - Solana Side]
+    OC[Operator - Channel Side]
+    GW[Gateway :8899]
+    WN[Write Node :8900]
+    WP[Withdraw Program]
+    PG_P[(Postgres Primary)]
+    PG_R[(Postgres Replica)]
+    RN[Read Node :8901]
+    ST[Streamer :8902]
+
+    Wallet -- deposit --> Escrow
+    Wallet -- transact / withdraw --> GW
+    ST -. WebSocket .-> Wallet
+
+    Escrow -- watch --> IS
+    IS -- deposit events --> PG_I
+    PG_I -- pending deposits --> OS
+    OS -- mint --> GW
+
+    GW -- sendTransaction --> WN
+    WN --> WP
+    GW -- watch --> IC
+    IC -- withdrawal events --> PG_I
+    PG_I -- pending withdrawals --> OC
+    OC -- release --> Escrow
+
+    WN -- settle --> PG_P
+    PG_P -- replication --> PG_R
+    PG_R --> RN
+    RN --> GW
+    PG_P --> ST
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a15733346ea4">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4.svg" alt="Streamer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm-light.svg" alt="Streamer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a15733346ea4-sm.svg" alt="Streamer diagram" />
+</div>
+
+## مسار المعاملات
+
+```text
+Transaction -> [1:Dedup] -> [2:SigVerify] -> [3:Sequencer] -> [4:Executor] -> [5:Settler] -> Database
+```
+
+تمر المعاملات المرسلة إلى Gateway عبر مسار من خمس مراحل قبل
+تثبيت حالتها:
+
+1. **Dedup** - يستبعد المعاملات المكررة قبل دخولها المسار
+2. **SigVerify** - يتحقق من توقيعات المعاملات مقابل المفتاح العام
+   للموقِّع
+3. **Sequencer** - يرتّب المعاملات الصالحة ترتيبًا حتميًا لإنشاء
+   سجل تاريخي معتمد
+4. **Executor** - ينفّذ المعاملات على طبقة حسابات القناة
+   (BOB Cache + AccountsDB) ويحدّث الأرصدة خارج السلسلة
+5. **Settler** - يثبّت نتائج المعاملات المتراكمة في PostgreSQL
+   ويحدّث ذاكرة Redis المؤقتة؛ ويولّد blockhash جديدة لدورة الكتلة التالية.
+   أما التسوية على Mainnet (استدعاء `ReleaseFunds`) فتتولاها خدمة
+   `operator-private-channel` بشكل منفصل
+
+## الميزات الرئيسية
+
+### الخصوصية
+
+لا تُسجَّل التحويلات بين المشاركين في القناة على سولانا Mainnet. ولا تظهر على السلسلة
+إلا الإيداعات (الدخول إلى القناة) وعمليات السحب النهائية (الخروج من القناة).
+أما هويات الأطراف المقابلة ومبالغ التحويلات فلا تظهر
+للمراقبين الخارجيين أثناء عمل القناة.
+
+### الأداء
+
+يُخرج المسار خارج السلسلة زمن كتلة سولانا من المسار الحرج.
+تتأكد التحويلات عندما يعالجها sequencer، وليس عندما تتأكد كتلة على سولانا.
+وهذا يتيح نهائية في أقل من ثانية وإنتاجية تتجاوز TPS الأصلية لدى سولانا
+للتحويلات على مستوى التطبيق.
+
+### التسوية
+
+تُحمى كل عملية سحب بإثبات Sparse Merkle Tree على السلسلة. ويُخزَّن جذر SMT
+في `Instance.withdrawal_transactions_root` ضمن برنامج Escrow.
+عند استدعاء `ReleaseFunds`، يتحقق البرنامج أولًا من إثبات استبعاد لقيمة
+nonce لم تُستخدم من قبل مقابل الجذر الحالي على السلسلة، ثم يتحقق من إثبات تضمين
+منفصل لتلك القيمة مقابل الجذر الجديد الذي يقدّمه المستدعي. وبعد اجتياز
+كلا الفحصين فقط يخزّن الجذر الجديد، مما يجعل الإنفاق المزدوج مستحيلًا
+حتى لو تعرّض مفتاح المشغّل للاختراق.
+
+## نموذج الأمان
+
+**مفتاح المسؤول (Admin)** - يتحكم في إنشاء النسخة (`CreateInstance`) وفي
+تهيئة المشغّلين (`AddOperator` / `RemoveOperator`). ويتيح اختراق مفتاح المسؤول
+تهيئة مشغّلين دون قيود. ينقل `SetNewAdmin` صلاحية المسؤول
+بشكل لا رجعة فيه وفي خطوة واحدة؛ لذا احمِ مفتاح المسؤول بما يلزم.
+
+**مفاتيح المشغّلين** - يمكنها استدعاء `ReleaseFunds` و`ResetSmtRoot`. ولا يمكنها
+إطلاق الأموال دون إثبات استبعاد SMT صالح مقابل الجذر الحالي
+على السلسلة. ويُعدّ فحص `verify_smt_exclusion_proof` على السلسلة خط الدفاع الأخير
+ضد عمليات السحب غير المصرح بها: فلا يكفي مفتاح مشغّل مخترَق وحده
+لاستنزاف حساب الضمان.
+
+**جذر SMT** - مخزَّن على السلسلة في `Instance.withdrawal_transactions_root`.
+ويُحدَّث ذريًا مع كل استدعاء لـ `ReleaseFunds`. ولأن كل إثبات يجب أن
+يشير إلى nonce لم تُستخدم من قبل، يستحيل الإنفاق المزدوج لرصيد القناة نفسه
+حتى لو تعرّض مفتاح المشغّل للاختراق.
+
+**تدوير الشجرة** - يتتبع `Instance.current_tree_index` حقب الشجرة. وعند
+استدعاء `ResetSmtRoot`، فإنه يزيد فهرس الشجرة ويُبطل جميع قيم
+nonce من حقبة الشجرة السابقة، مما يوفر بداية نظيفة لدورات التسوية
+الجديدة.
+
+## أمان المفاتيح التشغيلية
+
+<Warning>
+  تستخدم الخدمات خارج السلسلة مفردات خاصة بها للموقِّعين، ولا علاقة لها
+  بصلاحيات المسؤول/المشغّل على السلسلة الموضحة في نموذج الأمان أعلاه.
+  المتغير `ADMIN_PRIVATE_KEY` مطلوب لكل خدمة مشغّل ويدفع
+  رسوم المعاملات؛ أما المتغير الاختياري المنفصل `OPERATOR_PRIVATE_KEY` فيوفّر
+  توقيع المشغّل على السلسلة لكل من `ReleaseFunds` و`ResetSmtRoot`، ويعود إلى
+  قيمة `ADMIN_PRIVATE_KEY` عند عدم ضبطه. لا تضع مطلقًا مفتاح مسؤول النسخة على مستوى البروتوكول
+  (المستخدم في `CreateInstance` / `AddOperator` / `SetNewAdmin`)
+  في أيٍّ من المتغيرين ولا تُتِحه أثناء التشغيل؛ بل أبقِ ذلك المفتاح في وضع التخزين البارد وغير متصل بالإنترنت.
+</Warning>
+
+يتطلب كل من `ReleaseFunds` و`ResetSmtRoot` توقيعين على السلسلة: الجهة الدافعة للرسوم
+(من `ADMIN_PRIVATE_KEY`) وصاحب صلاحية Operator PDA (من
+`OPERATOR_PRIVATE_KEY`، أو من `ADMIN_PRIVATE_KEY` إن لم يُضبط). في الشرح العملي لـ devnet ضمن دليل النشر هذا،
+يوضع keypair المشغّل المولَّد في `ADMIN_PRIVATE_KEY` ويُترك `OPERATOR_PRIVATE_KEY` دون ضبط،
+فيؤدي keypair نفسه دور الموقِّعَين معًا. تعامل مع أي مفتاح ينتهي به الأمر في `ADMIN_PRIVATE_KEY` بنفس
+ضوابط المفتاح الخاص للمحفظة الساخنة:
+
+- خزّنه فقط في ملف `.env` المُدرج في gitignore، وليس في `.env.devnet` أو أي إعدادات
+  مرفوعة إلى المستودع
+- في عمليات النشر الإنتاجية، فكّر في استخدام مدير أسرار (AWS Secrets Manager،
+  HashiCorp Vault) بدلًا من متغير بيئة بنص صريح
+- يجب إبقاء keypair مسؤول النسخة على مستوى البروتوكول (المستخدم لاستدعاء `AddOperator` /
+  `SetNewAdmin`) في وضع التخزين البارد؛ فهو مطلوب فقط أثناء إعداد النسخة
+  وتهيئة المشغّلين، وليس أثناء التشغيل
+
+ينقل `SetNewAdmin` صلاحيات المسؤول **بشكل لا رجعة فيه في معاملة واحدة**:
+فلا يملك المسؤول الحالي أي وسيلة للاسترداد دون تعاون المسؤول الجديد. لا
+تستدعِه دون التحقق من العنوان المستهدف.
+
+## الخطوات التالية
+
+<Columns cols={2}>
+  <Card
+    title="البدء السريع"
+    href="/developers/docs/tools/private-channels/quickstart/installation"
+  >
+    أعدّ بيئتك وولّد عملاء TypeScript.
+  </Card>
+  <Card title="القنوات" href="/developers/docs/tools/private-channels/concepts/channels">
+    تعرّف على المشاركين ودورة حياة القناة.
+  </Card>
+  <Card
+    title="Sparse Merkle Tree"
+    href="/developers/docs/tools/private-channels/concepts/smt"
+  >
+    تعرّف على كيفية التحقق من إثباتات السحب على السلسلة.
+  </Card>
+  <Card
+    title="التعليمات"
+    href="/developers/docs/tools/private-channels/instructions/deposit"
+  >
+    المرجع الكامل لتعليمات جميع البرامج.
+  </Card>
+</Columns>

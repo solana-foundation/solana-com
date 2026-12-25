@@ -1,0 +1,197 @@
+---
+title: Preparare un vault per un token con gate
+sidebarTitle: "Preparare un vault"
+description:
+  "Prepara ciò che serve al vault di un asset manager prima che possa detenere un token con gate: verifica che il gate blocchi un vault non presente in lista, inseriscilo nella allowlist e controlla che effetto ha una pausa."
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+related:
+  - /developers/docs/tokenization/custody/vault-architectures
+  - /developers/docs/tokenization/nav-strikes
+  - /developers/docs/defi/dvp-program
+"og:title": Prepare a Fund Vault for a Gated Token on Solana
+"twitter:title": Prepare a Fund Vault for a Gated Token on Solana
+---
+
+import TransferVaultBlocked from "/snippets/examples/paths/assets/gated-token/transfer-vault-blocked.mdx";
+import AddressVault from "/snippets/examples/paths/assets/gated-token/address-vault.mdx";
+import ReadVault from "/snippets/examples/paths/assets/gated-token/read-vault.mdx";
+import TransferVaultPaused from "/snippets/examples/paths/assets/gated-token/transfer-vault-paused.mdx";
+
+Il vault di un asset manager che detiene un token con gate è soggetto a quel gate
+come qualsiasi altro holder. Se gli account del vault non sono stati inseriti nella
+allowlist al momento del deploy, il primo deposito fallisce.
+
+Questo tutorial copre il lato token del deploy di un vault: mostra che il gate
+si applica a un vault, inserisce il vault nella allowlist e verifica il suo account.
+Prosegue con il mint del tutorial
+[applicare il gate ai detentori](/developers/docs/tokenization/tutorials/issuing/gate-the-holders),
+quindi `$MINT` e `$LIST` dovrebbero essere già esportati, sulla stessa rete.
+
+<Note>
+Mosaic emette e gestisce token, ma non effettua il deploy dei vault. I passaggi
+seguenti usano un normale file di chiavi per simulare l'authority del vault.
+</Note>
+
+<Steps titleSize="h2">
+
+<Step title="Creare l'authority del vault">
+
+In un vault di cui è stato effettuato il deploy, questo indirizzo è un PDA di proprietà del programma del vault. Qui
+fa le sue veci un file di chiavi, sufficiente a mostrare le interazioni con la allowlist: il
+gate controlla solo l'indirizzo, quindi un PDA e un keypair sono trattati allo stesso modo,
+sia in modalità allowlist sia in modalità blocklist.
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-vault.json
+export VAULT=$(solana-keygen pubkey ~/.config/solana/demo-vault.json)
+```
+
+Quando passi a un vault reale, inserisci nella allowlist il PDA del programma anziché un wallet,
+derivato nello stesso modo in cui lo deriva il programma. Consulta
+[progettazione di programma e authority](/developers/docs/tokenization/design/program-and-authority-design#a-pda)
+per capire perché il token account del vault dovrebbe essere di proprietà di un PDA.
+
+</Step>
+
+<Step title="Verificare che il gate blocchi un vault non in lista">
+
+Prima di inserirlo nella allowlist, conferma la modalità di errore: fai spostare all'holder l'asset
+verso il vault mentre questo non è in lista, con lo script `transfer` del tutorial
+[applicare il gate ai detentori](/developers/docs/tokenization/tutorials/issuing/gate-the-holders#show-that-the-gate-rejects-a-non-holder),
+eseguito con `$VAULT 1`.
+
+<TransferVaultBlocked />
+
+Fallisce. Il token account del vault viene creato congelato e il programma del gate
+rifiuta il thaw permissionless con l'errore personalizzato del programma `0x1002`
+(4098), perché il vault non è in lista. Un programma non è esentato dal
+gate. Un deposito che include il thaw fallisce con questo errore; uno che non lo include
+fallisce sull'account congelato (`0x11`).
+
+</Step>
+
+<Step title="Inserire nella allowlist ogni account utilizzato dal vault">
+
+Elencali prima di iniziare. Un vault su un token con gate richiede almeno
+il wallet o il PDA del vault nella lista di questo mint e, se le quote del fondo
+sono a loro volta un token con restrizioni, il wallet di ogni partecipante nella
+lista del mint delle quote. Questo comando copre il primo caso:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx allowlist-add.ts $VAULT
+```
+
+```bash Rust
+cargo run --release --bin allowlist-add -- $VAULT
+```
+</CodeGroup>
+
+Ripetilo per ogni indirizzo del tuo elenco. Se ne manca uno, l'operazione fallisce quando un
+partecipante tenta di effettuare una transazione.
+
+</Step>
+
+<Step title="Verificare che il percorso di deposito funzioni">
+
+Esegui di nuovo lo stesso trasferimento. Riesce e stampa la sua firma; come nel
+tutorial sull'emissione, è cambiata solo la voce in lista.
+
+<CodeGroup>
+```bash TypeScript
+npx tsx transfer.ts $VAULT 1
+```
+
+```bash Rust
+cargo run --release --bin transfer -- $VAULT 1
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Verificare lo stato del gate di ogni account">
+
+Prima di andare in produzione, leggi ogni account da cui dipende il vault e conferma il suo
+stato. Questo è il controllo pre-deploy da automatizzare. Per prima cosa ricava l'indirizzo del
+token account del vault, con `spl-token` o con lo script `derive-ata` del
+[tutorial per il custode](/developers/docs/tokenization/tutorials/custodian#derive-the-token-account-address-before-it-exists)
+eseguito con `$VAULT`:
+
+<AddressVault />
+
+Esporta come `VAULT_ATA` il valore `Associated token address` che viene stampato:
+
+```bash Terminal
+export VAULT_ATA=<the associated token address>
+```
+
+Poi leggi l'account con `spl-token`, oppure esegui lo script `read-account` con
+`$VAULT_ATA`:
+
+<ReadVault />
+
+**State** deve riportare `Initialized`. `Frozen` significa che l'account è escluso dal gate e
+qualsiasi deposito o regolamento che lo coinvolga fallirà.
+
+</Step>
+
+<Step title="Verificare che effetto ha una pausa sul vault">
+
+La pausa del token blocca il vault insieme a tutto il resto: le richieste in
+corso non possono essere regolate finché la pausa è attiva. Lato emittente:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx pause.ts
+```
+
+```bash Rust
+cargo run --release --bin pause
+```
+</CodeGroup>
+
+Con il token in pausa, lo stesso deposito fallisce con `0x43` (67), ovvero
+`MintPaused` di Token-2022:
+
+<TransferVaultPaused />
+
+Poi riprendi, lato emittente:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx resume.ts
+```
+
+```bash Rust
+cargo run --release --bin resume
+```
+</CodeGroup>
+
+</Step>
+
+</Steps>
+
+## Costruire il vault vero e proprio
+
+Le decisioni rimanenti sono illustrate in
+[architetture dei vault](/developers/docs/tokenization/custody/vault-architectures):
+se il design sia sincrono o di tipo richiesta e regolamento, cosa viene messo in escrow al
+momento della richiesta, come viene applicato il cut-off, chi può pubblicare una valutazione e
+cosa accade a una richiesta che non può essere regolata.
+
+Se sottoscrizioni o riscatti devono essere regolati tramite il
+[programma DvP](/developers/docs/defi/dvp-program), tieni presente che questo rifiuta i mint
+con Scaled UI Amount, come quello di questo tutorial.
+
+## Passaggi successivi
+
+- [Architetture dei vault](/developers/docs/tokenization/custody/vault-architectures):
+  le decisioni di design alla base del programma
+- [NAV strike](/developers/docs/tokenization/nav-strikes): un'implementazione completa
+  di richiesta e regolamento per un fondo
+- [Vault Standard Suite](https://github.com/solana-foundation/vault): il
+  programma vault di riferimento da leggere e adattare (consulta il suo repository per lo stato di deploy
+  e revisione)

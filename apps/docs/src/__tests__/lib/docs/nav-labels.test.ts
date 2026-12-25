@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import enNav from "@@/content/navigation/en.json";
 import enLabels from "@@/content/navigation/en/labels.json";
 
+// A supported locale whose labels have yet to be translated.
+vi.mock("@@/content/navigation/de/labels.json", () => ({ default: {} }));
+
 // Japanese labels as Lingo would write them (only some translated yet).
 vi.mock("@@/content/navigation/ja/labels.json", () => ({
   default: {

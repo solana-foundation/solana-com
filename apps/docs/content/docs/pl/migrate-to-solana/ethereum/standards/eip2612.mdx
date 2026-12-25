@@ -1,0 +1,181 @@
+---
+title: "EIP-2612 na Solanie: zatwierdzenie i działanie w jednej transakcji"
+sidebarTitle: "EIP-2612: zatwierdzenia permit"
+description: "Dowiedz się, dlaczego Solana nie potrzebuje funkcji permit: połącz zatwierdzenie i akcję w jednej transakcji, a opłatę niech pokryje sponsor."
+type: guide
+---
+
+EIP-2612 dodaje do ERC20 funkcję `permit`, dzięki której posiadacz może zatwierdzić
+spendera za pomocą podpisu offchain. Eliminuje to osobną transakcję zatwierdzenia i pozwala,
+by gas zapłacił ktoś inny. Transakcje Solany zapewniają obie te właściwości bez
+rozszerzenia tokena.
+
+## Co permit rozwiązuje w Ethereum [#what-permit-solves]
+
+Standardowy przepływ ERC20 wymaga dwóch transakcji: posiadacz zatwierdza kontrakt,
+a następnie wywołuje kontrakt, który wydaje tokeny. Posiadacz płaci gas za obie.
+W EIP-2612 posiadacz podpisuje komunikat EIP-712, a pojedyncze wywołanie `permit`
+ustawia limit (allowance) na podstawie tego podpisu.
+
+<Columns cols={2}>
+<Card title="ERC20 bez permit">
+
+- Transakcja 1: `approve(spender, amount)`.
+- Transakcja 2: akcja wywołująca `transferFrom`.
+- Posiadacz potrzebuje ETH na obie transakcje.
+
+</Card>
+<Card title="ERC20 z EIP-2612">
+
+- Posiadacz podpisuje typowany komunikat offchain.
+- Jedna transakcja wywołuje `permit`, a następnie akcję.
+- Relayer może ją przesłać i zapłacić gas.
+
+</Card>
+</Columns>
+
+## Jak Solana zaspokaja te same potrzeby [#solana-equivalents]
+
+Rozszerzenie permit zastępują trzy funkcje protokołu, a Token Program
+nie wymaga żadnych zmian:
+
+<Columns cols={3}>
+<Card title="Kilka instrukcji w jednej transakcji" href="/developers/docs/core/transactions" arrow>
+
+Umieść zatwierdzenie i akcję w jednej transakcji. Albo obie się powiodą, albo obie zakończą się niepowodzeniem.
+
+</Card>
+<Card title="Osobny płatnik opłaty" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Relayer lub Twój backend płaci opłatę, a posiadacz podpisuje tylko w celu autoryzacji.
+
+</Card>
+<Card title="Delegaci" href="/developers/docs/tokens/basics/approve-delegate" arrow>
+
+Gdy spender ma działać później, zatwierdź go jako delegata z ustaloną kwotą.
+
+</Card>
+</Columns>
+
+| Potrzeba | EIP-2612 | Solana |
+| --- | --- | --- |
+| Jeden krok dla zatwierdzenia i akcji | `permit` oraz akcja w jednym wywołaniu | Dwie instrukcje w jednej transakcji |
+| Posiadacz nie płaci opłaty | Relayer przesyła podpisany permit | Relayer podpisuje jako płatnik opłaty |
+| Ochrona przed atakiem powtórzeniowym | Nonce przypisany do właściciela i termin ważności w podpisanym komunikacie | Najnowszy blockhash transakcji, który określa także jej wygaśnięcie |
+| Format podpisu | Typowane dane EIP-712 powiązane z domeną tokena | Podpis posiadacza złożony na samej transakcji |
+| Zmiany w tokenie | Token musi implementować rozszerzenie | Brak. Każdy token działa tak samo. |
+
+## Zatwierdzenie i akcja w jednej transakcji [#approve-and-act]
+
+Dodaj do tej samej transakcji instrukcję [`ApproveChecked`](/developers/docs/tokens/basics/approve-delegate)
+oraz instrukcję swojego programu. Zatwierdź dokładnie taką kwotę, jaką wyda
+następna instrukcja, aby nie zostawić nadwyżki limitu. Jeśli
+może wydać mniej, dodaj na końcu instrukcję `Revoke`. Konto token account ma
+jednego delegata, więc zatwierdzenie zastępuje każde istniejące.
+
+```ts
+const instructions = [
+  // Lets the vault's PDA pull up to 1 token from the user's token account.
+  getApproveCheckedInstruction({
+    source: userTokenAccount,
+    mint,
+    delegate: vaultAuthority,
+    owner: user,
+    amount: 1_000_000n,
+    decimals: 6,
+  }),
+  // Your program's instruction, which spends the allowance in the same transaction.
+  depositInstruction,
+];
+```
+
+<Note>
+
+**Często możesz pominąć zatwierdzenie**
+
+Podpis posiadacza dotyczy każdej instrukcji, która wymienia posiadacza jako
+sygnatariusza, i rozciąga się na wywołania CPI wykonywane przez tę instrukcję. Twój program może
+więc przenosić tokeny posiadacza bezpośrednio, bez delegata. Użyj
+zatwierdzenia, gdy chcesz ograniczyć, ile program może przenieść.
+
+</Note>
+
+## Niech sponsor zapłaci opłatę [#sponsored-transactions]
+
+Aby zapewnić posiadaczowi przepływ bez gasu, ustaw sponsora jako płatnika opłaty. Posiadacz
+i sponsor podpisują tę samą transakcję, a posiadacz nie potrzebuje SOL na
+opłatę. Sponsor może też sfinansować depozyt rent dla każdego konta, które transakcja
+tworzy.
+
+<Steps>
+<Step title="Budowa">
+
+Ustaw sponsora jako płatnika opłaty i dodaj instrukcje posiadacza.
+
+</Step>
+<Step title="Podpis posiadacza">
+
+Podpis autoryzuje zatwierdzenie i akcję.
+
+</Step>
+<Step title="Podpis sponsora">
+
+Podpis autoryzuje zapłatę opłaty.
+
+</Step>
+<Step title="Wysłanie">
+
+Sieć obciąża sponsora.
+
+</Step>
+</Steps>
+
+```ts
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  // The sponsor pays the fee. The user only authorizes the instructions.
+  (m) => setTransactionMessageFeePayerSigner(sponsor, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions(instructions, m),
+);
+
+// Signs with every signer attached to the message: the user and the sponsor.
+const transaction = await signTransactionMessageWithSigners(message);
+```
+
+## Kiedy nadal potrzebujesz podpisu offchain [#offchain-signatures]
+
+Niektóre rozwiązania zbierają podpis teraz, a działają na jego podstawie później, na przykład księga
+zleceń lub system intencji. Zadanie to realizują dwa narzędzia:
+
+- **Podpisane komunikaty:** posiadacz podpisuje komunikat offchain swoim portfelem,
+  a Twój program weryfikuje go, sprawdzając instrukcję weryfikacji podpisu Ed25519
+  w tej samej transakcji. Umieść w komunikacie nonce lub identyfikator zlecenia
+  i zadbaj, by program zapisywał go jako użyty, tak aby każdy podpisany komunikat
+  działał tylko raz. Dodaj termin wygaśnięcia, aby ograniczyć czas ważności niewykorzystanego podpisu.
+- **[Durable nonces](/developers/docs/core/transactions/durable-nonces):** transakcja,
+  która używa durable nonce zamiast najnowszego blockhasha, nie
+  wygasa, więc relayer może ją przesłać później. Wymaga konta nonce i
+  pozostaje ważna, dopóki nonce authority nie przesunie nonce. Planowana jest
+  wymiana durable nonces około początku 2027 roku, więc sprawdź stronę, do której prowadzi link, zanim
+  zaczniesz na nich budować.
+
+## Następne kroki [#next-steps]
+
+<Columns cols={3}>
+<Card title="Zatwierdzenia w przewodniku po ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20#approvals">
+
+Porównaj limity ERC20 z delegatami Solany.
+
+</Card>
+<Card title="ERC4337 na Solanie" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Odwzoruj paymasterów i konta smart na Solanę.
+
+</Card>
+<Card title="Sponsorowanie opłat" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Zobacz przetestowany przykład sponsorowanego przelewu.
+
+</Card>
+</Columns>

@@ -1,0 +1,298 @@
+---
+title: 검증 도구
+sidebarTitle: "검증 도구"
+description:
+  들어오는 스테이블코인 결제를 검증하고 주문과 대조하세요.
+---
+
+트랜잭션이 확정되는 즉시 토큰이 지갑에 들어옵니다. 수신자가 별도로 해야 할 작업은
+없습니다. Solana는 수신자의 token account 잔액을 증가시키고 발신자의 잔액을
+감소시키는 작업을 원자적으로 처리합니다. 이 가이드에서는 token account 잔액을
+파악하고 들어오는 결제를 모니터링하는 데 유용한 도구를 소개합니다.
+
+## 토큰 잔액 조회
+
+[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance) RPC 메서드로
+스테이블코인 잔액을 확인하세요:
+
+```typescript
+import {
+  createSolanaRpc,
+  address,
+  type Address,
+  type Signature
+} from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const USDC_MINT = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+async function getBalance(walletAddress: Address) {
+  // Derive the token account address
+  const [ata] = await findAssociatedTokenPda({
+    mint: USDC_MINT,
+    owner: walletAddress,
+    tokenProgram: TOKEN_PROGRAM_ADDRESS
+  });
+
+  // Query balance via RPC
+  const { value } = await rpc.getTokenAccountBalance(ata).send();
+
+  return {
+    raw: BigInt(value.amount), // "1000000" -> 1000000n
+    formatted: value.uiAmountString, // "1.00"
+    decimals: value.decimals // 6
+  };
+}
+```
+
+## 들어오는 전송 모니터링
+
+`accountNotifications` RPC 메서드로 token account를 구독하면
+실시간 결제 알림을 받을 수 있습니다:
+
+```typescript
+import {
+  createSolanaRpc,
+  createSolanaRpcSubscriptions,
+  getBase64Codec,
+  type Address
+} from "@solana/kit";
+import { getTokenCodec } from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const rpcSubscriptions = createSolanaRpcSubscriptions(
+  "wss://api.mainnet.solana.com"
+);
+
+async function watchPayments(
+  tokenAccountAddress: Address,
+  onPayment: (amount: bigint) => void
+) {
+  const abortController = new AbortController();
+
+  // Start from the current balance, so the first notification reports only
+  // the new transfer and not the whole balance
+  const { value } = await rpc
+    .getTokenAccountBalance(tokenAccountAddress, { commitment: "confirmed" })
+    .send();
+  let previousBalance = BigInt(value.amount);
+
+  const subscription = await rpcSubscriptions
+    .accountNotifications(tokenAccountAddress, {
+      commitment: "confirmed",
+      encoding: "base64"
+    })
+    .subscribe({ abortSignal: abortController.signal });
+
+  for await (const notification of subscription) {
+    const [data] = notification.value.data;
+    const dataBytes = getBase64Codec().encode(data);
+    const token = getTokenCodec().decode(dataBytes);
+    if (token.amount > previousBalance) {
+      const received = token.amount - previousBalance;
+      onPayment(received);
+    }
+    previousBalance = token.amount;
+  }
+  abortController.abort();
+}
+```
+
+여기서는 RPC 구독(Subscriptions)과 Solana 네트워크에 대한 웹소켓 연결을
+사용한다는 점에 유의하세요.
+
+각 알림에는 token account 데이터가 base64로 인코딩된 문자열로 포함됩니다.
+살펴보는 계정이 token account라는 것을 알고 있으므로,
+`@solana-program/token` 패키지의 `getTokenCodec` 메서드를 사용해
+데이터를 디코딩할 수 있습니다.
+
+이 함수는 구독하기 전에 현재 잔액을 읽어 두므로, 각 결제 금액은 계정의 전체 잔액이
+아니라 이전 잔액과의 차이입니다. 잔액 변동은 자금이 도착했다는 사실만 알려줄 뿐,
+누가 보냈는지 또는 어떤 주문에 대한 결제인지는 알려주지 않으며, 거의 동시에
+도착한 두 건의 전송이 하나의 변동으로 나타날 수도 있습니다. 각 결제를 주문과
+대조하려면 아래 [트랜잭션 내역 파싱](#parsing-transaction-history)에서처럼 해당 트랜잭션을 읽어야 합니다.
+
+프로덕션 애플리케이션에서는 더 견고한 스트리밍 솔루션을 고려하는 것이 좋습니다.
+몇 가지 옵션은 다음과 같습니다:
+
+- [Alchemy](https://docs.alchemy.com/reference/subscription-api)
+- [Triton](https://docs.triton.one/chains/solana/streaming)
+- [Helius](https://www.helius.dev/docs/data-streaming)
+- [QuickNode](https://www.quicknode.com/docs/solana/subscriptions)
+- [Carbium](https://carbium.sh/docs/websocket)
+
+## 트랜잭션 내역 파싱
+
+Solana에는 계정의 트랜잭션 내역을 가져오는 RPC 메서드
+([`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress))와
+트랜잭션의 세부 정보를 가져오는 RPC 메서드
+([`getTransaction`](/developers/docs/rpc/http/gettransaction))가 있습니다. 트랜잭션
+내역을 파싱하려면 token account의 최근 서명을 가져온 다음, 각 트랜잭션의
+사전/사후 토큰 잔액을 조회합니다. 각 트랜잭션 전후의 ATA 잔액을 비교하면
+결제 금액과 방향(수신 또는 발신)을 확인할 수 있습니다.
+
+```typescript
+type Payment = {
+  signature: Signature;
+  timestamp: bigint | null;
+  amount: bigint;
+  type: "incoming" | "outgoing";
+};
+
+async function getRecentPayments(
+  tokenAccountAddress: Address,
+  limit = 100
+): Promise<Payment[]> {
+  const signatures = await rpc
+    .getSignaturesForAddress(tokenAccountAddress, { limit })
+    .send();
+  const payments: Payment[] = [];
+
+  for (const sig of signatures) {
+    const tx = await rpc
+      .getTransaction(sig.signature, {
+        maxSupportedTransactionVersion: 1,
+        encoding: "json"
+      })
+      .send();
+
+    if (!tx?.meta?.preTokenBalances || !tx?.meta?.postTokenBalances) continue;
+
+    // Find our ATA's index in the transaction
+    const accountKeys = tx.transaction.message.accountKeys;
+    const ataIndex = accountKeys.findIndex((key) => key === tokenAccountAddress);
+    if (ataIndex === -1) continue;
+
+    // Compare pre/post balances for our ATA
+    const pre = tx.meta.preTokenBalances.find(
+      (b) => b.accountIndex === ataIndex && b.mint === USDC_MINT
+    );
+    const post = tx.meta.postTokenBalances.find(
+      (b) => b.accountIndex === ataIndex && b.mint === USDC_MINT
+    );
+
+    const preAmount = BigInt(pre?.uiTokenAmount.amount ?? "0");
+    const postAmount = BigInt(post?.uiTokenAmount.amount ?? "0");
+    const diff = postAmount - preAmount;
+
+    if (diff !== 0n) {
+      payments.push({
+        signature: sig.signature,
+        timestamp: tx.blockTime,
+        amount: diff > 0n ? diff : -diff,
+        type: diff > 0n ? "incoming" : "outgoing"
+      });
+    }
+  }
+
+  return payments;
+}
+```
+
+상대방을 식별하려면 트랜잭션의 토큰 잔액에서 반대 방향으로 잔액이 변동된 다른
+계정을 찾으면 됩니다. 자금을 받았다면 같은 금액만큼 잔액이 감소한 계정을
+찾아보세요.
+
+SPL 토큰 전송에는 사용자 간 결제 외의 것도 있을 수 있으므로, 이 방식은 결제가
+아닌 트랜잭션까지 포함할 수 있습니다. 이럴 때는 메모(Memo)를 사용하는 것이
+좋은 대안입니다.
+
+### 사전/사후 잔액 파싱의 한계
+
+위 방식은 단순한 결제 흐름에서는 잘 작동합니다. 그러나 대규모로 결제를 처리하는
+기업은 더 세분화된 실시간 데이터가 필요한 경우가 많습니다:
+
+- **명령어별 세부 내역:** 하나의 트랜잭션에 여러 건의 전송이 포함될 수 있습니다.
+  사전/사후 잔액은 순 변동분만 보여 줄 뿐, 개별 전송은 보여 주지 않습니다.
+- **다자간 트랜잭션:** 복잡한 트랜잭션(스왑, 일괄 결제)에는 여러 계정이
+  관여합니다. 잔액 차이만으로는 자금의 전체 흐름을 알 수 없습니다.
+- **감사 요건:** 금융 컴플라이언스에서는 최종 잔액뿐 아니라 정확한 전송 순서를
+  재구성해야 하는 경우가 많습니다.
+
+대용량을 처리하는 프로덕션 시스템에서는 개별 전송 명령어를 파싱하고 트랜잭션
+단위의 상세 정보를 제공하는 전용 [인덱싱 솔루션](/developers/docs/payments/accept-payments/indexing)을
+고려하세요.
+
+## 메모로 결제 대조하기
+
+발신자가 메모(청구서 ID, 주문 번호 등)를 포함하면 `getTransaction` RPC 메서드와
+`jsonParsed` 인코딩을 사용해 트랜잭션의 메시지에서 추출할 수 있습니다. RPC는 일부
+Memo 프로그램 버전의 메모만 파싱합니다. `@solana-program/memo`가 사용하는
+프로그램 등 그 외의 경우에는 인스트럭션에 `programId`와 base58 `data`만 포함되므로,
+프로그램 ID로 일치 여부를 확인하고 데이터는 직접 디코딩해야 합니다:
+
+```typescript
+import { getBase58Encoder, getUtf8Decoder } from "@solana/kit";
+import { SUPPORTED_MEMO_PROGRAM_ADDRESSES } from "@solana-program/memo";
+
+// SUPPORTED_MEMO_PROGRAM_ADDRESSES lists the current Memo program (used by
+// @solana-program/memo) and the legacy v1 and v3 programs
+
+// `transaction` is a getTransaction response with jsonParsed encoding
+function extractMemos(transaction: any): string {
+  const { instructions } = transaction.transaction.message;
+  let memos = "";
+  for (const instruction of instructions) {
+    if (instruction.program === "spl-memo") {
+      // The RPC parsed the instruction for us
+      memos += instruction.parsed + "; ";
+    } else if (
+      SUPPORTED_MEMO_PROGRAM_ADDRESSES.includes(instruction.programId) &&
+      instruction.data
+    ) {
+      // Not parsed by the RPC: decode the base58 instruction data as UTF-8
+      const bytes = getBase58Encoder().encode(instruction.data);
+      memos += getUtf8Decoder().decode(bytes) + "; ";
+    }
+  }
+  return memos;
+}
+
+async function getTransactionMemo(
+  signature: Signature
+): Promise<string | null> {
+  const tx = await rpc
+    .getTransaction(signature, {
+      maxSupportedTransactionVersion: 1,
+      encoding: "jsonParsed"
+    })
+    .send();
+  if (!tx) return null;
+  return extractMemos(tx);
+}
+```
+
+## 보호 조치
+
+피해야 할 몇 가지 실패 유형입니다. 체크아웃 튜토리얼의
+[백엔드에서 결제 확인하기](/developers/docs/payments/checkout/backend) 단계에서는 하나의 확인
+엔드포인트로 이 모든 사항을 구현하며, [go-live 단계](/developers/docs/payments/checkout/go-live)에서는
+실제 고객이 겪는 예외 상황을 다룹니다.
+
+- **프런트엔드를 신뢰하는 것.** 체크아웃 페이지에 "결제 완료"라고 표시되더라도
+  트랜잭션이 실제로 반영되었을까요? 항상 RPC를 조회해 서버 측에서 검증하세요.
+  프런트엔드의 확인 결과는 위조될 수 있습니다.
+
+- **"processed" 상태를 기준으로 처리하는 것.** Solana 트랜잭션은 processed →
+  confirmed → finalized의 세 단계를 거칩니다. "processed" 트랜잭션도 해당 블록이
+  건너뛰어지면 삭제될 수 있습니다. 결제가 `finalized` 상태가 된 후에만 주문을
+  이행하세요. 메인넷에서는 약 150밀리초가 걸리며, `confirmed`는 같은 블록을
+  보고하므로 `confirmed`를 확인하는 코드(체크아웃 튜토리얼에서처럼)도 똑같이
+  안전합니다. [정산 및 파이널리티](/developers/docs/defi/finality)를 참고하세요.
+
+- **민트를 무시하는 것.** 누구나 "USDC"라는 이름의 토큰을 만들 수 있습니다.
+  토큰 이름만 보지 말고, token account의 민트가 실제 스테이블코인의 민트 주소 및
+  토큰 프로그램과 일치하는지 검증하세요.
+
+- **중복 이행.** 웹훅이 호출되어 주문을 발송했습니다. 네트워크가 일시적으로
+  불안정해 웹훅이 다시 호출되면 두 번 발송하게 됩니다. 처리한 트랜잭션 서명을
+  저장해 두고, 이행하기 전에 확인하세요.
+
+- **금액만으로 대조하는 것.** 트랜잭션은 공개되어 있으므로, 내 주소로 정확한 금액이
+  결제된 것을 본 누구나 그 결제를 자신의 주문에 대한 것이라고 주장할 수 있습니다.
+  금액이 아니라 고유한 [레퍼런스](/developers/docs/tools/solana-pay/specification/version1-1#reference)(전송에 읽기 전용
+  계정으로 추가된 새 주소)로 각 결제를 주문과 대조하세요.

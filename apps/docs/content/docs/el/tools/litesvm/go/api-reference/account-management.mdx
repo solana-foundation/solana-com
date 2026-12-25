@@ -1,0 +1,225 @@
+---
+title: Διαχείριση λογαριασμών
+description: Μέθοδοι διαχείρισης λογαριασμών, υπολοίπων και rent στη Go
+anchorAliases:
+  account-methods: account-fields
+---
+
+Μέθοδοι για τη χρηματοδότηση, την ανάγνωση και την εγγραφή λογαριασμών.
+
+## Airdrop
+
+```go
+func (s *LiteSVM) Airdrop(pubkey solana.PublicKey, lamports uint64) error
+```
+
+Χρηματοδοτεί έναν λογαριασμό με lamports. Υλοποιείται ως πραγματική μεταφορά του System Program
+από το εσωτερικό faucet, επομένως ο παραλήπτης πρέπει να μπορεί να διατηρήσει το προκύπτον
+υπόλοιπο.
+
+```go
+priv, err := solana.NewRandomPrivateKey()
+if err != nil {
+    t.Fatal(err)
+}
+payer := priv.PublicKey()
+
+// Airdrop 5 SOL
+if err := svm.Airdrop(payer, 5_000_000_000); err != nil {
+    t.Fatal(err)
+}
+```
+
+## Balance
+
+```go
+func (s *LiteSVM) Balance(pubkey solana.PublicKey) (uint64, bool, error)
+```
+
+Επιστρέφει το υπόλοιπο SOL του λογαριασμού. Η δεύτερη τιμή είναι `false` όταν ο λογαριασμός
+δεν υπάρχει — κάτι διαφορετικό από την περίπτωση «ο λογαριασμός υπάρχει με μηδενικά lamports».
+
+```go
+lamports, ok, err := svm.Balance(payer)
+if err != nil {
+    t.Fatal(err)
+}
+if !ok {
+    t.Log("account does not exist")
+} else {
+    t.Logf("balance: %d lamports (%.3f SOL)", lamports, float64(lamports)/1e9)
+}
+```
+
+## GetAccount
+
+```go
+func (s *LiteSVM) GetAccount(pubkey solana.PublicKey) *solana.Account
+```
+
+Ανακτά ένα αντίγραφο του λογαριασμού ή `nil` αν ο λογαριασμός δεν υπάρχει.
+Το `*solana.Account` είναι μια απλή δομή (struct) από το
+[`gagliardetto/solana-go`](https://github.com/gagliardetto/solana-go), επομένως
+δεν χρειάζεται να κλείσει τίποτα, και η αλλαγή της επιστρεφόμενης τιμής δεν αλλάζει την
+κατάσταση του SVM μέχρι να την περάσετε στο `SetAccount`.
+
+```go
+acct := svm.GetAccount(payer)
+if acct == nil {
+    t.Fatal("account missing")
+}
+
+_ = acct.Lamports   // uint64
+_ = acct.Owner      // solana.PublicKey
+_ = acct.Executable // bool
+_ = acct.RentEpoch  // uint64
+_ = acct.Data       // []byte (copy)
+```
+
+### Πεδία λογαριασμού
+
+| Πεδίο        | Τύπος               | Περιγραφή                       |
+| ------------ | ------------------ | --------------------------------- |
+| `Lamports`   | `uint64`           | Υπόλοιπο SOL                       |
+| `Owner`      | `solana.PublicKey` | Πρόγραμμα-ιδιοκτήτης                    |
+| `Executable` | `bool`             | Εάν ο λογαριασμός είναι εκτελέσιμος |
+| `RentEpoch`  | `uint64`           | Rent epoch                        |
+| `Data`       | `[]byte`           | Αντίγραφο των δεδομένων του λογαριασμού          |
+
+## NewAccount
+
+```go
+func NewAccount(lamports uint64, data []byte, owner solana.PublicKey, executable bool, rentEpoch uint64) (*solana.Account, error)
+```
+
+Δημιουργεί ένα `*solana.Account` για να το περάσετε στο `SetAccount`. Το αποτέλεσμα σφάλματος είναι πάντα
+`nil`· ένα composite literal όπως το
+`&solana.Account{Lamports: rent, Data: payload, Owner: ownerProgramID}` κάνει την
+ίδια δουλειά.
+
+```go
+payload := []byte{1, 2, 3, 4}
+rent, err := svm.MinimumBalanceForRentExemption(len(payload))
+if err != nil {
+    t.Fatal(err)
+}
+
+acct, err := litesvm.NewAccount(rent, payload, ownerProgramID, false, 0)
+if err != nil {
+    t.Fatal(err)
+}
+t.Logf("account: %d lamports, owner %s", acct.Lamports, acct.Owner)
+```
+
+## SetAccount
+
+```go
+func (s *LiteSVM) SetAccount(pubkey solana.PublicKey, acct *solana.Account) error
+```
+
+Αποθηκεύει ένα αντίγραφο του `acct` στο `pubkey`, αντικαθιστώντας οποιονδήποτε υπάρχοντα λογαριασμό. Το SVM διατηρεί
+το δικό του αντίγραφο των δεδομένων. Η εγγραφή σε διεύθυνση sysvar ανανεώνει το συγκεκριμένο sysvar, και ένας
+λογαριασμός με μηδενικά lamports διαγράφεται αντί να αποθηκευτεί.
+
+```go
+if err := svm.SetAccount(targetAddr, acct); err != nil {
+    t.Fatal(err)
+}
+```
+
+<Info>
+  Το `SetAccount` είναι σημαντικά ταχύτερο από την εκτέλεση συναλλαγών όταν απλώς χρειάζεται
+  να αρχικοποιήσετε πολλούς λογαριασμούς για ένα τεστ. Βεβαιωθείτε ότι η τιμή των lamports είναι
+  τουλάχιστον το ελάχιστο rent-exempt για το μέγεθος των δεδομένων.
+</Info>
+
+## MinimumBalanceForRentExemption
+
+```go
+func (s *LiteSVM) MinimumBalanceForRentExemption(dataLen int) (uint64, error)
+```
+
+Υπολογίζει τα lamports που απαιτούνται ώστε ένας λογαριασμός με δεδομένο μήκος δεδομένων να είναι
+rent-exempt.
+
+```go
+for _, size := range []int{0, 100, 1024} {
+    min, err := svm.MinimumBalanceForRentExemption(size)
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("%4d bytes -> %d lamports", size, min)
+}
+```
+
+## Διαχείριση προγραμμάτων
+
+### AddProgram
+
+```go
+func (s *LiteSVM) AddProgram(programID solana.PublicKey, programBytes []byte) error
+```
+
+Φορτώνει ένα πρόγραμμα SBF από bytes στη μνήμη.
+
+```go
+bytes, err := os.ReadFile("./target/deploy/my_program.so")
+if err != nil {
+    t.Fatal(err)
+}
+if err := svm.AddProgram(programID, bytes); err != nil {
+    t.Fatal(err)
+}
+```
+
+### AddProgramFromFile
+
+```go
+func (s *LiteSVM) AddProgramFromFile(programID solana.PublicKey, path string) error
+```
+
+Φορτώνει ένα πρόγραμμα SBF από τη διαδρομή ενός αρχείου `.so`.
+
+```go
+if err := svm.AddProgramFromFile(programID, "./target/deploy/my_program.so"); err != nil {
+    t.Fatal(err)
+}
+```
+
+### AddProgramWithLoader
+
+```go
+func (s *LiteSVM) AddProgramWithLoader(programID solana.PublicKey, programBytes []byte, loader solana.PublicKey) error
+```
+
+Φορτώνει ένα πρόγραμμα SBF με συγκεκριμένο loader. Χρήσιμο όταν γίνονται δοκιμές με
+μη προεπιλεγμένη έκδοση του BPF loader.
+
+## Μαζική ρύθμιση λογαριασμών
+
+Για τεστ που χρειάζονται πολλούς προκαθορισμένους λογαριασμούς, εκτελέστε βρόχο πάνω στο `SetAccount`:
+
+```go
+const N = 10
+for i := 0; i < N; i++ {
+    pk := solana.NewWallet().PublicKey()
+    data := []byte{byte(i)}
+    rent, err := svm.MinimumBalanceForRentExemption(len(data))
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    acct, err := litesvm.NewAccount(rent, data, owner, false, 0)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if err := svm.SetAccount(pk, acct); err != nil {
+        t.Fatal(err)
+    }
+}
+```
+
+<Info>
+  Το `SetAccount` αντιγράφει τα δεδομένα του λογαριασμού, οπότε μπορείτε να επαναχρησιμοποιήσετε ή να τροποποιήσετε το `acct` μετά
+  την κλήση χωρίς να επηρεάσετε το SVM.
+</Info>

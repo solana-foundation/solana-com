@@ -27,7 +27,7 @@ const VideoCard = ({
     <div className="font-brand mb-8 pb-4 border-b border-[rgba(255,255,255,0.3)] last:border-b-0 max-md:!border-none card-container">
       <div>
         {showThumbnail && (
-          <div className="aspect-video hover:scale-[1.02] hover:transition-transform hover:duration-100 hover:ease-[ease]">
+          <div className="aspect-video hover:scale-[1.02] hover:transition-transform hover:duration-100 hover:[transition-timing-function:ease]">
             <Link
               to={`https://www.youtube.com/watch?v=${video.contentDetails.videoId}`}
             >

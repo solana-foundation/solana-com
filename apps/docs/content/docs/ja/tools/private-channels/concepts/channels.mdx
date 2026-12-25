@@ -1,0 +1,184 @@
+---
+title: チャネルのライフサイクル
+description:
+  プライベート決済チャネルの仕組み、参加者、利用すべき場面
+---
+
+<Info>
+  このページでは、devnet にデプロイされたプログラムのソースである solana-private-channels
+  commit `c9e2240` における Sparse Merkle Tree 設計について説明します（[インストール](/developers/docs/tools/private-channels/quickstart/installation)を参照）。
+  commit `46a8e24`（2026-09-09）以降、上流の `main` では代わりにオンチェーンの
+  出金ビットマップを使用しており、`main` から生成されたクライアントには
+  SMT パラメーターや `ResetSmtRoot` は含まれていません。
+</Info>
+
+## プライベートチャネルとは？
+
+プライベートチャネルは、Solana にアンカーされたオフチェーン決済ネットワークです。ユーザーは
+SPL トークンをオンチェーンのエスクロープログラムに預け入れ、その後ゲートウェイを介して
+高速かつ転送ごとのコストなしでオフチェーン取引を行います。Solana Mainnet への決済は
+Sparse Merkle Tree 証明によって行われ、資金が常に償還可能であり、二重支払いが不可能であることを保証します。
+
+Solana ネイティブの決済フローとは異なり、チャネル内の転送はユーザーが出金するまで
+オンチェーンに現れません。チャネルネットワークは独自のトランザクション
+パイプライン（dedup -> sig verify -> sequencer -> executor -> settler）を実行し、
+Solana のブロック時間とは独立してトランザクションを処理します。
+
+## 参加者
+
+### インスタンス管理者
+
+管理者は `CreateInstance` によって `Instance` PDA をデプロイし、受け入れられる SPL
+トークンミントを制御します（`AllowMint` / `BlockMint`）。管理者は
+`AddOperator` / `RemoveOperator` によってオペレーターをプロビジョニングおよび取り消しでき、
+`SetNewAdmin` によって管理者権限を移譲できます。インスタンスごとに管理者は 1 人です。管理者権限の移譲は
+単一ステップで不可逆です。現在の管理者は、新しい管理者の協力なしにその役割を取り戻すことはできません。
+
+### オペレーター
+
+オペレーターは管理者によってプロビジョニングされます。オペレーターは `Operator` PDA を保持し、
+`ReleaseFunds`（Mainnet への出金を決済するため）および `ResetSmtRoot`（Sparse Merkle Tree をローテーションするため）を
+呼び出すことが許可された唯一のアカウントです。オペレーターはゲートウェイ内のすべての所有権チェックをバイパスし、
+`getBlock`、`getTransaction`、`simulateTransaction` を含むすべての JSON-RPC メソッドにアクセスできます。JWT ロール：
+`"operator"`。オペレーターはデータベースで直接プロビジョニングする必要があります。
+セルフサービスによる権限昇格はありません。デプロイと
+設定の詳細については、[オペレーターガイド](/developers/docs/tools/private-channels/operators)を参照してください。
+
+### ユーザー
+
+ユーザーは Auth Service を通じて自己登録します。JWT ロール：`"user"`。ユーザーは
+Escrow Program 上で `Deposit` を直接呼び出し、Withdraw Program 上のチャネル側 `WithdrawFunds` instruction を介して
+出金を開始できます。ゲートウェイアクセスは、自身の検証済みウォレットに制限されます。
+`getBlock`、`getTransaction`、`simulateTransaction` を呼び出すことはできません。
+
+## チャネルのライフサイクル
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant Alice
+    participant Mainnet as Solana Mainnet
+    participant Channel as Private Channel Network
+
+    Note over Admin,Channel: SETUP (one time)
+    Admin->>Mainnet: CreateInstance
+    Admin->>Mainnet: AllowMint
+    Admin->>Mainnet: AddOperator
+
+    Note over Alice,Channel: DEPOSIT
+    Alice->>Mainnet: Deposit (tokens to escrow ATA)
+    Note over Channel: Indexer detects deposit event,<br/>credits Alice's channel balance
+
+    Note over Alice,Channel: OFFCHAIN TRANSFERS
+    Alice->>Channel: SPL token transfer (via gateway)
+    Channel-->>Alice: Confirmed (~100 ms, no Mainnet fee)
+
+    Note over Alice,Mainnet: WITHDRAWAL
+    Alice->>Channel: WithdrawFunds (burns channel balance)
+    Note over Channel: Indexer detects burn (~1 s),<br/>operator submits ReleaseFunds
+    Channel->>Mainnet: ReleaseFunds (with SMT exclusion proof)
+    Mainnet-->>Alice: Tokens released to Mainnet wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="769e8bf99c19">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-light.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/769e8bf99c19.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-sm-light.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-sm.svg" alt="Channel Lifecycle diagram" />
+</div>
+
+1. **インスタンス作成** - 管理者が `CreateInstance` を呼び出し、`Instance`
+   PDA を作成して許可されたミントを設定します。
+2. **預け入れ** - ユーザーは `Deposit`
+   instruction を介して SPL トークンをエスクローに預け入れます。トークンはインスタンスの associated token account に移動します。
+3. **オフチェーン転送** - ユーザーはゲートウェイを通じて転送を送信します。転送は
+   Mainnet に触れることなく、チャネルネットワーク上で順序付けられ実行されます。
+4. **出金開始** - ユーザーは Withdraw
+   Program（チャネル側）で `WithdrawFunds` を呼び出し、自身の残高をバーンして出金を通知します。
+5. **Mainnet 決済** - オペレーターが有効な SMT 除外証明を提供し、
+   Escrow Program（Mainnet）で `ReleaseFunds` を呼び出して、トークンをユーザーのウォレットに解放します。
+6. **ツリーローテーション** - SMT が容量（65,536 リーフ）に近づくと、
+   オペレーターは `ResetSmtRoot` を呼び出してツリーをローテーションし、新しい epoch を開始します。
+
+### 転送
+
+```mermaid
+sequenceDiagram
+    participant Alice
+    participant Bob
+    participant GW as Gateway
+    participant Pipeline as Write Node Pipeline
+    participant DB as Channel State
+
+    Alice->>GW: SPL token transfer to Bob
+    GW->>Pipeline: Route to write node
+
+    Note over Pipeline: 1. Dedup - reject duplicates and replays<br/>2. SigVerify - validate signatures<br/>3. Sequencer - order into conflict-free batch<br/>4. Executor - apply to offchain account state<br/>5. Settler - commit to database, update blockhash
+
+    Pipeline->>DB: Commit updated balances
+    GW-->>Alice: Confirmed (offchain, not recorded on Mainnet)
+    Note over Bob: Balance updated in channel state
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9be46cc54c85">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-light.svg" alt="Transfer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9be46cc54c85.svg" alt="Transfer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-sm-light.svg" alt="Transfer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-sm.svg" alt="Transfer diagram" />
+</div>
+
+### 出金
+
+```mermaid
+sequenceDiagram
+    participant Bob
+    participant Channel as Private Channel Network
+    participant Indexer as indexer-private-channel
+    participant Operator as operator-private-channel
+    participant Mainnet as Solana Mainnet
+
+    Bob->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>Bob: Burn confirmed offchain
+
+    Note over Indexer: Polls gateway every 1 s
+    Indexer->>Channel: Detect burn event
+    Indexer->>Indexer: Write pending withdrawal to database
+
+    Operator->>Indexer: Pick up pending record
+    Operator->>Mainnet: ReleaseFunds (SMT exclusion proof)
+    Mainnet-->>Bob: Tokens transferred to Mainnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="fbdcc12b1f66">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-light.svg" alt="Withdrawal diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66.svg" alt="Withdrawal diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-sm-light.svg" alt="Withdrawal diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-sm.svg" alt="Withdrawal diagram" />
+</div>
+
+## プライベートチャネルを使うべき場面
+
+アプリケーションに次が必要な場合は、プライベートチャネルを使用します。
+
+- **オフチェーンスループット** - 転送量が Solana TPS を飽和させる可能性がある、または
+  1 秒未満の確認が必要な場合
+- **プライバシー** - 取引相手のアイデンティティや転送金額を
+  オンチェーンに表示してはならない場合
+- **転送ごとの手数料ゼロ** - トランザクションごとの SOL
+  コストが高すぎる状況で頻繁に転送する場合
+
+代わりにネイティブ SPL 転送を使用するのは、次の場合です。
+
+- **オンチェーンのコンポーザビリティ** が必要な場合（DeFi、スワップ、レンディング。他のプログラムが
+  その転送を観測したり、それに基づいて動作したりできる必要がある場合）
+- **単一転送での決済** で十分であり、プライバシーが問題にならない場合
+- **ゲートウェイインフラストラクチャがない**、または運用上実現可能でない場合

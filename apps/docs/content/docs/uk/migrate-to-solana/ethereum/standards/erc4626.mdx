@@ -1,0 +1,262 @@
+---
+title: "ERC4626 на Solana: токенізовані сховища"
+sidebarTitle: "ERC4626: токенізовані сховища"
+description: "Створіть сховище у стилі ERC4626 на Solana з програмою, token account під контролем PDA та мінтом часток. Охоплює відповідність функцій, математику часток і типові пастки."
+type: guide
+---
+
+ERC4626 стандартизує сховища: ви вносите актив, отримуєте частки та викупляєте частки
+на пропорційну суму активу. У Solana стандарту для сховищ немає. Ту саму модель
+ви будуєте з програми, token account, яким керує програма, та мінту часток.
+Цей посібник показує складові та математику.
+
+## Що визначає ERC4626 [#what-erc4626-defines]
+
+Сховище ERC4626 — це контракт ERC20, що утримує один базовий токен.
+Вкладники отримують токени часток, а співвідношення загальних активів до загальної кількості часток
+визначає ціну частки. Стандарт фіксує інтерфейс, тож агрегатори та
+фронтенди інтегрують будь-яке сховище однаково, яка б стратегія за ним не працювала.
+
+Життєвий цикл має чотири точки входу: `deposit` і `mint` переміщують активи всередину, а
+`withdraw` і `redeem` — назовні. Функції перегляду, як-от `convertToShares`
+і `previewDeposit`, дають клієнтам змогу обчислити суми до надсилання транзакції.
+
+## Акаунти за сховищем Solana [#vault-accounts]
+
+Контракт ERC4626 — це водночас сховище, зберігач і токен часток. У
+Solana це окремі акаунти, якими керує одна програма через
+[PDA](/developers/docs/core/pda):
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">Одна програма сховища може обслуговувати багато сховищ. Кожне сховище — це набір акаунтів.</p>
+
+| Складова | Акаунт | Призначення |
+| --- | --- | --- |
+| Базовий актив | Наявний мінт | Токен, який приймає сховище, наприклад USDC |
+| Частки | Новий мінт із PDA як mint authority | Відстежує пропорційну частку власності на сховище |
+| Зберігання | token account, яким володіє PDA | Утримує внесені активи |
+| Стан сховища | Невеликий акаунт даних | Зберігає мінт часток, загальні активи, bump PDA та налаштування |
+| Повноваження | PDA, виведений з адреси стану сховища | Підписує виведення зі сховища та емісію часток |
+
+## Функції ERC4626 у Solana [#function-map]
+
+Функції, що змінюють стан, стають інструкціями вашої програми. Функції перегляду
+стають читанням акаунтів на клієнті.
+
+| ERC4626 | Solana | Як відповідає |
+| --- | --- | --- |
+| `asset()` | Адреса базового мінту | Прочитайте її з token account сховища або зі стану сховища. |
+| `totalAssets()` | Поле стану сховища | Прочитайте суму, яку програма відстежує у стані сховища. Фактичний баланс токенів може змінити будь-хто, хто надішле токени до сховища. |
+| `totalSupply()` | Пропозиція мінту часток | Прочитайте `supply` з мінту часток. |
+| `deposit()`, `mint()` | Інструкція внесення | Переведіть активи до сховища та емітуйте частки вкладнику. Варіант `mint` із точною кількістю часток округлює активи вгору. |
+| `withdraw()`, `redeem()` | Інструкція викупу | Спаліть частки власника та переведіть активи назовні; підписує PDA. Варіант `withdraw` із точною сумою активів округлює частки вгору. |
+| `convertTo*`, `preview*` | Математика на клієнті або симуляція | Обчисліть за двома балансами або симулюйте транзакцію, щоб побачити точні зміни балансів до підписання. |
+| Перекази токенів часток | Перекази через Token Program | Частки — це звичайний токен. Гаманці та інші програми обробляють їх як будь-який мінт. |
+| Викуп за іншого власника | Делегат на акаунті часток | Власник часток схвалює делегата, який потім підписує викуп. |
+
+## Внесення та викуп [#deposit-and-redeem]
+
+Внесення — це одна інструкція, що виконує два Cross Program Invocation (CPI) до
+Token Program. Перший вкладник отримує частки один до одного. Наступні
+вкладники отримують `assets × share supply ÷ total assets`. Приклад обчислює
+за сумою, яку сховище відстежує у своєму стані, тому токени, надіслані прямо до
+сховища, не можуть змінити ціну частки.
+
+<Steps>
+<Step title="Користувач викликає deposit">
+
+Транзакція перелічує token account користувача, token account сховища,
+мінт часток і стан сховища.
+
+</Step>
+<Step title="Обчислення часток">
+
+Програма зчитує пропозицію часток і відстежувані загальні активи, а потім обчислює
+кількість часток для емісії.
+
+</Step>
+<Step title="Переказ активів усередину">
+
+CPI переміщує активи від користувача до сховища. Це авторизує
+підпис користувача.
+
+</Step>
+<Step title="Емісія часток">
+
+CPI емітує частки користувачу. PDA підписує як mint authority, а програма
+додає внесок до відстежуваної суми.
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+Викуп іде у зворотному напрямку. Власник отримує `shares × total
+assets ÷ share supply`.
+
+<Steps>
+<Step title="Користувач викликає redeem">
+
+Транзакція перелічує ті самі акаунти, що й при внесенні.
+
+</Step>
+<Step title="Обчислення активів">
+
+Програма обчислює активи, що належать за частки.
+
+</Step>
+<Step title="Спалення часток">
+
+CPI спалює частки з акаунта часток користувача.
+
+</Step>
+<Step title="Переказ активів назовні">
+
+CPI переміщує активи користувачу. PDA підписує за token account сховища.
+
+</Step>
+</Steps>
+
+## Відмінності в дизайні [#design-differences]
+
+<Columns cols={2}>
+<Card title="Сховище ERC4626">
+
+- Один контракт є і сховищем, і токеном часток.
+- Багато сховищ додають до deposit і redeem захист `nonReentrant`.
+- Функції перегляду контракту повертають попередні розрахунки.
+- Кожне сховище — це нове розгортання контракту.
+
+</Card>
+<Card title="Сховище Solana">
+
+- Токен часток — це окремий мінт, яким керує PDA сховища.
+- Середовище виконання блокує повторний вхід (reentrancy) з Token Program назад у вашу програму.
+- Усі акаунти вказано наперед, тож гаманці симулюють транзакцію та показують
+  зміни балансів.
+- Одна програма може створити будь-яку кількість сховищ як нові акаунти.
+
+</Card>
+</Columns>
+
+## Пастки, які варто перевірити [#pitfalls]
+
+Помилки в сховищах — це зазвичай помилки математики або валідації акаунтів. Перевірте кожен пункт
+перед розгортанням.
+
+- Обчислюйте частки до переказу токенів. Дані акаунта, які ви завантажили раніше,
+  не оновлюються після CPI, якщо не завантажити їх повторно.
+- Округлюйте на користь сховища: частки вниз при внесенні, а активи вниз при
+  викупі. Варіанти з точним результатом округлюють навпаки: частки вгору при withdraw
+  і активи вгору при mint.
+- Відстежуйте загальні активи у стані сховища, як у прикладі. Сховище, що читає
+  фактичний баланс токенів, дозволяє зловмиснику «пожертвувати» токени порожньому сховищу
+  і завищити ціну частки.
+- Виконуйте математику в `u128` з перевіреними операціями, повертайте помилку при переповненні або
+  діленні на нуль і відхиляйте внески, які емітували б нуль часток.
+- Перевіряйте, що token account сховища, мінт часток і seeds PDA відповідають
+  стану сховища. Акаунти, які передають, обирає викликач.
+- Виводьте PDA повноважень сховища з адреси стану сховища. Єдиний PDA,
+  спільний для всіх сховищ, мав би повноваження над усіма ними.
+- Якщо базовий мінт використовує Token Extensions із комісіями за переказ, сховище
+  отримує менше, ніж надіслано. Перезавантажте token account сховища після
+  переказу та зарахуйте різницю.
+
+## Наступні кроки [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 на Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Огляньте мінти, token accounts і делегатів.
+
+</Card>
+<Card title="CPI для токенів" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+Переказ, емісія та спалення з вашої власної програми.
+
+</Card>
+<Card title="Чек-лист безпеки" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+Перевірте валідацію акаунтів і CPI перед розгортанням.
+
+</Card>
+</Columns>

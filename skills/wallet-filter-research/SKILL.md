@@ -136,6 +136,41 @@ Review every wallet field during the current research pass: `name`, `aliases`,
 supported; focus deeper verification on changed, uncertain, or high-impact
 claims.
 
+### Fresh evidence and coverage
+
+A previous audit is a research queue and historical context, not evidence that
+its conclusions are still current. Revisit its unresolved field gaps during a
+full refresh. A successful homepage fetch, keyword match, or copied registry
+snapshot does not establish that its fields were checked.
+
+For every wallet in a full refresh:
+
+- Open the current product and relevant documentation pages. Follow the live
+  download/install links, including links rendered as icons without text, and
+  inspect the destination listings. Compare all local platform keys with those
+  distribution surfaces; look for newly released platforms as well as retired
+  ones. A recent audit does not waive this check.
+- For app and extension listings, record the product ID, publisher, official
+  site relationship, availability, and release/update evidence. Do not infer a
+  desktop product from an iPhone app's automatic Mac compatibility, or hardware
+  signing from a companion app that only monitors balances.
+- Review current feature documentation and release notes for changes beyond the
+  existing tags. Follow promising leads to the actual user flow and apply the
+  capability-attribution gate before publishing a new tag.
+- Record field-level outcomes as `verified_current`, `corrected`,
+  `carried_forward`, or `unresolved`, with decisive URLs and the date checked.
+  Identify which claims a source supports; a list of URLs for the whole record
+  is insufficient for a changed or non-obvious claim. Explain any carried value
+  and its evidence gap rather than counting it as freshly verified.
+
+When sources conflict, record both claims and inspect the live surfaces. Search
+snippets and cached pages can disagree with today's page. Documentation saying
+an app is unreleased does not outweigh a currently available store listing
+linked from the official product site. Conversely, an indexed card page that now
+returns 404 does not establish a currently available card. Resolve the specific
+claim using current, product-matched evidence, or mark it unresolved and omit
+the unsupported filter. Fetch status alone is not a capability verdict.
+
 ### Evidence standards
 
 - Prefer explicit support statements over inference, especially for non-obvious
@@ -419,6 +454,19 @@ workspace command is unavailable, report it and use the closest targeted
 equivalent.
 
 ## Reporting
+
+Before reporting a full refresh complete, reconcile the baseline queue against
+the evidence matrix: every wallet needs current field coverage, a reviewed
+distribution surface (or an explicit access/availability gap), a dated security
+check, and a publishing decision. Include the discovery disposition for every
+researched candidate. Review the final registry against these decisions,
+including newly found platforms and rejected feature claims.
+
+Report verification coverage separately from the number of records processed. Do
+not call a homepage sweep, unchanged snapshots, or unresolved carry-forwards an
+end-to-end re-verification. If access or conflicting evidence prevents a
+decision, identify the affected fields and retain their older `lastVerified`; do
+not hide the gap behind a batch-wide freshness date.
 
 Summarize:
 

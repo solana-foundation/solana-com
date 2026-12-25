@@ -46,6 +46,11 @@ type TimeSeriesChartProps = {
   showEndLabels?: boolean;
   timeGranularity?: TimeGranularity;
   valueLabel: string;
+  /** Override the x-axis tick label. Receives the Date used for the tick position. */
+  xTickFormat?: (value: Date) => string;
+  /** Override the tooltip header date label. Receives the Date used for the hovered position. */
+  tooltipDateFormat?: (value: Date) => string;
+  zoomOutYAxis?: boolean;
 };
 
 type TooltipValue = {
@@ -77,6 +82,7 @@ const yAxisTickCount = 4;
 const percentDomainMin = 0;
 const percentDomainMax = 100;
 const percentMinimumDomainSpan = 1;
+const zoomOutRatio = 0.1;
 
 export function TimeSeriesChart({
   ariaLabel,
@@ -87,6 +93,9 @@ export function TimeSeriesChart({
   scaleType = "linear",
   showEndLabels = false,
   timeGranularity = "day",
+  xTickFormat,
+  tooltipDateFormat,
+  zoomOutYAxis = false,
 }: TimeSeriesChartProps) {
   const locale = useLocale();
   const t = useTranslations("dataDashboard");
@@ -128,6 +137,9 @@ export function TimeSeriesChart({
                 timeGranularity={timeGranularity}
                 valueLabel={valueLabel}
                 width={width}
+                xTickFormat={xTickFormat}
+                tooltipDateFormat={tooltipDateFormat}
+                zoomOutYAxis={zoomOutYAxis}
               />
             )}
           </ParentSize>
@@ -240,6 +252,9 @@ function ChartSvg({
   timeGranularity,
   valueLabel,
   width,
+  xTickFormat,
+  tooltipDateFormat,
+  zoomOutYAxis,
 }: {
   ariaLabel?: string;
   height: number;
@@ -252,6 +267,9 @@ function ChartSvg({
   timeGranularity: TimeGranularity;
   valueLabel: string;
   width: number;
+  xTickFormat?: (value: Date) => string;
+  tooltipDateFormat?: (value: Date) => string;
+  zoomOutYAxis: boolean;
 }) {
   const t = useTranslations("dataDashboard");
   const {
@@ -285,7 +303,9 @@ function ChartSvg({
   const yDomain =
     scaleType === "log"
       ? getLogValueDomain(definedPoints)
-      : getValueDomain(definedPoints, valueLabel);
+      : zoomOutYAxis
+        ? getZoomedOutValueDomain(definedPoints, valueLabel)
+        : getValueDomain(definedPoints, valueLabel);
   const xScale = scaleTime<number>({
     domain: xDomain,
     range: [0, innerWidth],
@@ -359,7 +379,14 @@ function ChartSvg({
             numTicks={Math.max(2, Math.floor(innerWidth / 140))}
             scale={xScale}
             tickFormat={(value) =>
-              formatDateTick(value as Date, locale, timeGranularity, xDomain)
+              xTickFormat
+                ? xTickFormat(value as Date)
+                : formatDateTick(
+                    value as Date,
+                    locale,
+                    timeGranularity,
+                    xDomain,
+                  )
             }
             tickLabelProps={() => ({
               fill: "var(--chart-muted)",
@@ -542,7 +569,9 @@ function ChartSvg({
           top={tooltipTop}
         >
           <div className="font-brand-mono text-[11px] font-bold uppercase tracking-normal text-nd-mid-em-text">
-            {formatTooltipDate(tooltipData.date, locale, timeGranularity, t)}
+            {tooltipDateFormat
+              ? tooltipDateFormat(tooltipData.date)
+              : formatTooltipDate(tooltipData.date, locale, timeGranularity, t)}
           </div>
           <div className="mt-2 grid gap-1.5">
             {tooltipData.values.map((item) => (
@@ -821,6 +850,51 @@ export function getValueDomain(
   return [
     minValue >= 0 ? Math.max(0, minValue - padding) : minValue - padding,
     maxValue + padding,
+  ];
+}
+
+/**
+ * Extends the domain to 10% below the min and 10% above the max, rounded
+ * outward to whole display units: 11B-15B becomes 9B-17B. Bounds below 10
+ * display units keep one decimal (1.2B-1.3B becomes 1B-1.5B), since whole units
+ * would flatten the lines.
+ */
+export function getZoomedOutValueDomain(
+  points: SeriesPoint[],
+  valueLabel?: string,
+): [number, number] {
+  const values = points
+    .map((point) => point.value)
+    .filter((value) => Number.isFinite(value));
+
+  if (values.length === 0) {
+    return [0, 1];
+  }
+
+  const minValue = Math.min(...values);
+  const maxValue = Math.max(...values);
+  const paddedMin = minValue - Math.abs(minValue) * zoomOutRatio;
+  const paddedMax = maxValue + Math.abs(maxValue) * zoomOutRatio;
+
+  if (valueLabel === "Percent") {
+    return roundPercentDomainToWholeNumbers([paddedMin, paddedMax]);
+  }
+
+  const largestBound = Math.max(Math.abs(paddedMin), Math.abs(paddedMax));
+
+  if (largestBound === 0) {
+    return [0, 1];
+  }
+
+  const power = Math.floor(Math.log10(largestBound));
+  const displayUnitPower = Math.floor(power / 3) * 3;
+  const step = 10 ** Math.min(displayUnitPower, power - 1);
+  // Drops float noise, so 10 * 1.1 = 11.000000000000002 doesn't round up to 12.
+  const toSteps = (value: number) => Number((value / step).toPrecision(12));
+
+  return [
+    Math.floor(toSteps(paddedMin)) * step,
+    Math.ceil(toSteps(paddedMax)) * step,
   ];
 }
 
@@ -1117,12 +1191,20 @@ export function formatValue(value: number, valueLabel: string, locale = "en") {
     return formatMillisecondsNumber(value, locale);
   }
 
+  if (valueLabel === "Rate") {
+    return formatRatePercent(value, locale);
+  }
+
   return formatCompactNumber(value, locale);
 }
 
 function formatAxisValue(value: number, valueLabel: string, locale: string) {
   if (valueLabel === "Percent") {
     return formatWholePercentNumber(value, locale);
+  }
+
+  if (valueLabel === "Rate") {
+    return formatRatePercent(value, locale);
   }
 
   return formatCompactNumber(value, locale);
@@ -1134,7 +1216,23 @@ function formatWholePercentNumber(value: number, locale: string) {
   }).format(clamp(Math.round(value), percentDomainMin, percentDomainMax))}%`;
 }
 
+// Fractional percentages (0-100) where small values matter, such as miss rates.
+function formatRatePercent(value: number, locale: string) {
+  const format = (amount: number, digits: number) =>
+    `${new Intl.NumberFormat(locale, { maximumFractionDigits: digits }).format(amount)}%`;
+  if (value > 0 && value < 0.001) return `<${format(0.001, 3)}`;
+  return format(value, value >= 10 ? 1 : value >= 1 ? 2 : 3);
+}
+
 function formatCompactNumber(value: number, locale: string) {
+  // Sub-cent values (e.g. median fees in USD) would round to 0 with fixed
+  // fraction digits, so show them with significant digits instead.
+  if (value !== 0 && Math.abs(value) < 0.01) {
+    return new Intl.NumberFormat(locale, {
+      maximumSignificantDigits: 3,
+    }).format(value);
+  }
+
   return new Intl.NumberFormat(locale, {
     maximumFractionDigits: value >= 10 ? 1 : 2,
     notation: "compact",
@@ -1143,7 +1241,7 @@ function formatCompactNumber(value: number, locale: string) {
 
 function formatMillisecondsNumber(value: number, locale: string) {
   return new Intl.NumberFormat(locale, {
-    maximumFractionDigits: 1,
+    maximumFractionDigits: value > 0 && value < 1 ? 3 : 1,
     minimumFractionDigits: 1,
   }).format(value);
 }

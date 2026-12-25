@@ -1,0 +1,252 @@
+---
+title: Kit-asiakasohjelma
+description:
+  Rakenna Solana-asiakasohjelma Kit-lisäosista RPC-yhteyttä, allekirjoitusta ja transaktioiden lähettämistä varten.
+---
+
+`@solana/kit` sisältää funktion `createClient`, pienen isäntäolion, jota laajennat
+lisäosilla. Jokainen lisäosa tuo mukanaan uuden ominaisuuden — RPC-yhteyden,
+allekirjoittajan, transaktioiden suunnittelun — ja koostettu asiakasohjelma
+toimii niin skripteissä, palvelinreiteissä kuin käyttöliittymissäkin.
+
+<Info>
+  Rakennatko React-sovellusta? [React-opas](/developers/docs/frontend/react-hooks) kääntää tämän
+  saman asiakasohjelman `@solana/react`-kirjaston avulla niin, että komponentit lukevat lompakon tilaa ja RPC-dataa
+  hookien kautta. Aloita sieltä ja palaa tänne, kun tarvitset tarkempaa hallintaa.
+</Info>
+
+## Asennus
+
+```bash Terminal
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/system
+```
+
+Käytä mitä tahansa paketinhallintaa. Kit on versio 7+ ja `@solana/kit-plugin-*`-paketit ovat
+versiota 0.13+. `@solana-program/system` tarjoaa siirtokäskyn kohdassa
+[Lähetä transaktio](#send-a-transaction).
+
+<Security title="Lock your dependency versions">
+  - Commitoi lukitustiedosto ja asenna CI:ssä ja julkaisun yhteydessä komennolla `npm ci` tai
+    `pnpm install --frozen-lockfile`.
+  - Tarkista lukitustiedoston muutokset pull requesteissa kuten mikä tahansa muu koodimuutos.
+  - Viivästytä uusien julkaisujen käyttöönottoa muutamalla päivällä paketinhallintasi
+    julkaisuiän asetuksella, kuten pnpm:n `minimumReleaseAge`.
+  - Ota käyttöön Dependabot tai GitHubin tietoturvahälytykset ja päivitä, kun suositus
+    koskee käyttämääsi pakettia.
+  - Kopioi pakettien nimet näistä ohjeista. Kit ja sen lisäosat julkaistaan
+    nimiavaruudessa `@solana` ja ohjelma-asiakkaat nimiavaruudessa `@solana-program`.
+  - Salli riippuvuuksien asennusskriptit vain niille paketeille, jotka niitä tarvitsevat.
+</Security>
+
+## Luo asiakasohjelma
+
+Koosta lisäosat komennolla `.use(...)`. Aseta ensin allekirjoittaja ja sitten RPC-yhteys.
+`solanaDevnetRpc()` lisää `client.rpc`-olion, tilaukset, transaktioiden
+suunnittelijan ja suorittajan sekä apufunktion `client.sendTransaction`, joten sovelluksen
+ei juuri koskaan tarvitse kytkeä näitä osia itse.
+
+```ts
+import { createClient, generateKeyPairSigner } from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+
+const payer = await generateKeyPairSigner();
+
+const client = createClient().use(signer(payer)).use(solanaDevnetRpc());
+
+const slot = await client.rpc.getSlot().send();
+console.log("current slot", slot);
+```
+
+`signer`-lisäosa asettaa sekä kulujen maksajan että sovelluksen identiteetin. RPC-paketti
+vaatii, että maksaja on asetettu ensin, minkä vuoksi järjestyksellä on väliä.
+
+### Allekirjoittajan variantit
+
+`@solana/kit-plugin-signer` tarjoaa kolme roolia, jotta asiakasohjelmalle annetaan vain
+tarvittavat oikeudet:
+
+- `signer(x)` — asettaa sekä `client.payer`- että `client.identity`-arvon.
+- `payer(x)` — vain kulujen maksaja.
+- `identity(x)` — vain sovelluksen valtuutettu.
+
+Jokaisesta on variantit `*FromFile(path)` (Node), `generated*()`, `generated*WithSol(amount)`
+ja `airdrop*()` testejä ja skriptejä varten. Variantit `*WithSol` ja `airdrop*`
+kutsuvat `client.airdrop`-funktiota, joten käytä niitä paikallisen validator-solmun kanssa.
+
+## Lähetä transaktio
+
+Rakenna käskyt luodulla ohjelma-asiakkaalla ja anna ne sitten funktiolle
+`client.sendTransaction`. Suunnittelija selvittää blockhashin, arvioi laskennan,
+allekirjoittaa asiakasohjelman maksajalla ja lähettää transaktion.
+
+Kohdassa [Luo asiakasohjelma](#create-a-client) luotu maksaja on uusi keypair, jolla ei ole SOL-tokeneita,
+joten se ei vielä voi maksaa kulua eikä siirtoa. `client.airdrop` kutsuu
+verkon RPC-faucetia, jota julkinen devnet ei enää tarjoa, joten rahoita maksaja
+paikallisessa validator-solmussa tai lataa itse rahoittamasi devnet-keypair:
+
+<Tabs>
+<Tab title="Local validator">
+
+Käynnistä paikallinen validator-solmu komennolla `surfpool start` (asenna
+[Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)) tai
+`solana-test-validator`. Tämä versio korvaa `solanaDevnetRpc()`-kutsun
+kutsulla `solanaLocalRpc()` ja airdroppaa maksajalle 1 SOL ennen siirtoa:
+
+```ts
+import { address, createClient, generateKeyPairSigner, lamports } from "@solana/kit";
+import { solanaLocalRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const payer = await generateKeyPairSigner();
+
+const client = createClient().use(signer(payer)).use(solanaLocalRpc());
+
+await client.airdrop(payer.address, lamports(1_000_000_000n)); // 1 SOL
+
+const transfer = getTransferSolInstruction({
+  source: client.payer,
+  destination: address("GDDMwNyyx8uB6zrqwBFHjLLG3TBYk2F8Az4yrQC5RzMp"), // replace with the recipient
+  amount: lamports(10_000_000n) // 0.01 SOL
+});
+
+const { context } = await client.sendTransaction([transfer]);
+console.log("submitted", context.signature);
+```
+
+</Tab>
+<Tab title="Devnet">
+
+Luo keypair-tiedosto ja tulosta sen osoite:
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --outfile payer.json
+solana-keygen pubkey payer.json
+```
+
+Liitä osoite [Solana Faucetiin](https://faucet.solana.com/), niin saat
+devnet-SOL-tokeneita. Tämä versio lataa tiedoston funktiolla `signerFromFile` sen sijaan, että
+luotaisiin uusi allekirjoittaja:
+
+```ts
+import { address, createClient, lamports } from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signerFromFile } from "@solana/kit-plugin-signer";
+import { getTransferSolInstruction } from "@solana-program/system";
+
+const client = await createClient()
+  .use(signerFromFile("payer.json"))
+  .use(solanaDevnetRpc());
+
+const transfer = getTransferSolInstruction({
+  source: client.payer,
+  destination: address("GDDMwNyyx8uB6zrqwBFHjLLG3TBYk2F8Az4yrQC5RzMp"), // vaihda vastaanottajan osoitteeseen
+  amount: lamports(10_000_000n) // 0.01 SOL
+});
+
+const { context } = await client.sendTransaction([transfer]);
+console.log("submitted", context.signature);
+```
+
+Avaintiedosto on yksityinen avain. Pidä se poissa versionhallinnasta.
+
+</Tab>
+</Tabs>
+
+`sendTransaction` palauttaa tulosobjektin; transaktion allekirjoitus löytyy kohdasta
+`result.context.signature`. Funktio varmistaa, että suunnitelma mahtuu yhteen transaktioon, ja
+heittää muuten virheen — käytä `sendTransactions`-funktiota, kun erä voi ulottua useaan
+transaktioon.
+
+## Valitse RPC-paketti
+
+`@solana/kit-plugin-rpc` sisältää klusterikohtaiset esiasetukset:
+
+- `solanaDevnetRpc()` — devnetin oletukset. Se lisää `client.airdrop`-funktion, mutta
+  julkinen devnet-RPC ei enää tarjoa airdropeja; hanki devnet-SOL-tokeneita
+  [Solana Faucetista](https://faucet.solana.com/).
+- `solanaMainnetRpc({ rpcUrl: "https://..." })` — mainnet; `rpcUrl` on
+  pakollinen, ja airdrop on käännösaikainen virhe.
+- `solanaLocalRpc()` — `http://127.0.0.1:8899` paikalliselle validator-solmulle, ja
+  `client.airdrop` toimii.
+- `solanaRpc({ rpcUrl })` — mikä tahansa päätepiste.
+
+Vain devnetin, testnetin ja paikallisen verkon esiasetuksilla on oletus-URL; mainnet-
+esiasetus heittää virheen, jos sitä kutsutaan ilman asetuksia.
+
+```ts
+import { solanaRpc } from "@solana/kit-plugin-rpc";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaRpc({ rpcUrl: "https://your-rpc-provider.example" }));
+```
+
+<Security title="Keep RPC API keys out of the browser">
+  RPC-URL, jonka välität `solanaRpc`-funktiolle selainkoodissa, päätyy JavaScript-
+  pakettiisi yhdessä siinä olevan API-avaimen kanssa. Käytä selaimessa päätepistettä, jonka
+  palveluntarjoajasi rajoittaa omaan verkkotunnukseesi, ja aseta sille käyttörajat, tai lähetä
+  pyynnöt palvelinreitin kautta, joka rajoittaa kunkin asiakkaan pyyntöjen määrää. Käytä sama
+  rajoitus `rpcSubscriptionsUrl`-arvolle, joka oletuksena on `rpcUrl` käyttäen `ws`-
+  tai `wss`-skeemaa. Katso
+  [RPC-tietoturva](/developers/docs/tools/security#rpc-security).
+</Security>
+
+### Koosta osissa
+
+Esiasetukset niputtavat yhteen RPC-yhteyden, suunnittelijan, suorittajan ja lähetysapurit, joten
+suurin osa sovelluksista ei tarvitse osia erikseen. Siirry hienojakoisiin lisäosiin vain
+silloin, kun haluat mukauttaa jotakin niistä — esimerkiksi omaa suunnittelijaa tai eri tilauskanavaa. Tämä tapa vaatii myös paketin `@solana/kit-plugin-instruction-plan`, jonka
+esiasetukset muuten sisällyttävät puolestasi:
+
+```ts
+import {
+  solanaRpcConnection,
+  rpcAirdrop,
+  rpcTransactionPlanner,
+  rpcTransactionPlanExecutor
+} from "@solana/kit-plugin-rpc";
+import { planAndSendTransactions } from "@solana/kit-plugin-instruction-plan";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaRpcConnection({ rpcUrl: "https://api.devnet.solana.com" }))
+  .use(rpcAirdrop())
+  .use(rpcTransactionPlanner())
+  .use(rpcTransactionPlanExecutor())
+  .use(planAndSendTransactions());
+```
+
+## Lisää ohjelma-asiakkaita
+
+Generoidut `@solana-program/*`-paketit tarjoavat asiakaslisäosia, jotta ohjelmakutsut
+liittyvät suoraan asiakasohjelmaan. Asenna tarvitsemasi ohjelma ja lisää sen lisäosa komennolla `.use()`:
+
+```ts
+import { tokenProgram } from "@solana-program/token";
+
+const client = createClient()
+  .use(signer(payer))
+  .use(solanaDevnetRpc())
+  .use(tokenProgram()); // adds client.token
+```
+
+## Allekirjoitus ilman selaimen lompakkoa
+
+Ajatko ilman käyttöliittymää API-reitissä, työntekijässä (worker) tai skriptissä? Allekirjoita taustajärjestelmän
+avainhallintapalvelulla raa'an keypairin sijaan. Katso
+[Keychain](/developers/docs/tools/keychain) ja
+[Allekirjoitus tuotannossa](/developers/docs/core/transactions/signing-in-production).
+
+## Yleisiä toimintamalleja Solana-kehittäjille
+
+- **Yhteinen asetus**: Rakenna asiakasohjelma kerran ydinmoduulissa ja tuo se
+  skripteihin, palvelinreitteihin ja käyttöliittymääsi.
+- **Palvelinpuolen lukeminen**: Asiakasohjelma, jossa on vain `signer` + `solanaRpc` (ei lompakon
+  lisäosaa), lukee tilejä ja simuloi transaktioita palvelimelta.
+- **Paikallinen testaus**: Korvaa RPC-paketti kutsulla `.use(litesvm())` paketista
+  `@solana/kit-plugin-litesvm`, jolloin ajat muistissa olevaa validator-solmua vastaan (vain
+  Node).
+- **Testattavuus**: Koostettu asiakasohjelma on helppo mockata — korvaa RPC-vastaukset tai
+  allekirjoittajat testikoodilla ilman selaimen lompakkoa.

@@ -1,0 +1,244 @@
+---
+title: Фінансування ніг угоди
+sidebarTitle: "Фінансування ніг"
+description:
+  Перевірте збережені умови угоди DvP, а потім профінансуйте ногу звичайним TransferChecked на її ескроу-рахунок.
+type: tutorial
+prerequisites:
+  - /developers/docs/defi/dvp-program/create-a-trade
+related:
+  - /developers/docs/defi/dvp-program/settle-the-trade
+  - /developers/docs/defi/dvp-program/unwind-a-trade
+"og:title": Fund a DvP Trade on Solana
+"twitter:title": Fund a DvP Trade on Solana
+---
+
+Фінансування — це звичайний `TransferChecked` в ескроу ноги, тому будь-який гаманець
+або кастодіальна система, здатна надіслати переказ токена, може профінансувати ногу.
+Клієнт DvP потрібен лише для читання запису угоди перед фінансуванням. Програма
+перевіряє баланси ескроу тільки під час розрахунку; ніщо не перевіряє переказ у момент
+його надходження, тому кожна сторона читає запис угоди перед переказом.
+
+Ця сторінка є продовженням розділу
+[створення угоди](/developers/docs/defi/dvp-program/create-a-trade); клієнт і підписанти
+залишаються тими самими.
+
+## Перевірте умови
+
+Створити запис може будь-хто, а адреси ескроу виводяться лише із запису та mint,
+але ніколи з умов. Тож переказ в ескроу може надійти за умовами, яких ви не
+погоджували, зокрема з адресами призначення розрахунку, що перенаправляють
+кошти вашого контрагента на третю адресу. Перед фінансуванням прочитайте обліковий
+запис `SwapDvp` і звірте його з погодженою угодою.
+
+`verifySwapDvp` у TypeScript і `verify::decode_swap_dvp_account` у Rust
+підтверджують, що обліковий запис належить програмі DvP, має розмір рівно 458 байтів
+і розташований за адресою, яка виводиться з його власних полів (`fetchSwapDvpChecked`
+виконує лише перші дві перевірки). Звичайні засоби читання `fetchSwapDvp` і
+`decodeSwapDvp` не виконують жодної з цих перевірок. Перевірку сторін, сум, часу та
+адрес призначення виконує той, хто викликає, зіставляючи їх із погодженою угодою.
+
+<Tabs>
+  <Tab title="TypeScript">
+    ```ts
+    import { unwrapOption } from "@solana/kit";
+    import { verifySwapDvp } from "./dvp";
+
+    const trade = await verifySwapDvp(client.rpc, swapDvp);
+    const t = trade.data;
+
+    const expectedAmountA = 1_000_000_000n;
+    const expectedAmountB = 998_500_000n;
+    const expectedEarliestSettlement: bigint | null = null; // as agreed
+    const expectedExpiry = agreedExpiry; // as agreed, unix seconds
+
+    if (
+      t.userA !== userA ||
+      t.userB !== userB ||
+      t.mintA !== mintA ||
+      t.mintB !== mintB ||
+      t.settlementAuthority !== settlementAuthority ||
+      t.tokenProgramA !== tokenProgramA ||
+      t.tokenProgramB !== tokenProgramB ||
+      t.amountA !== expectedAmountA ||
+      t.amountB !== expectedAmountB ||
+      unwrapOption(t.earliestSettlementTimestamp) !== expectedEarliestSettlement ||
+      t.expiryTimestamp !== expectedExpiry ||
+      t.userASettlementDestination !== userA ||
+      t.userBSettlementDestination !== userB
+    ) {
+      throw new Error("Stored terms do not match the agreed trade; do not fund");
+    }
+
+    if (t.expiryTimestamp <= BigInt(Math.floor(Date.now() / 1000)) + 60n) {
+      throw new Error("Trade expires too soon to fund safely");
+    }
+    ```
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use dvp_swap_program_client::verify::decode_swap_dvp_account;
+    use solana_client::rpc_client::RpcClient;
+    use solana_commitment_config::CommitmentConfig;
+
+    // Read at confirmed: a record created moments ago is not visible at finalized yet.
+    let rpc = RpcClient::new_with_commitment(
+        "https://api.devnet.solana.com".to_string(),
+        CommitmentConfig::confirmed(),
+    );
+    let account = rpc.get_account(&swap_dvp)?;
+    let trade = decode_swap_dvp_account(&swap_dvp, &account)?;
+
+    let expected_amount_a: u64 = 1_000_000_000;
+    let expected_amount_b: u64 = 998_500_000;
+    let expected_earliest_settlement: Option<i64> = None; // as agreed
+    let expected_expiry: i64 = agreed_expiry; // as agreed, unix seconds
+
+    if trade.user_a != user_a
+        || trade.user_b != user_b
+        || trade.mint_a != mint_a
+        || trade.mint_b != mint_b
+        || trade.settlement_authority != settlement_authority
+        || trade.token_program_a != token_program_a
+        || trade.token_program_b != token_program_b
+        || trade.amount_a != expected_amount_a
+        || trade.amount_b != expected_amount_b
+        || trade.earliest_settlement_timestamp != expected_earliest_settlement
+        || trade.expiry_timestamp != expected_expiry
+        || trade.user_a_settlement_destination != user_a
+        || trade.user_b_settlement_destination != user_b
+    {
+        return Err("stored terms do not match the agreed trade; do not fund".into());
+    }
+
+    let now_seconds: i64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    if trade.expiry_timestamp <= now_seconds + 60 {
+        return Err("trade expires too soon to fund safely".into());
+    }
+    ```
+
+  </Tab>
+</Tabs>
+
+Якщо ви створили запис самостійно, очікувані значення — це ті, що ви надіслали
+під час [створення угоди](/developers/docs/defi/dvp-program/create-a-trade), зокрема
+`agreedExpiry` (`agreed_expiry` у Rust), і це читання підтверджує, що запис
+надійшов у тому вигляді, в якому був надісланий. Якщо запис створив ваш контрагент або
+вповноважений на розрахунок, установіть кожне очікуване значення, зокрема строк
+дії в unix-секундах, відповідно до умов, погоджених поза реєстром.
+
+## Переказ в ескроу
+
+Фінансуйте ногу точно на погоджену суму. Програма обмежує розрахунок значенням
+`amount_x` і повертає надлишок стороні ноги, тож надлишок не втрачається,
+але він додає другий переказ під час розрахунку і може призвести до помилки з
+деякими transfer hook (див. примітки нижче).
+
+Використовуйте `TransferChecked`, а не неперевірений `Transfer`. Mint у Token-2022
+із розширеннями, що залежать від mint account, як-от Pausable, відхиляють переказ,
+який його не містить, а mint із transfer hook потребує, щоб облікові записи hook
+були визначені й додані так само, як і для будь-якого іншого переказу цього
+токена.
+
+<Tabs>
+  <Tab title="TypeScript">
+    Сторона ноги з активом, підписуючи як `userASigner`, фінансує ескроу A:
+
+    ```ts
+    import {
+      findAssociatedTokenPda,
+      getTransferCheckedInstruction,
+    } from "@solana-program/token-2022";
+
+    const [userAAtaA] = await findAssociatedTokenPda({
+      mint: mintA,
+      owner: userA,
+      tokenProgram: tokenProgramA,
+    });
+    const [userBAtaB] = await findAssociatedTokenPda({
+      mint: mintB,
+      owner: userB,
+      tokenProgram: tokenProgramB,
+    });
+
+    const fundAssetLeg = getTransferCheckedInstruction({
+      source: userAAtaA,
+      mint: mintA,
+      destination: escrowA,
+      authority: userASigner,
+      amount: t.amountA,
+      decimals: 6,
+    }, { programAddress: tokenProgramA });
+
+    await client.sendTransaction([fundAssetLeg]);
+    ```
+
+    Сторона грошової ноги робить те саме для ескроу B з `userBAtaB`, `mintB`,
+    `userBSigner`, `t.amountB` і `{ programAddress: tokenProgramB }`.
+
+  </Tab>
+
+  <Tab title="Rust">
+    ```rust
+    use spl_associated_token_account_client::address::get_associated_token_address_with_program_id;
+    use spl_token_2022_interface::instruction::transfer_checked;
+
+    let user_a_ata_a =
+        get_associated_token_address_with_program_id(&user_a, &mint_a, &token_program_a);
+
+    let fund_asset_leg = transfer_checked(
+        &token_program_a,
+        &user_a_ata_a,
+        &mint_a,
+        &escrow_a,
+        &user_a,
+        &[],
+        trade.amount_a,
+        6,
+    )?;
+    ```
+
+    Сторона грошової ноги формує таку саму інструкцію для ескроу B з `mint_b`,
+    `user_b` і `trade.amount_b`.
+
+  </Tab>
+</Tabs>
+
+Переказ для фінансування, який видно на рівні [`processed`](/developers/docs/rpc#configuring-state-commitment),
+може бути відкинутий, якщо його блок буде пропущено. Програма читає баланс ескроу ончейн
+під час розрахунку, тож Settle, надісланий за переказом фінансування, який не надійшов,
+завершується помилкою `LegNotFunded`, і нічого не переміщується; вартість — це невдалий
+Settle і повторна спроба. Вважайте ногу профінансованою, коли її переказ має статус `finalized`.
+
+## Примітки
+
+- **Ноги з wrapped SOL.** Програма читає баланс нативного ескроу після його
+  синхронізації, тому lamports, надіслані на ескроу wrapped SOL системним переказом,
+  враховуються. Ніколи не надсилайте SOL на ескроу для будь-якого іншого mint: програма
+  не може його повернути, і він дістанеться тому, хто закриє рахунок.
+- **Mint з обмеженим доступом.** Для mint зі станом облікового запису за
+  замовчуванням «заморожений» (Default Account State frozen) ескроу створюється замороженим, і переказ завершується помилкою, доки емітент не розморозить або не допустить його. Взаємодію з Token ACL описано в
+  [огляді](/developers/docs/defi/dvp-program#mint-configuration-constraints).
+- **Transfer hook.** Фінансуйте ескроу з hook точно на погоджену суму. Якщо
+  надлишок змушує виконати повернення під час розрахунку, повернення повторно використовує облікові записи hook
+  ноги з іншим призначенням і сумою, що деякі hook відхиляють. Відновлення
+  полягає в Reclaim, повторному фінансуванні точною сумою та новому розрахунку.
+- **Фінансування після завершення строку.** Ніщо не зупиняє переказ після `expiry_timestamp`.
+  Він надходить, але розрахунок уже неможливий, і сторона ноги повертає кошти через
+  Reclaim, поки угода відкрита, або через Recover після її закриття. Див.
+  [скасування угоди](/developers/docs/defi/dvp-program/unwind-a-trade).
+- **Хто фінансує першим.** Програма не визначає послідовність двох ніг. Порядок — це
+  справа сторін; кожна сторона може повернути власну ногу в будь-який момент
+  до розрахунку, якщо тільки повноваження mint (заморожування, пауза або transfer hook)
+  не блокують ескроу.
+
+## Наступні кроки
+
+- [Розрахунок за угодою](/developers/docs/defi/dvp-program/settle-the-trade): уповноважений на розрахунок
+  обмінює обидві ноги в одній транзакції
+- [Скасування угоди](/developers/docs/defi/dvp-program/unwind-a-trade): повернення профінансованої
+  ноги, коли угода не розраховується

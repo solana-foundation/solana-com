@@ -1,0 +1,174 @@
+---
+title: "ERC6551 trên Solana: Tài khoản gắn với token"
+sidebarTitle: "ERC6551: Tài khoản gắn với token"
+description: "Cấp cho NFT một ví riêng trên Solana bằng PDA được dẫn xuất từ địa chỉ mint của NFT và một chương trình xác thực quyền của người nắm giữ hiện tại."
+type: guide
+---
+
+ERC6551 cấp cho mỗi NFT một tài khoản hợp đồng thông minh do chủ sở hữu NFT kiểm soát.
+Trên Solana, bạn đạt được kết quả tương tự bằng một PDA được dẫn xuất từ địa chỉ mint
+của NFT và một chương trình cho phép người nắm giữ hiện tại hành động thay mặt NFT.
+
+## ERC6551 định nghĩa những gì [#what-erc6551-defines]
+
+ERC6551 bổ sung một hợp đồng registry để triển khai hợp đồng tài khoản cho bất kỳ token
+ERC721 nào. Địa chỉ của tài khoản mang tính xác định, và mã của nó cho phép bất kỳ ai sở hữu
+NFT thực thi các lệnh gọi từ tài khoản đó. Tài sản do tài khoản nắm giữ sẽ đi theo NFT khi
+NFT được bán.
+
+<Steps>
+<Step title="Registry tạo tài khoản">
+
+Địa chỉ được tính từ bản triển khai, chain ID, hợp đồng NFT,
+token ID và một salt.
+
+</Step>
+<Step title="Tài khoản nắm giữ tài sản">
+
+Tài khoản có thể nhận token và các NFT khác.
+
+</Step>
+<Step title="Chủ sở hữu thực thi">
+
+Tài khoản kiểm tra `ownerOf(tokenId)` rồi chuyển tiếp lệnh gọi.
+
+</Step>
+<Step title="NFT được bán">
+
+Chủ sở hữu mới kiểm soát tài khoản và mọi thứ trong đó.
+
+</Step>
+</Steps>
+
+## Một PDA cho mỗi NFT [#pda-per-nft]
+
+[PDA](/developers/docs/core/pda) là một địa chỉ được dẫn xuất từ ID chương trình và
+seed. Dùng địa chỉ mint của NFT làm seed, và mỗi NFT sẽ có một địa chỉ
+xác định riêng. Không cần giao dịch registry: bạn có thể dẫn xuất địa chỉ và gửi
+SOL đến đó ngay lập tức. Tuy nhiên, các token account thuộc sở hữu của PDA vẫn phải được tạo
+và nạp tiền.
+
+```mermaid
+flowchart TD
+    P["Wallet program<br/>Verifies the holder, then signs for the PDA"]
+    P -->|derives| P0["NFT wallet PDA<br/>Seeds: a prefix and the mint address"]
+    P -->|derives| P1["Token accounts<br/>Owned by the PDA"]
+    P -->|derives| P2["SOL balance<br/>Held by the PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a7f6f7b2ca47">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm.svg" alt="One program gives every NFT a wallet." />
+</div>
+
+<p className="sol-caption">Một chương trình cung cấp ví cho mọi NFT.</p>
+
+| ERC6551 | Solana |
+| --- | --- |
+| Hợp đồng registry | Dẫn xuất PDA, không cần giao dịch |
+| Hợp đồng triển khai tài khoản | Chương trình ví của bạn, chỉ triển khai một lần |
+| Kiểm tra `ownerOf(tokenId)` | Kiểm tra token account của người ký có đang nắm giữ NFT |
+| `execute()` | Một instruction ký thay cho PDA trong CPI |
+
+## Xác thực người nắm giữ hiện tại [#authorize-the-holder]
+
+Chương trình phải chứng minh rằng người ký đang nắm giữ NFT trước khi hành động thay cho PDA.
+Với Anchor, các ràng buộc tài khoản thể hiện các bước kiểm tra này: mint là một NFT có
+nguồn cung bằng 1 và 0 chữ số thập phân, token account thuộc về người ký, thuộc về
+mint này và nắm giữ đúng một đơn vị.
+
+```rust
+#[derive(Accounts)]
+pub struct Execute<'info> {
+    pub holder: Signer<'info>,
+
+    // Only an NFT qualifies: one unit, no decimals.
+    #[account(
+        constraint = nft_mint.supply == 1 && nft_mint.decimals == 0 @ WalletError::NotAnNft,
+    )]
+    pub nft_mint: InterfaceAccount<'info, Mint>,
+
+    // Proves that the signer holds the NFT right now.
+    #[account(
+        token::mint = nft_mint,
+        token::authority = holder,
+        constraint = nft_token_account.amount == 1 @ WalletError::NotHolder,
+    )]
+    pub nft_token_account: InterfaceAccount<'info, TokenAccount>,
+
+    /// CHECK: The NFT's wallet. Only this program can sign for it.
+    #[account(seeds = [b"nft-wallet", nft_mint.key().as_ref()], bump)]
+    pub nft_wallet: UncheckedAccount<'info>,
+}
+```
+
+Sau khi các bước kiểm tra thành công, instruction gọi một chương trình khác bằng
+`CpiContext::new_with_signer` và các seed của PDA. Ví dụ, nó có thể chuyển
+token ra khỏi một token account do PDA sở hữu. Xem [token
+CPI](/developers/docs/tokens/advanced/cpi) để biết chi tiết về việc chuyển.
+
+## So sánh song song [#comparison]
+
+<Columns cols={2}>
+<Card title="ERC6551">
+
+- Một registry triển khai một hợp đồng tài khoản cho mỗi NFT.
+- Tài khoản có thể gọi bất kỳ hợp đồng nào với calldata tùy ý.
+- Hoạt động với các bộ sưu tập ERC721 hiện có mà không cần thay đổi.
+
+</Card>
+<Card title="Solana">
+
+- Một chương trình phục vụ mọi NFT, và việc dẫn xuất PDA không cần giao dịch.
+- Chương trình xác định những hành động PDA có thể thực hiện, vì mỗi CPI đều cần liệt kê
+  các tài khoản của nó.
+- Hoạt động với mọi NFT có địa chỉ mint mà không cần thay đổi NFT.
+
+</Card>
+</Columns>
+
+## Những lỗi cần kiểm tra [#pitfalls]
+
+Hãy xem lại các điểm sau trước khi triển khai chương trình ví.
+
+- Kiểm tra mint có phải là NFT: nguồn cung bằng 1, 0 chữ số thập phân và không có mint
+  authority nào có thể phát hành thêm. Với NFT Metaplex, master edition nắm giữ
+  quyền đó. Nếu không, nhiều hơn một người nắm giữ có thể vượt qua bước kiểm tra cho cùng một
+  ví.
+- Kiểm tra số lượng, mint và chủ sở hữu của token account chứa NFT. Một token
+  account có số dư bằng 0 vẫn tồn tại sau khi NFT được bán.
+- Cố định tiền tố seed trong chương trình để bên gọi không thể dẫn xuất PDA cho một
+  mục đích khác.
+- Giới hạn các chương trình mà PDA có thể gọi, hoặc xác thực ID của từng chương trình đích. Một
+  instruction execute không giới hạn cho phép PDA ví ký cho bất kỳ chương trình nào mà bên
+  gọi truyền vào, kể cả chương trình độc hại do front end cung cấp.
+- Cảnh báo người mua rằng nội dung của ví sẽ đi theo NFT. Người bán có thể làm trống
+  ví ngay trước khi bán, vì vậy hãy để giao dịch của người mua kiểm tra
+  nội dung ví.
+- Với NFT Metaplex Core hoặc NFT nén, hãy xác minh quyền sở hữu thông qua tài khoản hoặc proof của
+  tiêu chuẩn đó, vì chúng không có token account.
+
+## Các bước tiếp theo [#next-steps]
+
+<Columns cols={3}>
+<Card title="Program Derived Address" href="/developers/docs/core/pda" arrow>
+
+Tìm hiểu cách seed và bump dẫn xuất một địa chỉ.
+
+</Card>
+<Card title="ERC721 trên Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+So sánh các tiêu chuẩn NFT có sẵn trên Solana.
+
+</Card>
+<Card title="ERC4337 trên Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Xây dựng ví thông minh với cùng mẫu PDA.
+
+</Card>
+</Columns>

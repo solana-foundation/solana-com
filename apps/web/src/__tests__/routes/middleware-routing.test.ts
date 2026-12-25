@@ -8,6 +8,15 @@ describe("Cross-app middleware routing", () => {
     expect(isProxiedPath("/changelog/rss.xml")).toBe(true);
   });
 
+  it("bypasses the main app middleware for the Builder app", () => {
+    const appRouteMatcher = new RegExp(`^${config.matcher.at(-1)}$`);
+
+    expect(isProxiedPath("/builder")).toBe(true);
+    expect(isProxiedPath("/builder/faq")).toBe(true);
+    expect(appRouteMatcher.test("/builder")).toBe(false);
+    expect(appRouteMatcher.test("/uk/builder")).toBe(true);
+  });
+
   it("bypasses the main app middleware for docs-app developer docs", () => {
     expect(isProxiedPath(getPathnameWithoutLocale("/developers/docs/x"))).toBe(
       true,

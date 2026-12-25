@@ -1,0 +1,603 @@
+---
+title: Confidential Balances Entegrasyon Rehberi
+sidebarTitle: "Confidential Balances entegrasyon rehberi"
+description:
+  Confidential Balances kullanan token'ları cüzdanlara, explorer'lara, borsalara ve diğer uygulamalara nasıl entegre edeceğinizi öğrenin.
+---
+
+## Arka Plan
+
+Confidential Balances uzantısı, Token-2022 mint'lerinin transfer tutarlarını
+ve hesap bakiyelerini zincir üstünde şifreli tutmasını sağlar. Bakiyeler şifreli
+olduğundan, bunları görüntülemek için sahibin şifre çözme anahtarları gerekir;
+gönderim için ise istemci tarafında sıfır bilgi kanıtları (zero-knowledge proofs) üretilmesi gerekir.
+
+Bu rehber, mint yapılandıran ihraççılara değil, Confidential Balances token'larını
+**entegre eden** ekiplere (cüzdanlar, explorer'lar, borsalar, saklama hizmeti sağlayıcıları,
+indexer'lar) yöneliktir. Altta yatan akışı sıfırdan oluşturuyorsanız, aşağıda bağlantısı verilen
+adım adım sayfalarla başlayın; bu rehber ise ürününüzün bu token'ları iyi bir şekilde
+desteklemek için neler yapması gerektiğine odaklanır.
+
+Hesap adresleri, mint ve her hesabın sahibi **herkese açık** kalır. Yalnızca
+tutarlar ve bakiyeler şifrelenir; dolayısıyla kimin kiminle işlem yaptığı dahil
+diğer her şey görünür durumda kalır. Bu, kamuya açık gözlemcilere karşı gizlilik
+sağlar, anonimlik sağlamaz.
+
+### Kaynaklar
+
+- [Confidential Balances genel bakış ve adım adım rehberler](/developers/docs/tokens/extensions/confidential-transfer)
+- [Uzantının Rust kodu](https://github.com/solana-program/token-2022/tree/main/program/src/extension/confidential_transfer)
+- [`@solana-program/token-2022` JS istemcisi](https://github.com/solana-program/token-2022/tree/main/clients/js)
+  (talimatlar, hesap durumu ayrıştırma, anahtar türetme ve üst düzey
+  gizli transfer yardımcıları)
+- [`@solana/zk-sdk` WASM SDK](https://github.com/solana-program/zk-elgamal-proof/tree/main/zk-sdk-wasm-js)
+  (şifreleme ilkelleri ve kanıt verisi üretimi)
+- [`@solana-program/zk-elgamal-proof` JS istemcisi](https://github.com/solana-program/zk-elgamal-proof/tree/main/clients-js)
+  (kanıt doğrulama talimatları)
+- [`spl-token-client` Rust crate'i](https://github.com/solana-program/token-2022/tree/main/clients/rust-legacy)
+  (Rust'ta üst düzey uçtan uca yardımcılar)
+
+## Kısaca
+
+- Her gizli token account'ta hâlâ bir **herkese açık bakiye** ile şifreli bir
+  **bekleyen** ve **kullanılabilir** bakiye bulunur. Bir token, herkese açık ve
+  gizli durumlar arasında serbestçe hareket edebilir.
+- Gizli bir bakiyeyi **görüntülemek** için sahibin anahtarlarına ihtiyacınız vardır.
+  Önerilen yaklaşım, anahtarları sahibin cüzdanından türetmek, kullanılabilir
+  bakiyenin şifresini AES anahtarıyla (hızlı) çözmek ve bekleyen tutarların
+  şifresini gerektiğinde ElGamal anahtarıyla çözmektir.
+- Gizli olarak **göndermek** için istemci tarafında ZK kanıtları (eşitlik,
+  şifreli metin geçerliliği, aralık) üretirsiniz; bunlar genellikle geçici
+  **proof context state hesaplarına** yerleştirilir, ardından transferi gönderirsiniz.
+  Hem `@solana-program/token-2022` (JS) hem de `spl-token-client` (Rust),
+  kanıtları oluşturan ve işlemleri sizin için sıralayan üst düzey yardımcılar sunar.
+- Kanıtlar işlem boyutu sınırını aştığı için gizli transferler tarihsel olarak
+  birbirine bağımlı birkaç işleme yayılmıştır. İşlem v1 formatı bu sınırı
+  yükselterek gizli bir transferin tek bir zincir üstü işlemde gerçekleşmesini sağlar.
+- Destek eklemeyen bir cüzdan yine de çalışır: herkese açık bakiyeyi gösterir ve
+  standart transferler çalışmaya devam eder. Gizli fonlara, sahibin anahtarlarına
+  sahip olan ve gizli işlemleri destekleyen her istemci erişebilir.
+
+## Terimler
+
+- **ElGamal keypair**: sahibin bakiyeleri şifrelemek ve ZK kanıtları oluşturmak
+  için kullandığı açık anahtarlı keypair. Açık anahtar, yapılandırılmış her hesapta saklanır.
+- **AES anahtarı**: sahibin, kullanılabilir bakiyesini ayrık logaritma çözmeden
+  sabit sürede okuyabilmesi için "şifresi çözülebilir kullanılabilir bakiyeyi"
+  şifrelemekte kullandığı simetrik anahtar.
+- **Bekleyen bakiye**: mevduatlar veya gelen transferler yoluyla alınan, henüz
+  uygulanmamış fonların şifreli bakiyesi. Doğrudan harcanamaz.
+- **Kullanılabilir bakiye**: transfer edilebilen veya çekilebilen şifreli bakiye.
+- **Uygula (Apply)**: bekleyen bakiyeyi kullanılabilir bakiyeye taşıyan adım.
+- **Proof context state account**: önceden doğrulanmış bir ZK kanıtını tutan,
+  gizli bir talimat tarafından referans alınan ve ardından rent'i geri almak için
+  kapatılan geçici zincir üstü hesap.
+- **Denetçi (Auditor)**: mint üzerinde isteğe bağlı genel bir ElGamal anahtarı;
+  ayarlandığında her transfer, belirlenen bir tarafın çözebilmesi için tutarını
+  ayrıca bu anahtarla şifreler.
+
+## Hesap modeli ve bakiyeler
+
+Bir hesap Confidential Balances için yapılandırıldığında,
+`ConfidentialTransferAccount` uzantısı (diğer alanların yanı sıra) şunları saklar:
+
+- `elgamal_pubkey`: hesabın ElGamal açık anahtarı.
+- `pending_balance_lo` / `pending_balance_hi`: bekleyen bakiyenin düşük ve yüksek
+  bitlere bölünmüş ElGamal şifreli metinleri (yüksek bitlerin şifresini çözmek
+  daha maliyetlidir, bu yüzden ayrı tutulurlar).
+- `available_balance`: harcanabilir bakiyenin ElGamal şifreli metni.
+- `decryptable_available_balance`: aynı kullanılabilir bakiyenin, sahibin anında
+  çözebildiği **AES** şifreli metni. Görüntüleme için kullanılacak alan budur.
+- `allow_confidential_credits` / `allow_non_confidential_credits`: hesabın şu anda
+  gelen gizli veya herkese açık alacakları kabul edip etmediği.
+- `pending_balance_credit_counter` ve `maximum_pending_balance_credit_counter`:
+  bekleyen bakiyeye kaç alacağın eklendiği ve bir uygulama (apply) gerekmeden
+  önceki üst sınır.
+
+Bu alanların tümü standart RPC üzerinden ayrıştırılmış hesap durumunda döndürülür.
+Şifreli metinleri herkes okuyabilir, ancak altta yatan tutarları yalnızca
+anahtar sahipleri çözebilir.
+
+## Anahtar yönetimi
+
+Her gizli hesap iki anahtar kullanır: şifreleme ve kanıtlar için bir **ElGamal keypair**
+ve hızlı bakiye şifre çözme için bir **AES anahtarı**. Bu anahtarları nasıl
+üreteceğiniz ve saklayacağınız bir entegrasyon tercihidir. Yaygın birkaç seçenek:
+
+- **Cüzdan imzasından türetme (önerilen varsayılan).** Sahip, kanonik ve alan
+  ayrımlı bir mesajı imzalar ve anahtarlar bu imzadan türetilir; böylece yalnızca
+  cüzdandan yeniden üretilebilirler ve saklamanız gerekmez. Standart türetme,
+  anahtarları yalnızca ana cüzdana bağlar ve hiç seed almaz; böylece istemciler
+  yanlışlıkla farklı anahtarlar türetemez: bir cüzdan, tüm mint'ler ve token
+  account'lar genelinde tek bir ElGamal keypair ve tek bir AES anahtarına karşılık gelir.
+- **Bağımsız anahtar materyalinden türetme.** Passkey'ler, güvenli enclave'ler veya
+  MPC kurulumları için, gizli anahtarların hesabın imzalama anahtarına bağlı
+  olmaması amacıyla anahtarları bir WebAuthn PRF çıktısından veya başka bir girdi
+  anahtar materyalinden türetin. `@solana/zk-sdk` bunun için
+  `ConfidentialKeys.fromIkm` ve `ConfidentialKeys.fromPrf` sunar.
+- **Doğrudan üretme ve yönetme.** Saklama (custodial) ve MPC sağlayıcıları anahtarları
+  kendileri üretip diğer hassas anahtar materyalleri gibi yönetmeyi tercih edebilir.
+
+`@solana-program/token-2022` istemcisi, önerilen yol için yardımcılar sunar:
+
+<CodeGroup>
+
+```ts JS-derive-keys.ts
+import { deriveConfidentialKeys } from "@solana-program/token-2022/confidential";
+
+// `owner` signs the constant message "solana-conf-bal/v1" once; both keys are
+// derived from that single signature and bound to the wallet alone.
+const { aeKey, elgamalKeypair } = await deriveConfidentialKeys({
+  signer: owner
+});
+```
+
+```rust rust-derive-keys.rs
+use solana_zk_sdk::encryption::derivation::derive_confidential_keys;
+
+// `signer` is the account owner. The standard derivation passes an empty seed
+// (`&[]`): it signs the constant message "solana-conf-bal/v1", so the keys match across
+// every standard client for the same wallet.
+let (elgamal_keypair, aes_key) = derive_confidential_keys(&signer, &[])
+    .expect("Failed to derive confidential keys");
+```
+
+</CodeGroup>
+
+<Warning>
+  Gizli anahtarlar şifre çözme anahtarlarıdır. Türetme mesajını imzalama isteğine,
+  kullanıcının bakiyelerinin özel görünümünün kilidini açmak gibi davranın.
+  Anahtarları saklamak yerine ihtiyaç anında türetmeyi tercih edin; yine de
+  saklıyorsanız (örneğin bir saklama hizmetinde) imzalama anahtarlarıyla aynı
+  titizlikle koruyun. Cüzdanlar bu imzayı özel bir türetme akışı üzerinden sunmalı
+  ve `solana-conf-bal/v1` ile başlayan mesajlar için genel signMessage isteklerini
+  reddetmelidir; çünkü bu imza, kullanıcının şifre çözme anahtarlarının girdi
+  anahtar materyalidir.
+</Warning>
+
+Türetme yardımcıları serileştirilmiş anahtar materyali döndürür. (Daha sonra
+gösterilen) üst düzey işlem yardımcıları WASM `ElGamalKeypair` ve `AeKey`
+nesnelerini alır; bu nedenle ihtiyaç duyduğunuzda bunları baytlardan yeniden oluşturun:
+
+```ts JS-rebuild-keys.ts
+import {
+  ElGamalKeypair,
+  ElGamalSecretKey,
+  AeKey
+} from "@solana/zk-sdk/bundler";
+
+const elgamalKeypairObject = ElGamalKeypair.fromSecretKey(
+  ElGamalSecretKey.fromBytes(elgamalKeypair.secretKey)
+);
+const aesKeyObject = AeKey.fromBytes(aeKey);
+```
+
+## Hesap oluşturma ve yapılandırma
+
+Bir hesap gizli bakiye tutabilmeden önce `ConfidentialTransferAccount`
+uzantısına ihtiyaç duyar; bu uzantı token account'a yaklaşık 295 bayt ekler
+(yaklaşık 0,0015 SOL mertebesinde ek rent). Kurulum iki adımdan oluşur:
+token account'u oluşturun, ardından uzantıyı yapılandırın.
+
+Yapılandırma normalde **hesap sahibinin** imzalamasını ve hesapta ayarlanan
+ElGamal açık anahtarına sahip olduğunu gösteren bir kanıt sağlamasını gerektirir.
+Bir cüzdan veya borsa, bir kullanıcı için çıplak token account'u oluşturup
+fonlayabilir, ancak bu imza olmadan kullanıcı adına gizli uzantıyı yapılandıramaz.
+
+Bu nedenle, her kullanıcı için sessizce gizli hesap açmaktan kaçının: ek rent
+maliyeti getirir ve yine de sahibin katılımını gerektirir. İlk kullanımda veya
+kullanıcı Confidential Balances'ı tercih ettiğinde yapılandırın.
+
+**ElGamal registry**, hesap başına sahip adımını ortadan kaldırır. Bir kullanıcı
+ElGamal açık anahtarını bir kez kaydeder (kayıt sırasında bir kanıt imzalar) ve
+registry girdisi tüm mint'lerde yeniden kullanılabilir. Bundan sonra üçüncü bir
+taraf, kullanıcı için `ConfigureAccountWithRegistry` ile gizli hesapları
+yapılandırabilir; bu işlem yapılandırma sırasında sahip imzası veya kanıt
+gerektirmez, yalnızca rent'i ödeyecek bir payer gerekir. Kullanıcılar için gizli
+hesapları sorunsuzca hazırlamak istiyorsanız kullanmanız gereken mekanizma budur.
+
+ElGamal registry programı (`spl-elgamal-registry`), mainnet ve devnet üzerinde
+`regVYJW7tcT8zipN5YiBvHsvR5jXW1uLFxaHSbugABg` adresinde dağıtılmıştır.
+
+<Info>
+  Rust `spl-token-client`, bir token account'u registry üzerinden yapılandıran bir
+  yardımcıya sahiptir (`confidential_transfer_configure_token_account_with_registry`).
+  `@solana-program/token-2022` JS istemcisinde ise yalnızca düşük seviyeli
+  `getConfigureConfidentialTransferAccountWithRegistryInstruction` oluşturucusu
+  bulunur: registry programı için bir istemcisi ve kayıt kanıtını oluşturan bir
+  yardımcısı yoktur. Registry hesaplarını Rust'tan, `spl-elgamal-registry-interface`
+  içindeki `create_registry` ve `update_registry` talimatlarıyla oluşturun ve güncelleyin.
+</Info>
+
+## Bakiyeleri görüntüleme
+
+Sağlam bir entegrasyon, herkese açık bakiyeyi standart token bakiyesiyle gösterir,
+gizli uzantıyı algılar ve kullanıcı anahtarlarının kilidini açtığında kullanılabilir
+bakiyenin şifresini çözüp gösterir.
+
+Kullanılabilir bakiyeyi okumanın en iyi yolu, AES anahtarıyla
+`decryptable_available_balance` alanını kullanmaktır; bu sabit zamanlıdır.
+ElGamal `available_balance` alanının doğrudan şifresini çözmek ayrık logaritma
+çözmeyi gerektirir ve rutin görüntüleme için kaçınılmalıdır.
+
+<CodeGroup>
+
+```ts JS-display-balance.ts
+import { AeCiphertext } from "@solana/zk-sdk/bundler";
+import { fetchToken } from "@solana-program/token-2022";
+import { unwrapOption } from "@solana/kit";
+
+const account = await fetchToken(rpc, tokenAccountAddress);
+
+// `extensions` is an Option<Array<Extension>>; each extension is a tagged union.
+const extensions = unwrapOption(account.data.extensions) ?? [];
+const ct = extensions.find((e) => e.__kind === "ConfidentialTransferAccount");
+
+if (ct) {
+  // Fast path: decrypt the AES "decryptable available balance" for display.
+  const ciphertext = AeCiphertext.fromBytes(
+    new Uint8Array(ct.decryptableAvailableBalance)
+  );
+  // `aesKeyObject` is the rebuilt AeKey object (see the rebuild snippet above), not raw bytes.
+  const availableBalance = ciphertext?.decrypt(aesKeyObject); // bigint | undefined
+  console.log("Available (confidential):", availableBalance);
+}
+```
+
+```rust rust-display-balance.rs
+// `token` is an spl_token_client `Token`. These helpers decrypt for you.
+let pending = token
+    .confidential_transfer_get_pending_balance(&token_account, elgamal_keypair.secret())
+    .await?;
+let available = token
+    .confidential_transfer_get_available_balance(&token_account, &aes_key)
+    .await?;
+let total = token
+    .confidential_transfer_get_total_balance(&token_account, elgamal_keypair.secret(), &aes_key)
+    .await?;
+```
+
+</CodeGroup>
+
+Kullanıcı anahtarlarının kilidini açmadığında, sıfır göstermek yerine herkese
+açık bakiyeyi gösterin ve gizli bir bakiyenin var olduğunu ancak kilitli olduğunu belirtin.
+
+## Transfer alma
+
+Gelen mevduatlar ve transferler **bekleyen** bakiyeye düşer ve uygulanana kadar
+harcanamaz. Her alacak `pending_balance_credit_counter` değerini artırır;
+sayaç `maximum_pending_balance_credit_counter` değerine ulaştığında, sahip bekleyen
+bakiyeyi uygulayana kadar hesap daha fazla gizli alacak alamaz.
+
+Kullanıcılar adına fon tutan entegrasyonlar şunları yapmalıdır:
+
+- Kullanıcıların yeni alınan bir tutarın neden henüz harcanamadığını anlaması için
+  bekleyen ve kullanılabilir bakiyeyi ayrı ayrı gösterin.
+- Bakiyelerin takılı kalmaması için bekleyen bakiyeyi kullanıcı adına uygun
+  zamanlarda (örneğin bir gönderimden önce) uygulayın.
+
+<CodeGroup>
+
+```ts JS-apply-pending.ts
+import {
+  getApplyConfidentialPendingBalanceInstructionFromToken
+} from "@solana-program/token-2022/confidential";
+
+// Builds a single instruction; no proofs are needed to apply.
+const instruction = getApplyConfidentialPendingBalanceInstructionFromToken({
+  token: tokenAccountAddress,
+  tokenAccount, // decoded Token account
+  authority: owner,
+  elgamalSecretKey: elgamalKeypairObject.secret(),
+  aesKey: aesKeyObject
+});
+```
+
+```rust rust-apply-pending.rs
+token
+    .confidential_transfer_apply_pending_balance(
+        &token_account,
+        &owner,
+        None, // account info, fetched if None
+        elgamal_keypair.secret(),
+        &aes_key,
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Tam akış için
+[Bekleyen Bakiyeyi Uygulama](/developers/docs/tokens/extensions/confidential-transfer/apply-pending-balance)
+sayfasına bakın.
+
+## Transfer gönderme
+
+Gizli bir transfer, istemci tarafında üretilen üç sıfır bilgi kanıtı gerektirir:
+
+- Göndericinin yeni bakiye şifreli metninin, göndericinin açabildiği yeni bir
+  taahhütle (commitment) aynı değeri şifrelediğini gösteren **eşitlik kanıtı**.
+- Transfer tutarı şifreli metinlerinin kaynak, hedef ve (ayarlanmışsa) denetçi
+  anahtarları altında doğru biçimlendirildiğini gösteren **şifreli metin geçerlilik kanıtı**.
+- Tutarın ve göndericinin kalan bakiyesinin geçerli, negatif olmayan tamsayılar
+  olduğunu gösteren **aralık kanıtı**; yoktan değer üretilmesini engelleyen budur.
+
+Bu kanıtlar, eski ve v0 işlem boyutu sınırının satır içi olarak izin verdiğinden
+daha büyüktür; bu yüzden olağan yöntem **proof context state hesapları**
+oluşturmak, her kanıtı bunlara doğrulatmak, transfer talimatından bunlara
+referans vermek, ardından rent'i geri almak için kapatmaktır. Bu, birbirine
+bağımlı birkaç işleme yayılır. İşlem v1 formatı bu sınırı yükselterek gizli bir
+transferin tek bir zincir üstü işlemde çalışmasını sağlar ve bu akışı basitleştirir.
+
+Kanıtları elle oluşturmanız gerekmez. Her iki istemci de kanıtları oluşturan ve
+gönderilecek talimatları üreten üst düzey bir yardımcı sunar:
+
+<CodeGroup>
+
+```ts JS-transfer.ts
+import {
+  getConfidentialTransferInstructionPlan
+} from "@solana-program/token-2022/confidential";
+
+// Returns an instruction plan covering proof setup, the transfer, and cleanup.
+const plan = await getConfidentialTransferInstructionPlan({
+  rpc,
+  payer, // funds rent for the temporary proof context state accounts
+  sourceToken,
+  mint,
+  destinationToken,
+  sourceTokenAccount, // decoded Token account for the source
+  destinationTokenAccount, // decoded Token account for the destination,
+  // or pass `destinationElgamalPubkey` directly instead
+  authority: owner,
+  amount,
+  sourceElgamalKeypair: elgamalKeypairObject, // ElGamal keypair for the source account
+  aesKey: aesKeyObject, // AES key for the source account
+  auditorElgamalPubkey // optional, read from the mint config
+});
+
+// Execute the plan with your instruction-plan executor of choice.
+```
+
+```rust rust-transfer.rs
+// Verify the three proofs into context state accounts first (see the Transfer
+// Tokens page), then reference them here. Passing None for a proof account
+// inlines that proof instead, which a full transfer cannot fit within today's
+// transaction size limit.
+token
+    .confidential_transfer_transfer(
+        &source_token_account,
+        &destination_token_account,
+        &owner,
+        Some(&equality_proof_account), // pre-verified proof context accounts
+        Some(&ciphertext_validity_proof),
+        Some(&range_proof_account),
+        amount,
+        None, // source account info, fetched if None
+        &source_elgamal_keypair,
+        &source_aes_key,
+        destination_elgamal_pubkey,
+        auditor_elgamal_pubkey, // Option, read from the mint
+        &[&owner_keypair],
+    )
+    .await?;
+```
+
+</CodeGroup>
+
+Daha ince kontrole ihtiyacınız varsa, düşük seviyeli yapı taşları da mevcuttur:
+`@solana/zk-sdk` her kanıtın verisini üretir
+(`CiphertextCommitmentEqualityProofData`,
+`BatchedGroupedCiphertext3HandlesValidityProofData`,
+`BatchedRangeProofU128Data`), `@solana-program/zk-elgamal-proof` kanıt doğrulama
+talimatlarını sağlar ve `@solana-program/token-2022` ise `confidentialTransfer`
+ile context state account talimatlarını sağlar.
+
+Ayrıntılı talimat sırası için
+[Token Transferi](/developers/docs/tokens/extensions/confidential-transfer/transfer-tokens)
+sayfasına bakın.
+
+## Çekme
+
+Çekme işlemi, fonları gizli kullanılabilir bakiyeden herkese açık bakiyeye geri
+taşır; bundan sonra fonlar normal bir token bakiyesi gibi davranır.
+Çekme işlemi de kanıt gerektirir (bir eşitlik ve bir aralık kanıtı); bunlar JS
+istemcisinde `getConfidentialWithdrawInstructionPlan`, Rust istemcisinde ise
+`confidential_transfer_withdraw` olarak sunulur. Tutarın tamamının kullanılabilir
+olması için önce bekleyen bakiyeyi uygulayın. Bkz.
+[Token Çekme](/developers/docs/tokens/extensions/confidential-transfer/withdraw-tokens).
+
+## İlgili gizli uzantılar
+
+İki isteğe bağlı uzantı Confidential Balances üzerine kuruludur. İkisi de esas
+olarak ihraççının sorumluluğundadır, ancak her biri bir entegratörün ele alması
+gereken bir şeyi değiştirir:
+
+- **Gizli transfer ücretleri.** Bir mint gizli transferleri bir
+  [transfer ücreti](/developers/docs/tokens/extensions/transfer-fees) ile eşleştirdiğinde, gönderimler ücretli bir transfer yolu
+  kullanır (Rust istemcisinde `confidential_transfer_transfer_with_fee`) ve
+  alıkonulan ücret tutar gibi şifrelenir. Alıkonulan ücretlerin toplanması
+  (harvest ve withdraw) entegratörün değil, ücret yetkilisinin işidir.
+- **Gizli mint ve burn.** Bu uzantıya sahip bir mint, arzı gizli olarak basar ve
+  yakar; bu da herkese açık yatırma ve çekme yolunu devre dışı bırakır. Böyle bir
+  mint'te token'lar herkese açık ve gizli bakiyeler arasında taşınamaz; bu yüzden
+  onun için yatırma veya çekme seçeneğini göstermeyin.
+
+Her ikisinin protokol düzeyindeki ayrıntıları için
+[confidential balances dokümantasyonuna](https://www.solana-program.com/docs/confidential-balances) bakın.
+
+## Gizli transfer işlemlerini ayrıştırma
+
+Explorer'lar ve indexer'lar, tutarları okuyamadan gizli transfer etkinliğini
+tanımalı ve etiketlemelidir. `@solana-program/token-2022` istemcisi, her
+Token-2022 talimatını sınıflandırmak için `identifyToken2022Instruction`
+fonksiyonunu ve hesapları ile gizli olmayan alanları çözmek için talimat bazlı
+ayrıştırıcıları (örneğin `parseConfidentialTransferInstruction`) sunar. Şifreli
+tutarlar şifreli metin olarak kalır: baytları sayı olarak göstermek yerine
+bunları gizli olarak gösterin.
+
+```ts JS-parse-instruction.ts
+import {
+  identifyToken2022Instruction,
+  Token2022Instruction,
+  TOKEN_2022_PROGRAM_ADDRESS
+} from "@solana-program/token-2022";
+
+for (const ix of instructions) {
+  if (ix.programAddress !== TOKEN_2022_PROGRAM_ADDRESS) continue;
+
+  const kind = identifyToken2022Instruction(ix);
+  switch (kind) {
+    case Token2022Instruction.ConfidentialTransfer:
+    case Token2022Instruction.ConfidentialTransferWithFee:
+      console.log("Confidential transfer (amount encrypted)");
+      break;
+    case Token2022Instruction.ConfidentialDeposit:
+      console.log("Deposit to confidential balance");
+      break;
+    case Token2022Instruction.ConfidentialWithdraw:
+      console.log("Withdraw from confidential balance");
+      break;
+    case Token2022Instruction.ApplyConfidentialPendingBalance:
+      console.log("Apply pending balance");
+      break;
+    default:
+      break;
+  }
+}
+```
+
+Planlamanız gereken indeksleme sınırlamaları:
+
+- **Gizli transferler için tutar yoktur.** Bir `ConfidentialTransfer` şifreli
+  tutarlar taşır; bu yüzden hacim, akış ve transfer boyutu analitikleri ondan
+  hesaplanamaz. Bu transferleri sıfır veya ham bir şifreli metin kaydetmek yerine
+  gizli olarak işaretleyin.
+- **Bakiye değişimi yoktur.** Gizli hareketler herkese açık token bakiyesini
+  değiştirmez; bu nedenle çoğu transfer indekslemesini yönlendiren işlem öncesi/sonrası
+  token bakiyesi farkı yöntemi bunları yakalamaz. Bekleyen ve kullanılabilir
+  bakiyeler şifreli metindir.
+- **Mevduatlar ve çekimler açıktır.** `ConfidentialDeposit` ve
+  `ConfidentialWithdraw` açık metin tutarlar taşır; böylece gizli havuza giren ve
+  çıkan akışı hâlâ indeksleyebilirsiniz, ancak havuz içindeki transferleri
+  indeksleyemezsiniz.
+- **Bugün bir transfer birkaç işleme yayılır.** Proof context state hesapları
+  transferin etrafında oluşturulur, kullanılır ve kapatılır; bu yüzden her işlemi
+  ayrı ayrı ele almak yerine ilgili işlemleri ilişkilendirin. Tek işlemli gizli
+  transferler kullanıma girdiğinde bu durum ortadan kalkar (yukarıya bakın).
+- **Denetçili mint'ler çözülebilir.** Bir mint'in genel bir denetçisi varsa ve
+  denetçi anahtarına sahipseniz, o mint için transfer tutarlarının şifresini
+  çözebilirsiniz (aşağıya bakın).
+
+## Denetçiler ve uyumluluk
+
+Bir mint, **genel denetçi** ElGamal açık anahtarı yapılandırabilir. Ayarlandığında
+her gizli transfer, tutarı denetçi anahtarıyla şifrelenmiş olarak içermelidir;
+böylece denetçi gizli anahtarının sahibi, o mint için tüm transfer tutarlarının
+şifresini çözebilir. Geçerlilik kanıtı denetçi şifreli metnini de kapsar; bu
+nedenle bir entegratör olarak gönderim yolunda, denetçi anahtarını mint
+yapılandırmasından iletmek dışında özel bir şey yapmazsınız (üst düzey yardımcılar
+bunu sizin için okur).
+
+Ürününüz denetçiyse (örneğin düzenlemeye tabi bir ihraççı veya bir uyumluluk
+sağlayıcısı), transfer tutarlarının şifresini, bir sahibin kendi bakiyesinin
+şifresini çözmesiyle aynı şekilde denetçi gizli anahtarıyla çözersiniz. Sahipler
+anahtarlarını herkese açık hâle getirmeden belirli bir tarafla seçici olarak da
+paylaşabilir — ancak standart cüzdana bağlı türetmede aynı anahtarlar sahibin tüm
+gizli bakiyelerini kapsar; dolayısıyla bunları paylaşmak yalnızca bir hesabı değil,
+tüm gizli hesapları ifşa eder.
+
+### İşlem izleme (KYT)
+
+Know-your-transaction (KYT) ve AML sağlayıcıları için gizli transferler genel
+modeli değil, neyin gözlemlenebilir olduğunu değiştirir:
+
+- **Adres ve grafik analizi etkilenmez.** Göndericiler, alıcılar, mint'ler ve hesap
+  sahipleri herkese açık kalır; bu yüzden adres taraması, yaptırım eşleştirmesi ve
+  karşı taraf grafik analizi her token'da olduğu gibi çalışır.
+- **Tutar tabanlı sezgiseller denetçi anahtarına ihtiyaç duyar.** Yapılandırma
+  (structuring), eşik raporlama ve hacim tabanlı risk puanlaması, gizli transfer
+  tutarlarını tek başına okuyamaz. Mevduat ve çekim tutarları açık kalır; dolayısıyla
+  gizli havuza giren ve çıkan akışların büyüklüğü hâlâ görülebilir.
+- **Kapsam denetçi modelinden gelir.** Genel denetçi yapılandıran mint'lerde,
+  denetçi anahtarıyla çalışan (veya kullanıcıdan ya da ihraççıdan seçici ifşa
+  alan) bir sağlayıcı transfer tutarlarını kurtarabilir. Düzenlemeye tabi
+  bağlamlardaki ihraççılar, izlemenin mümkün olması için bir denetçi yapılandırmayı
+  veya seçici ifşayı desteklemeyi planlamalıdır.
+
+## Geriye dönük uyumluluk
+
+- Gizli bir token account'un her zaman herkese açık bir bakiyesi vardır. Uzantıyı
+  desteklemeyen cüzdanlar ve uygulamalar çalışmaya devam eder ve herkese açık
+  bakiyeyi gösterir.
+- Hedef gizli olmayan alacaklara izin verdiği sürece, standart transferler
+  herkese açık bakiye için çalışmaya devam eder.
+- Gizli bakiyeler desteklemeyen araçlar tarafından görülmez, ancak fonlar kaybolmaz:
+  gizli işlemleri destekleyen her istemci bunlara sahibin anahtarlarıyla erişebilir.
+- Tutarlar şifreli olduğundan, transfer tutarlarını okumaya dayanan arz ve hacim
+  düzeyindeki analitikler gizli etkinliği görmez. Panolarınızı ve muhasebenizi buna
+  göre planlayın.
+
+## Platform Başına Önerilen Entegrasyon Öncelikleri
+
+### Genel Gereksinimler
+
+| Gereksinim                   | Açıklama                                                                                                                                                     | Öncelik |
+| :---------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Uzantıyı algılama          | Mint'lerde ve hesaplarda Confidential Balances'ı tanıyın ve yalnızca herkese açık bir model varsaymak yerine bu token'ları açıkça ele alın.                              | **P0**   |
+| Gizli fonları asla kaybetmeme | Tam destek olmasa bile, kullanıcıların hesaplarının boş olduğunu düşünmemesi için gizli bir bakiyenin var olduğunu belirtin.                                            | **P0**   |
+| Sağlam anahtar yönetimi          | ElGamal ve AES anahtarları için bir anahtar stratejisi seçin. Anahtarları sahibinin cüzdanından türetmek önerilen varsayılan yöntemdir; anahtarları saklıyorsanız bunları imzalama anahtarları gibi koruyun. | **P0**   |
+
+---
+
+### Cüzdanlar
+
+| Gereksinim                          | Açıklama                                                                                                          | Öncelik |
+| :----------------------------------- | :------------------------------------------------------------------------------------------------------------------- | :------- |
+| Herkese açık bakiyeyi gösterme               | Herkese açık bakiyeyi her zaman standart token bakiyesi okumalarıyla gösterin.                                                   | **P0**   |
+| Kullanılabilir bakiyenin kilidini açma ve gösterme | Kullanıcının bir imza ile anahtarların kilidini açmasına izin verin ve şifresi çözülmüş kullanılabilir bakiyeyi (AES ile çözülebilir bakiye üzerinden) gösterin. | **P0**   |
+| Bekleyen ve kullanılabilir bakiyeyi ayrı gösterme            | Bekleyen bakiyeleri ayrı gösterin ve fonlar alındığında uygulama için kullanıcıyı yönlendirin.                                     | **P1**   |
+| Bekleyen bakiyeyi otomatik uygulama          | Fonların takılı kalmaması için bekleyen bakiyeleri uygun anlarda (ör. bir gönderimden önce) uygulayın.                           | **P1**   |
+| Gizli gönderim                  | İstemci tarafında kanıt oluşturma ile para yatırma, transfer ve çekme akışlarını destekleyin.                                     | **P1**   |
+| Kilitli durum kullanıcı deneyimi                      | Anahtarların kilidi açılmadığında sıfır göstermek yerine gizli bir bakiyenin var olduğunu açıkça belirtin.                 | **P1**   |
+| Başlangıç yönlendirmesi / eğitim               | Kullanıcıların nelerin gizli kaldığını (tutarlar ve bakiyeler) ve anahtar kilidini açma adımını anlamasına yardımcı olun.                             | **P2**   |
+
+---
+
+### Gezginler ve İndeksleyiciler
+
+| Gereksinim                                 | Açıklama                                                                                                     | Öncelik |
+| :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- | :------- |
+| Gizli hesapları ve mint'leri etiketleme       | Eklentiyi kullanan hesapları ve mint'leri açıkça işaretleyin ve herkese açık bakiyeyi gösterin.                            | **P0**   |
+| Gizli talimatları ayrıştırma             | Yapılandırma, para yatırma, uygulama, transfer ve çekme talimatlarının kodunu çözün ve türlerini gösterin (tutarları değil). | **P0**   |
+| Şifrelenmiş tutarları sayı olarak göstermeme | Şifreli metin alanlarını asla düz metin bakiyeymiş gibi göstermeyin; bunları gizli olarak gösterin.                   | **P0**   |
+| Herkese açık para yatırma/çekme akışlarını indeksleme         | Gizli havuza giren ve havuzdan çıkan akışı izlemek için para yatırma ve çekme işlemlerindeki açık tutarları kaydedin.         | **P1**   |
+| Çok işlemli transferleri ilişkilendirme       | Tek bir gizli transferi oluşturan kanıt hazırlama, transfer ve temizleme işlemlerini gruplandırın.               | **P1**   |
+| Denetçi yapılandırmasını gösterme                  | Bir mint için genel bir denetçi yapılandırılıp yapılandırılmadığını belirtin.                                                         | **P1**   |
+| Kanıt hesabı yaşam döngüsü                     | İşlemlerin anlaşılır görünmesi için kanıt bağlamı durum hesabının oluşturulmasını ve kapatılmasını tanıyın.                       | **P2**   |
+
+---
+
+### Borsalar ve Saklama Kuruluşları
+
+| Gereksinim                         | Açıklama                                                                                                                                                            | Öncelik |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| Herkese açık ve gizli durumu takip etme | Para yatırma işlemlerini hesaba geçirirken ve varlıkları hesaplarken hem herkese açık hem de gizli bakiyeleri dikkate alın.                                                                      | **P0**   |
+| Para yatırma işlemlerinde bekleyen bakiyeyi uygulama           | Hesaba geçirilen tutarların doğru olması için gizli para yatırma işlemleri geldiğinde bekleyen bakiyeleri uygulayın.                                                                             | **P0**   |
+| Güvenli anahtar yönetimi                 | Gizli fonları saklama hizmeti olarak tutuyorsanız ElGamal/AES anahtarlarını imzalama anahtarlarıyla aynı titizlikle yönetin.                                                                | **P0**   |
+| Kayıt defteri üzerinden hesap tahsisi   | Kullanıcılar için gizli hesaplar kurmak amacıyla, hesap başına imza istemek yerine kullanıcılardan bir kez ElGamal anahtarı kaydetmelerini isteyin ve hesapları kayıt defteri yoluyla tahsis edin. | **P1**   |
+| Kullanıcılara çekimler                | Hedef hesap yapılandırmasına bağlı olarak gizli veya herkese açık çekimleri destekleyin.                                                                         | **P1**   |
+| Uyumluluk / denetçi desteği        | Gerektiğinde raporlama yükümlülüklerini karşılamak için denetçi anahtarlarını veya seçici ifşayı kullanın.                                                                                | **P1**   |
+| Ham tutarlar üzerinden dahili muhasebe  | Mutabakatı uç noktada şifresi çözülmüş tutarlar üzerinden yapın ve bunları saklayın; şifreli metinleri toplamaya çalışmayın.                                                               | **P1**   |
+
+---
+
+### Uyumluluk ve KYT Sağlayıcıları
+
+| Gereksinim                   | Açıklama                                                                                                      | Öncelik |
+| :---------------------------- | :--------------------------------------------------------------------------------------------------------------- | :------- |
+| Adres ve grafik taraması   | Gönderenleri, alıcıları, mint'leri ve sahipleri tarayın ve karşı taraf grafik analizi yapın; bunlar herkese açık kalır.            | **P0**   |
+| Herkese açık para yatırma/çekmeyi takip etme | Gizli havuzun gözlemlenebilir giriş ve çıkış noktaları olarak açık para yatırma ve çekme tutarlarını izleyin. | **P0**   |
+| Denetçi anahtarıyla tutar görünürlüğü | Denetçi etkin mint'lerde, tutar bazlı tespiti desteklemek için denetçi anahtarını kullanarak transfer tutarlarının şifresini çözün.     | **P1**   |
+| Seçici ifşa kabulü   | Kullanıcılar veya ihraççılar tarafından sahibin anahtarları aracılığıyla paylaşılan tutar ifşalarını destekleyin.                                      | **P2**   |

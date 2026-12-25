@@ -1,0 +1,205 @@
+---
+title: Vuorovaikutus Solanan kanssa
+description: Yhdistä verkkoon ja tutki lohkoketjun dataa
+---
+
+Tällä sivulla käsitellään yhteyden muodostamista Solanaan ja maksuissa käytettäviä RPC-metodeja `@solana/kit`-kirjastolla ja Solana CLI:llä sekä sitä, miten lohkoketjuselaimella varmistetaan maksuja ja selvitetään
+ongelmia.
+
+## Yhteyden muodostaminen Solanaan
+
+Koodisi kommunikoi verkon kanssa RPC-päätepisteen kautta.
+
+<Danger>
+  **Älä käytä julkista RPC:tä tuotannossa**
+
+  Julkiset päätepisteet (`api.mainnet.solana.com`, `api.devnet.solana.com`) ovat
+  nopeusrajoitettuja, eikä niille ole SLA-sopimusta. Käytä tuotannossa [RPC-palveluntarjoajaa](/developers/docs/rpc/providers).
+</Danger>
+
+Luo RPC-asiakas:
+
+<CodeGroup>
+
+```ts Kit
+import { createSolanaRpc, createSolanaRpcSubscriptions } from "@solana/kit";
+
+const rpc = createSolanaRpc("https://api.mainnet.solana.com");
+const rpcSubscriptions = createSolanaRpcSubscriptions(
+  "wss://api.mainnet.solana.com"
+);
+```
+
+```bash CLI
+solana config set --url https://api.mainnet.solana.com
+solana config get # to verify the connection
+```
+
+</CodeGroup>
+
+<Note>
+  Kehityksessä käytä devnetiä (`https://api.devnet.solana.com`) tai paikallista
+  validator-solmua, kuten [Surfpool](/developers/docs/intro/installation/surfpool-cli-basics).
+</Note>
+
+## Yleiset RPC-metodit
+
+Nämä ovat maksuvirroissa yleisimmin käytetyt [RPC-metodit](/developers/docs/rpc).
+
+### Tilitietojen hakeminen
+
+[`getAccountInfo`](/developers/docs/rpc/http/getaccountinfo) palauttaa minkä tahansa tilin SOL-saldon,
+omistajan, datan ja muut metatiedot. Sen `data`-kenttä on
+`[base64String, "base64"]`-monikko: muunna merkkijono tavuiksi
+`getBase64Codec`-funktiolla ja pura ne sitten tilin koodekilla, kuten
+`getTokenCodec` token account -tileille.
+
+<CodeGroup>
+
+```ts Kit
+const accountInfo = await rpc
+  .getAccountInfo(address("7v45FoihixmfocS3LbANUrEGZQKEJ7QQUg8K9jtZd3St"), {
+    encoding: "base64"
+  })
+  .send();
+
+// `value` is null when the account does not exist
+if (!accountInfo.value) throw new Error("Account not found");
+
+// `data` is a `[base64String, "base64"]` tuple
+const dataBytes = getBase64Codec().encode(accountInfo.value.data[0]);
+const parsedTokenData = getTokenCodec().decode(dataBytes);
+
+console.log(parsedTokenData);
+```
+
+```bash CLI
+solana account 7v45FoihixmfocS3LbANUrEGZQKEJ7QQUg8K9jtZd3St
+```
+
+</CodeGroup>
+
+### Token-saldojen hakeminen
+
+[`getTokenAccountBalance`](/developers/docs/rpc/http/gettokenaccountbalance) palauttaa
+token account -tilin saldon:
+
+<CodeGroup>
+
+```ts Kit
+const balance = await rpc.getTokenAccountBalance(tokenAccountAddress).send();
+
+console.log(balance.value.uiAmount); // Human-readable (e.g., 100.50)
+console.log(balance.value.amount); // Base units (e.g., "100500000")
+```
+
+```bash CLI
+spl-token balance --address 7v45FoihixmfocS3LbANUrEGZQKEJ7QQUg8K9jtZd3St
+```
+
+</CodeGroup>
+
+### Transaktioiden rakentaminen
+
+Jokainen transaktio tarvitsee tuoreen blockhashin. Hae sellainen metodilla
+[`getLatestBlockhash`](/developers/docs/rpc/http/getlatestblockhash):
+
+<CodeGroup>
+
+```ts Kit
+const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
+```
+
+```bash CLI
+curl https://api.mainnet.solana.com -X POST -H "Content-Type: application/json" -d '
+  {"jsonrpc":"2.0","id":1,"method":"getLatestBlockhash","params":[{"commitment":"finalized"}]}
+'
+```
+
+</CodeGroup>
+
+> Blockhash vanhenee 150 lohkon jälkeen, eli noin 30 sekunnissa, kun yhden slot-yksikön kesto on 200 ms. Hae uusi heti ennen
+> allekirjoittamista ja lähettämistä.
+
+### Transaktion tilan tarkistaminen
+
+Tarkista, että transaktio on viimeistelty, metodilla
+[`getSignatureStatuses`](/developers/docs/rpc/http/getsignaturestatuses):
+
+<CodeGroup>
+
+```ts Kit
+const status = await rpc.getSignatureStatuses([signature]).send();
+
+const result = status.value[0];
+// result.confirmationStatus: "processed" | "confirmed" | "finalized"
+```
+
+```bash CLI
+solana confirm <SIGNATURE>
+# For more details:
+solana confirm <SIGNATURE> -v
+```
+
+</CodeGroup>
+
+### Transaktion tietojen hakeminen
+
+Hae vahvistetun transaktion tiedot metodilla
+[`getTransaction`](/developers/docs/rpc/http/gettransaction):
+
+<CodeGroup>
+
+```ts Kit
+const transaction = await rpc
+  .getTransaction(signature, {
+    encoding: "json",
+    maxSupportedTransactionVersion: 1
+  })
+  .send();
+```
+
+```bash CLI
+solana transaction-history <ADDRESS> --limit 1 -v
+# Or decode a specific transaction:
+solana confirm <SIGNATURE> -v
+```
+
+</CodeGroup>
+
+### Transaktiohistoria
+
+Listaa osoitteen viimeisimmät transaktiot metodilla
+[`getSignaturesForAddress`](/developers/docs/rpc/http/getsignaturesforaddress):
+
+<CodeGroup>
+
+```ts Kit
+const signatures = await rpc
+  .getSignaturesForAddress(walletAddress, { limit: 10 })
+  .send();
+```
+
+```bash CLI
+solana transaction-history <ADDRESS> --limit 10
+```
+
+</CodeGroup>
+
+> Lisätietoja webhookeista ja maksujen reaaliaikaisesta tunnistamisesta on kohdassa
+> [Maksujen vastaanottaminen](/developers/docs/payments/accept-payments).
+
+## Julkisen datan tutkiminen
+
+Jokainen transaktio, token account -tili ja mint on julkinen. Lohkoketjuselaimella, kuten
+[Solana Explorer](https://explorer.solana.com), [SolanaFM](https://solana.fm),
+[Solscan](https://solscan.io) tai [Orb](https://www.orbmarkets.io/), voit
+varmistaa maksun, tarkastaa saldoja, selvittää epäonnistuneita transaktioita ja tarkistaa
+mintin tarjonnan, desimaalit ja valtuudet ilman koodin kirjoittamista. Esimerkiksi:
+
+- [USDC mint](https://explorer.solana.com/address/EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v):
+  tarjonta, haltijat ja transaktiot
+- [USDC-siirto](https://explorer.solana.com/tx/3d2mQChCbqM5iogAN5PZw7KGZuVtQq3LbwU8hk55u4iUvYH1XJ7SQVQpWwoZj43MtthBqGBoqGBe9fn4Bo1VznjG):
+  yhden maksun tiedot
+- [USDG token account](https://explorer.solana.com/address/7v45FoihixmfocS3LbANUrEGZQKEJ7QQUg8K9jtZd3St):
+  yhden lompakon USDG-saldo ja transaktiohistoria

@@ -1,0 +1,218 @@
+---
+title: PDA-аккаунты
+sidebarTitle: "PDA-аккаунты"
+description:
+  Создавайте ончейн-аккаунты по PDA-адресам Solana с помощью invoke_signed и ограничения init в Anchor. Схема проверки invoke_signed и паттерны создания PDA в Anchor с примерами кода.
+type: tutorial
+prerequisites:
+  - /developers/docs/core/pda
+  - /developers/docs/core/pda/pda-derivation
+  - /developers/docs/core/cpi
+related:
+  - /developers/docs/core/cpi/cpi-with-pda
+  - /developers/docs/core/accounts/account-types
+  - /developers/docs/core/programs/program-deployment
+---
+
+{/* TOC: PDA Signing via invoke_signed, Create a PDA Account */}
+
+<Info>
+  **Кратко**
+
+  Создавайте PDA-аккаунты через `invoke_signed`, передавая seeds этого PDA. Подписать от имени PDA может только программа-владелец. Ограничение `init` в Anchor автоматизирует создание PDA-аккаунта.
+</Info>
+
+## Подписание от имени PDA через `invoke_signed`
+
+Когда программе нужно подписать от имени PDA во время CPI, она использует
+`invoke_signed` с seeds этого PDA. Рантайм проверяет, что seeds порождают
+ожидаемый PDA с использованием **ID вызывающей программы**, благодаря чему
+подписать может только программа-владелец. Полную схему проверки см. в разделе
+[Подписание PDA](/developers/docs/core/cpi/cpi-cost-model#pda-signing).
+
+<Security title="Control what a PDA signature authorizes">
+  Рантайм проверяет, что ваша программа является владельцем PDA, но не проверяет,
+  для чего используется подпись. Внутри `invoke_signed` вызываемая программа может
+  сделать всё, что позволяет подпись этого PDA, поэтому:
+
+  - Формируйте signer seeds из проверенных аккаунтов и сохранённого состояния, но никогда
+    из необработанных instruction data. Если seeds передаёт вызывающая сторона, она
+    сможет выбрать, какой из ваших PDA подпишет вызов.
+  - Проверяйте ID программы, которую вызываете, до подписания (см.
+    [CPI](/developers/docs/core/cpi)).
+  - Заново выводите PDA и сравнивайте его с переданным аккаунтом, чтобы подпись
+    относилась именно к нужному вам аккаунту.
+</Security>
+
+## Создание PDA-аккаунта
+
+Вывод PDA и создание аккаунта по PDA-адресу — это две отдельные операции. После
+вывода адреса аккаунт нужно создать явно.
+
+Чтобы создать аккаунт по PDA-адресу, программа, выводящая PDA, вызывает инструкцию
+`create_account` программы System Program через [`invoke_signed`](/developers/docs/core/cpi), передавая
+seeds этого PDA, чтобы рантайм мог проверить полномочия программы над этим
+адресом.
+
+В примере ниже используется [фреймворк Anchor](https://www.anchor-lang.com/docs)
+для создания нового аккаунта с program-derived address. Программа содержит
+одну инструкцию `initialize`, которая создаёт новый аккаунт,
+где будут храниться адрес пользователя и
+bump seed, использованный для вывода PDA.
+
+Чтобы запустить этот пример локально с помощью Anchor CLI:
+
+1. Создайте проект с программой в одном файле и тестом на Mocha:
+
+   ```bash Terminal
+   anchor init pda-account --template single --test-template mocha
+   cd pda-account
+   ```
+
+2. Замените `programs/pda-account/src/lib.rs` программой ниже, а
+   `tests/pda-account.ts` — тестом.
+3. Укажите в `declare_id!` программы ID программы вашего проекта:
+
+   ```bash Terminal
+   anchor keys sync
+   ```
+
+   Без этого шага `anchor build` лишь выдаст предупреждение
+   `Program ID mismatch detected`, а `anchor test` завершится с ошибкой, например
+   `DeclaredProgramIdMismatch` (Anchor 1.1.2) или
+   `This program may not be used for executing instructions`.
+
+4. Соберите программу и запустите тест:
+
+   ```bash Terminal
+   anchor test
+   ```
+
+```rs Program highlight={12,14,27,29,40-41}
+use anchor_lang::prelude::*;
+
+declare_id!("75GJVCJNhaukaa2vCCqhreY31gaphv7XTScBChmr1ueR");
+
+#[program]
+pub mod pda_account {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        let account_data = &mut ctx.accounts.pda_account;
+        // store the address of the `user`
+        account_data.user = *ctx.accounts.user.key;
+        // store the canonical bump
+        account_data.bump = ctx.bumps.pda_account;
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    #[account(
+        init,
+        // define the seeds to derive the PDA
+        seeds = [b"data", user.key().as_ref()],
+        // use the canonical bump
+        bump,
+        payer = user,
+        space = 8 + DataAccount::INIT_SPACE // 8 bytes for Anchor account discriminator
+    )]
+    pub pda_account: Account<'info, DataAccount>,
+    pub system_program: Program<'info, System>,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct DataAccount {
+    pub user: Pubkey,
+    pub bump: u8,
+}
+```
+
+Ограничение `init` указывает Anchor
+[вызвать System Program](/developers/docs/core/programs/builtin-programs#the-system-program),
+чтобы создать новый аккаунт, используя PDA в качестве адреса. Для создания PDA
+используются следующие seeds:
+
+- Фиксированная строка: "data"
+- Адрес аккаунта пользователя, переданный в инструкции
+- Канонический bump seed
+
+В этом примере для ограничения bump значение не задано, поэтому Anchor использует
+`find_program_address`, чтобы вывести PDA и найти bump.
+
+```rust pda_account
+#[account(
+    init,
+    seeds = [b"data", user.key().as_ref()],
+    bump,
+    payer = user,
+    space = 8 + DataAccount::INIT_SPACE // 8 bytes for Anchor account discriminator
+)]
+pub pda_account: Account<'info, DataAccount>,
+```
+
+Приведённый ниже тестовый файл содержит транзакцию, которая вызывает инструкцию
+`initialize` для создания нового аккаунта с
+program-derived address. В файле есть код для
+вывода PDA.
+
+Кроме того, пример показывает, как получить данные нового аккаунта,
+который будет создан.
+
+```ts Test
+import * as anchor from "@anchor-lang/core";
+import { Program } from "@anchor-lang/core";
+import { PdaAccount } from "../target/types/pda_account";
+import { PublicKey } from "@solana/web3.js";
+
+describe("pda-account", () => {
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.PdaAccount as Program<PdaAccount>;
+  const user = provider.wallet as anchor.Wallet;
+
+  // Derive the PDA address using the seeds specified on the program
+  const [PDA] = PublicKey.findProgramAddressSync(
+    [Buffer.from("data"), user.publicKey.toBuffer()],
+    program.programId
+  );
+
+  it("Is initialized!", async () => {
+    const transactionSignature = await program.methods
+      .initialize()
+      .accounts({
+        user: user.publicKey
+      })
+      .rpc();
+
+    console.log("Transaction Signature:", transactionSignature);
+  });
+
+  it("Fetch Account", async () => {
+    const pdaAccount = await program.account.dataAccount.fetch(PDA);
+    console.log(JSON.stringify(pdaAccount, null, 2));
+  });
+});
+```
+
+<Warning>
+  Если вызвать инструкцию `initialize` повторно с тем же адресом `user`
+  в качестве seed, транзакция завершится ошибкой. Это происходит потому, что по
+  выведенному адресу уже существует аккаунт.
+</Warning>
+
+<Security title="Reinitialization with init_if_needed">
+  Ограничение `init` в Anchor завершается ошибкой, если аккаунт существует, — это и есть
+  описанное выше поведение. `init_if_needed` срабатывает в обоих случаях и запускает ваш
+  обработчик на уже существующем аккаунте. Если обработчик безусловно записывает начальное
+  состояние, вызывающая сторона может сбросить действующий аккаунт, например перезаписать
+  сохранённый `user` или обнулить баланс. Используйте `init`, где это возможно; при
+  использовании `init_if_needed` проверяйте, не инициализирован ли аккаунт, прежде чем
+  записывать в него данные.
+</Security>

@@ -1,0 +1,212 @@
+---
+title: Pikaopas
+description:
+  Opi käyttämään litesvm-token crate -pakettia SPL-tokenien testaamiseen
+---
+
+[Katso `litesvm-token` crates.io-sivustolla](https://crates.io/crates/litesvm-token)
+
+## Asennus
+
+Varmista, että sinulla on kaikki tarvittavat riippuvuudet:
+
+```bash
+cargo add --dev litesvm litesvm-token solana-sdk@4 spl-token spl-associated-token-account
+cargo add --dev solana-system-interface --features bincode
+```
+
+## SPL-tokenien perusteet
+
+Solanassa token account -tilin luominen on kaksivaiheinen prosessi.
+
+<Steps>
+<Step title="Luo Mint Account -tili">
+- Ei sisällä token-saldoa 
+- Sisältää kaikki tokenin yleiset tiedot, kuten kokonaistarjonnan, desimaalit, valtuudet jne.
+- Jokaista tokenia kohden on yksi Mint Account -tili
+- Omistaja on Token Program (Tokenkeg tai Token-2022)
+</Step>
+
+<Step title="Luo token account -tili">
+- Tallentaa tietyn SPL-tokenin saldon 
+- Sisältää viittauksen Mint Account -tiliin, joka määrittää, mikä SPL-token tilillä on 
+- Yhtä Mint Account -tiliä kohden voi olla useita token account -tilejä 
+- Omistaja on se, jolla on hallinta tilin sisältämiin tokeneihin 
+</Step>
+</Steps>
+
+## Token account -tilien tyypit
+
+### Tavallinen token account -tili
+
+Tietyn SPL-tokenin saldosi tallentuu token account -tilille:
+
+```rust
+// Can create token accounts at ANY address
+let token_account = Keypair::new();  // Random address
+let create_ix = system_instruction::create_account(
+    &payer.pubkey(),
+    &token_account.pubkey(),  // Any address you want
+    rent,
+    165,  // Token account size
+    &spl_token::id(),
+);
+let init_ix = spl_token::instruction::initialize_account(
+    &spl_token::id(),
+    &token_account.pubkey(),
+    &mint,
+    &owner.pubkey(),
+)?;
+```
+
+<Columns cols={2}>
+  <Card title="Edut" icon="check">
+    - Samalle mintille/omistajalle voi luoda useita tilejä
+    - Joustava – voi käyttää mitä tahansa osoitetta
+  </Card>
+
+  <Card title="Haitat" icon="x">
+    - Ei deterministinen – osoitteita on seurattava manuaalisesti
+    - Vastaanottajan täytyy kertoa, mille tilille lähetetään
+    - Aiheuttaa sekaannusta, kun tilejä on useita
+  </Card>
+</Columns>
+
+<Info>
+  **Milloin käyttää:** Väliaikaiset/escrow-tilit, ohjelman omistamat tilit, joissa on mukautettu
+  logiikka, tilanteet, joissa tarvitset useita tilejä samalle tokenille, edistyneet DeFi-
+  strategiat.
+</Info>
+
+### Associated Token Account (ATA)
+
+ATA on token account -tili, jonka osoite on deterministinen PDA-osoite:
+
+```rust
+// ATA address is ALWAYS the same for owner + mint
+let ata = get_associated_token_address(&owner.pubkey(), &mint);
+// Address derived from: [owner_pubkey, token_program_id, mint]
+```
+
+Näin ATA-osoite johdetaan:
+
+```rust
+// The ATA address is a PDA of the Associated Token Program;
+// the account itself is owned by the Token Program
+let (ata, bump) = Pubkey::find_program_address(
+    &[
+        owner.as_ref(),
+        spl_token::id().as_ref(),
+        mint.as_ref(),
+    ],
+    &spl_associated_token_account::id(),  // ATA program
+);
+```
+
+<Columns cols={2}>
+  <Card title="Edut" icon="check">
+    - Yksi kanoninen tili omistajan ja mintin muodostamaa paria kohden
+    - Deterministinen – kuka tahansa voi laskea osoitteen
+    - Yksinkertaistaa maksuja – tarvitaan vain lompakon osoite + mint
+    - Vakiintunut käytäntö kaikissa Solana-sovelluksissa
+  </Card>
+
+  <Card title="Haitat" icon="x">
+    - Omistajaa/mintiä kohden voi olla vain YKSI ATA (tarkoituksella)
+  </Card>
+</Columns>
+
+<Info>
+  **Suositeltu useimpiin tapauksiin:** Lompakkosovellukset, DeFi-protokollat, NFT-
+  omistukset, maksujärjestelmät ja kaikki käyttäjälle näkyvät token-siirrot.
+</Info>
+
+## Pikaesimerkki
+
+Tässä on täydellinen esimerkki tokenin mintin luomisesta ja tokenien mintaamisesta:
+
+```rust
+use litesvm::LiteSVM;
+use litesvm_token::{
+    get_spl_account,
+    spl_token::{native_mint::DECIMALS, state::Account as TokenAccount},
+    CreateAccount, CreateMint, MintTo, Transfer,
+};
+use solana_sdk::{
+    native_token::LAMPORTS_PER_SOL,
+    signature::{Keypair, Signer},
+};
+
+#[test]
+fn test_create_and_mint_tokens() {
+    let mut svm = LiteSVM::new();
+
+    // Create payer account and fund it
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10 * LAMPORTS_PER_SOL).unwrap();
+
+    // Create a new SPL token mint with the payer as the mint authority
+    let mint = CreateMint::new(&mut svm, &payer)
+        .authority(&payer.pubkey())
+        .decimals(DECIMALS)
+        .send()
+        .unwrap();
+
+    // Create a token account for the payer
+    let token_account = CreateAccount::new(&mut svm, &payer, &mint)
+        .owner(&payer.pubkey())
+        .send()
+        .unwrap();
+
+    // Mint tokens into the payer's token account
+    MintTo::new(&mut svm, &payer, &mint, &token_account, 1000)
+        .owner(&payer)
+        .send()
+        .unwrap();
+
+    // Verify balance
+    let token_account: TokenAccount = get_spl_account(&svm, &token_account).unwrap();
+    let account_balance = token_account.amount;
+    assert_eq!(account_balance, 1000)
+}
+```
+
+## Keskeiset käsitteet
+
+### Tokenin desimaalit
+
+Useimmat tokenit käyttävät desimaaleja murto-osien esittämiseen:
+
+```rust
+// SOL has 9 decimals
+let one_sol = 10_u64.pow(9);  // 1_000_000_000 lamports
+
+// USDC has 6 decimals
+let one_usdc = 10_u64.pow(6); // 1_000_000 micro-USDC
+
+// Always account for decimals in calculations
+let amount_tokens = 100;
+let amount_raw = amount_tokens * 10_u64.pow(decimals as u32);
+```
+
+### Tilien väliset suhteet
+
+Tilien välisten suhteiden ymmärtäminen on olennaista:
+
+- **Mint Account**: Määrittää tokenin (tarjonta, desimaalit, valtuudet)
+- **Token Account**: Sisältää tietyn omistajan tokenit
+- **Associated Token Account**: Deterministinen token account -tili omistajan ja mintin
+  parille
+- **Mint-valtuus**: Voi luoda uusia tokeneita
+- **Freeze-valtuus**: Voi jäädyttää token account -tilejä (valinnainen)
+
+## Vianmääritys
+
+### Yleiset virheet
+
+| Virhe                       | Syy                                               | Ratkaisu                                |
+| --------------------------- | --------------------------------------------------- | --------------------------------------- |
+| `AccountNotFound`           | Yritetään käyttää tiliä, jota ei ole olemassa         | Varmista, että tili on luotu ennen käyttöä    |
+| `AccountAlreadyInitialized` | Yritetään alustaa jo alustettu tili | Tarkista, onko tili olemassa, ennen luomista |
+| `InsufficientFunds`         | Ei tarpeeksi lamports-yksiköitä rent-maksuun tai tokeneita siirtoon | Varmista riittävä rahoitus/mintaus       |
+| `OwnerMismatch`             | Tilin omistaja on väärä ohjelma                      | Tarkista oikea ohjelman ID tiliä luotaessa |

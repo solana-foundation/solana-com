@@ -1,0 +1,268 @@
+---
+title: Dil ve Sözdizimi
+description: Surfpool'un yönettiği dağıtımları (deployment) tanımlamak için txtx DSL'ini kullanın.
+---
+
+Bu, txtx dilinin dokümantasyonudur. Yazdığınız Runbook dosyaları hangi
+blokzincirlerin ve ağların kullanılacağını, hangi verilerin alınacağını ve hangi
+işlemlerin yayınlanacağını tanımlar. txtx dili ayrıca kaynaklar arasında
+bağımlılıklar tanımlamanıza ve tek bir bloktan birden fazla benzer yapı
+oluşturmanıza olanak tanır.
+
+## Sözdizimi
+
+Runbook'lar, aşağıdakine benzer bir dizi kod bloğu içerir:
+
+```hcl
+variable "query_path" {
+  description = "An input that can be edited in the web UI!"
+  value = "details"
+  editable = true
+}
+
+action "http_query" "std::send_http_request" {
+  description = "This action will make a GET request to the specified URL!"
+  url = "https://example.com/${variable.query_path.value}"
+}
+
+output "status_code" {
+  description = "This output will be displayed in the Outputs section of the web UI!"
+  value = action.http_query.status_code
+}
+```
+
+Her bloğun bir komut türü (bu örnekte `variable`, `action` ve
+`output`), bir referans adı (`"query_path"`, `"http_query"` ve
+`"status_code"`) ve bloğun iç verisi (`{ ... }` arasındaki her şey) vardır. Bazı
+komut türleri ayrıca bir komutun belirtilmesini de gerektirir
+(`"std::send_http_request"`). Bloğun iç verisi, belirtilen komut türü ve komut
+tarafından belirlenir.
+
+### Komut Referansları
+
+Bir komut, bağımlı komutlardan oluşan bir zincir kurmak için başka bir komutun
+çıktılarına referans verebilir. Bir Runbook'u çalıştırdığınızda Surfpool, her
+zaman doğru sırayla yürütülmelerini sağlamak için tüm komutların bir grafiğini
+oluşturur. Bu nedenle, bir Runbook oluştururken bağımlılık döngülerinden
+kaçınılması gerekir.
+
+Başka bir komutun çıktısına, bir blok içinde
+`command_type.ref_name.output_name` ile referans verilebilir. İşte birkaç örnek:
+
+```hcl
+variable "my_var" {
+  description = variable.another_var.value // references the `value` output of a `variable` named `another_var`
+  value = action.my_action.data // references the `data` output of an `action` named `my_action`
+}
+```
+
+### Fonksiyonlar
+
+[Standart kütüphane](/developers/docs/tools/surfpool/iac/std/functions), adlandırılmış argümanlarla tam komut blokları
+yazmak yerine satır içi yazılabilen bazı fonksiyonlar sağlar. Bu fonksiyonlar
+eklentiler (addon) aracılığıyla genişletilebilir.
+
+Bu fonksiyonlar açık fonksiyon çağrıları (ör. `add(1, 3)`) gibi görünebilir
+veya satır içi aritmetik işlemler (ör. `1 + 3`) gibi olabilir. Fonksiyonlar
+diğer komut çıktılarına referans verebilir veya yeni komut çıktılarında
+saklanabilir. İşte birkaç fonksiyon kullanan bir örnek:
+
+```hcl
+variable "one" {
+  value = 1
+}
+variable "two" {
+  value = 2
+}
+variable "addem_up" {
+  value = variable.one + variable.two
+}
+output "add_some_more" {
+  value = add(variable.addem_up + variable.one, variable.two)
+}
+```
+
+## Manifest ve CLI Girdileri
+
+Girdiler, Runbook'a CLI girdisi olarak iletilerek veya bir `txtx.yml` manifest
+dosyasında belirtilerek sağlanabilir. Aynı girdi hem CLI'da hem de manifestte
+verilirse CLI girdisi önceliklidir. CLI'ın nasıl kullanılacağı hakkında bilgi
+almak için [CLI dokümantasyonuna](/developers/docs/tools/surfpool/toolchain/cli) göz atın. Manifestte bu girdiler bir
+ortam anahtarına göre gruplanabilir; bu da aynı Runbook'u birden fazla ortamda
+kullanmayı kolaylaştırır.
+
+İşte ortam değişkenleri içeren örnek bir yapılandırma:
+
+```yaml
+---
+id: protocol-deployment
+name: protocol-deployment
+runbooks:
+  - name: Deploy Protocol
+    description: This runbook deploys the protocol.
+    location: ./deployment
+environments:
+  development:
+    network_id: localnet
+    rpc_api_url: http://localhost:8899
+  devnet:
+    network_id: devnet
+    rpc_api_url: https://api.devnet.solana.com
+  mainnet:
+    network_id: mainnet
+    rpc_api_url: https://api.mainnet.solana.com
+```
+
+Bu runbook tarafından yüklenen herhangi bir `.tx` dosyasında `input.network_id`
+ve `input.rpc_api_url` girdileri global kapsamda kullanılabilir olacaktır. Web
+Arayüzü bu runbook'u yüklediğinde, ilk eylem öğesi hangi ortamın yükleneceğini
+seçmenize olanak tanır. Yeni bir ortam seçmek, mevcut runbook'u yeniden yükler
+ve yeni ortam değişkenleri yürütmeye eklenir.
+
+### Durum Yönetimi
+
+Surfpool, Runbook yürütmeleri arasında durumu (state) yönetebilir. Kontrat
+dağıtımları çalıştırılırken durum yönetimi, kontrat kodundaki ve Runbook
+girdilerindeki değişiklikleri algılayarak Runbook'un yeniden yürütülmesi gerekip
+gerekmediğini belirlemek için kullanılabilir. Kontrat kodunda veya Runbook
+girdilerinde herhangi bir değişiklik yoksa Surfpool, Runbook'un yeniden
+yürütülmesini engeller.
+
+Durum yönetimini etkinleştirmek için `txtx.yml` dosyasında `state` değerini ve
+durum dosyasının saklanacağı bir `location` belirtin:
+
+```yaml
+runbooks:
+  - name: Deploy Protocol
+    location: ./deployment
+    state:
+      location: states
+```
+
+## Değişkenler
+
+Değişkenler, diğer yapılar tarafından kullanılabilecek ve kullanıcılar
+tarafından Web Arayüzü'nde düzenlenebilecek değerleri saklamak için
+kullanılabilir. Değişkenin `editable` alanı belirtilmemişse veya `false` olarak
+ayarlanmışsa, değişken Web Arayüzü'nde `Variables Review` bölümünde doğrulanabilir,
+yalnızca okunabilir bir değer olarak görünür. Ancak `editable` alanı `true`
+olarak ayarlanırsa, değişken Web Arayüzü'nde düzenlenebilir bir alan olarak
+görünür. İsteğe bağlı `description` alanı, değişkene ek bağlam eklemek için
+kullanılabilir. İşte örnek bir değişken:
+
+```hcl
+variable "my_var" {
+  description = "Enter your birthday"
+  value = "MM/DD/YYYY"
+  editable = true
+}
+```
+
+## Eklentiler ve Varsayılanlar
+
+Addon blokları, Runbook tarafından hangi eklentilerin kullanılacağını belirtmenizi
+sağlar. Addon bloğu içinde tanımlanan tüm alanlara, o eklentiye ait herhangi bir
+eylem referans verebilir. Bu sayede, o eklentinin özel eylemlerini kullanırken
+alanları atlayabilirsiniz. Aşağıdaki örnek `svm` eklentisini tanımlar ve
+`network_id` ile `rpc_api_url` alanlarını varsayılan olarak ayarlar:
+
+```hcl
+addon "svm" {
+  network_id = input.network_id
+  rpc_api_url = input.rpc_api_url
+}
+```
+
+Bu varsayılan bir `.tx` dosyasına eklendiğinde, SVM eklentisindeki eylemlerin
+hem `network_id` hem de `rpc_api_url` alanlarını atlaması mümkün olur.
+
+## Akışlar
+
+Akışlar (flow), bir Runbook'u her yürütme için farklı girdilerle birden fazla kez
+çalıştırmanıza olanak tanır. Flow bloğunda belirtilen tüm alanlara, o akışa ait
+herhangi bir eylem `flow.field_name` aracılığıyla referans verebilir. Bu,
+`addon` bloğuyla birlikte yararlı şekillerde kullanılabilir:
+
+```hcl
+// declare some flows
+flow "solana" {
+  rpc_api_url = "https://api.mainnet.solana.com"
+}
+flow "eclipse" {
+  rpc_api_url = "https://mainnetbeta-rpc.eclipse.xyz"
+}
+// declare the evm addon with
+addon "svm" {
+  network_id = "mainnet"
+  rpc_api_url = flow.rpc_api_url
+}
+// the rest of the runbook can now use the svm addon without specifying chain_id or rpc_api_url,
+// and will be executed once for each flow
+```
+
+## İmzalayıcılar
+
+Eklentiler, surfpool kullanılırken işlemleri imzalamanın çeşitli yollarını sunan
+imzalayıcılar (signer) tanımlayabilir. Bu imzalayıcılar; bir anımsatıcı ifade
+(mnemonic) veya gizli anahtar ile işlem imzalamak, kullanıcılardan web cüzdanlarını
+bağlamalarını ve Surfpool Web Arayüzü'nde imzalamalarını istemek, güvenli enclave
+aracılığıyla işlemleri asenkron imzalamak, çoklu imzalı (multisig) cüzdanlar
+tanımlamak ve daha fazlası için kullanılabilir. Her eklenti imzalayıcı
+uygulamasının kendi kullanım senaryoları ve dokümantasyonu vardır.
+
+İşte kullanımda olan bir imzalayıcı örneği:
+
+```hcl
+signer "alice" "svm::web_wallet" {
+  expected_address = input.expected_address
+}
+
+action "my_tx" "svm::process_instructions" {
+  ... instruction data
+  signers = [signer.alice]
+}
+```
+
+Bu örnek, `svm::web_wallet` imzalayıcısını kullanan `alice` adlı bir imzalayıcı
+tanımlar. Bu imzalayıcı tanımı, Web Arayüzü'nde bir cüzdan bağlamak, mesaj
+imzası aracılığıyla bir açık anahtar sağlamak ve tüm işlemleri bu cüzdanı
+imzalayıcı olarak kullanarak imzalamak için bir istem oluşturur.
+
+## Eylemler
+
+Eylemler (action), eklentiler ve [standart kütüphane](/developers/docs/tools/surfpool/iac/std/actions) tarafından
+tanımlanan çok amaçlı yapılardır. Her eylem; kendisine verilebilecek girdi
+kümesini (bazıları isteğe bağlı, bazıları zorunlu), eylemin her çağrısında ne
+olacağını ve eylem tarafından hangi çıktıların oluşturulacağını tanımlar. Bu
+çıktılara sonraki komutlar referans verebilir.
+
+Eylem türlerine bazı örnekler: http istekleri yapıp sonucu çıktı olarak vermek,
+işlem verisini belirli bir zincirin kodekine uyacak şekilde kodlamak, bir işlemi
+cüzdanla imzalayıp imzalanmış işlem baytlarını çıktı olarak vermek veya bir
+işlemi bir ağa yayınlamak.
+
+İşte örnek bir eylem:
+
+```hcl
+action "deploy_hello_world" "svm::deploy_program" {
+    description = "Deploy the hello_world program"
+    program = svm::get_program_from_anchor_project("hello_world")
+    authority = signer.authority
+    payer = signer.payer
+}
+output "signature" {
+  value = action.deploy_hello_world.signature
+}
+```
+
+## Çıktılar
+
+Output komutu, runbook yürütmesinin sonunda veri görüntülemek için kullanılabilir.
+İşte output komutuna bir örnek:
+
+```hcl
+output "my_output" {
+  description = "An example output. I hope it equals 8."
+  value = 4 + 4
+}
+```

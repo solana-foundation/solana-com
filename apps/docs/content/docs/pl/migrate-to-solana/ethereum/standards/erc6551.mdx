@@ -1,0 +1,174 @@
+---
+title: "ERC6551 na Solanie: konta powiązane z tokenem"
+sidebarTitle: "ERC6551: konta powiązane z tokenem"
+description: "Daj NFT własny portfel na Solanie dzięki PDA wyprowadzanemu z adresu mint danego NFT oraz programowi, który autoryzuje obecnego posiadacza."
+type: guide
+---
+
+ERC6551 daje każdemu NFT konto smart kontraktu, nad którym kontrolę ma właściciel NFT.
+Na Solanie uzyskasz ten sam efekt dzięki PDA wyprowadzanemu z adresu mint
+NFT oraz programowi, który pozwala obecnemu posiadaczowi działać w jego imieniu.
+
+## Co definiuje ERC6551 [#what-erc6551-defines]
+
+ERC6551 dodaje kontrakt rejestru, który wdraża kontrakt konta dla dowolnego tokena ERC721.
+Adres konta jest deterministyczny, a jego kod pozwala temu, kto jest właścicielem
+NFT, wykonywać z niego wywołania. Aktywa przechowywane na koncie przechodzą wraz z NFT,
+gdy zostanie ono sprzedane.
+
+<Steps>
+<Step title="Rejestr tworzy konto">
+
+Adres jest obliczany na podstawie implementacji, ID łańcucha, kontraktu NFT,
+ID tokena i salt.
+
+</Step>
+<Step title="Konto przechowuje aktywa">
+
+Może odbierać tokeny i inne NFT.
+
+</Step>
+<Step title="Właściciel wykonuje wywołania">
+
+Konto sprawdza `ownerOf(tokenId)` i przekazuje wywołanie dalej.
+
+</Step>
+<Step title="NFT zostaje sprzedane">
+
+Nowy właściciel kontroluje konto i wszystko, co się na nim znajduje.
+
+</Step>
+</Steps>
+
+## PDA dla każdego NFT [#pda-per-nft]
+
+[PDA](/developers/docs/core/pda) to adres wyprowadzany z ID programu oraz
+seeds. Użyj adresu mint NFT jako seed, a każde NFT otrzyma jeden deterministyczny
+adres. Nie jest potrzebna żadna transakcja rejestru: możesz wyprowadzić adres i od razu wysłać na niego
+SOL. Token accounts należące do PDA nadal trzeba jednak utworzyć
+i zasilić.
+
+```mermaid
+flowchart TD
+    P["Wallet program<br/>Verifies the holder, then signs for the PDA"]
+    P -->|derives| P0["NFT wallet PDA<br/>Seeds: a prefix and the mint address"]
+    P -->|derives| P1["Token accounts<br/>Owned by the PDA"]
+    P -->|derives| P2["SOL balance<br/>Held by the PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a7f6f7b2ca47">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm-light.svg" alt="One program gives every NFT a wallet." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a7f6f7b2ca47-sm.svg" alt="One program gives every NFT a wallet." />
+</div>
+
+<p className="sol-caption">Jeden program daje portfel każdemu NFT.</p>
+
+| ERC6551 | Solana |
+| --- | --- |
+| Kontrakt rejestru | Wyprowadzenie PDA, bez transakcji |
+| Kontrakt implementacji konta | Twój program portfela, wdrożony jednokrotnie |
+| Sprawdzenie `ownerOf(tokenId)` | Sprawdzenie, czy token account podpisującego zawiera NFT |
+| `execute()` | Instrukcja, która podpisuje w imieniu PDA w CPI |
+
+## Autoryzuj obecnego posiadacza [#authorize-the-holder]
+
+Program musi udowodnić, że podpisujący posiada NFT, zanim zadziała w imieniu PDA.
+W Anchor te sprawdzenia wyrażają ograniczenia kont: mint jest NFT z
+podażą równą 1 i 0 miejsc dziesiętnych, token account należy do podpisującego, dotyczy
+tego mintu i zawiera jedyną jednostkę.
+
+```rust
+#[derive(Accounts)]
+pub struct Execute<'info> {
+    pub holder: Signer<'info>,
+
+    // Only an NFT qualifies: one unit, no decimals.
+    #[account(
+        constraint = nft_mint.supply == 1 && nft_mint.decimals == 0 @ WalletError::NotAnNft,
+    )]
+    pub nft_mint: InterfaceAccount<'info, Mint>,
+
+    // Proves that the signer holds the NFT right now.
+    #[account(
+        token::mint = nft_mint,
+        token::authority = holder,
+        constraint = nft_token_account.amount == 1 @ WalletError::NotHolder,
+    )]
+    pub nft_token_account: InterfaceAccount<'info, TokenAccount>,
+
+    /// CHECK: The NFT's wallet. Only this program can sign for it.
+    #[account(seeds = [b"nft-wallet", nft_mint.key().as_ref()], bump)]
+    pub nft_wallet: UncheckedAccount<'info>,
+}
+```
+
+Po pomyślnym przejściu sprawdzeń instrukcja wywołuje inny program za pomocą
+`CpiContext::new_with_signer` i seeds PDA. Może na przykład przetransferować
+tokeny z token account należącego do PDA. Sam transfer opisano w [CPI
+dla tokenów](/developers/docs/tokens/advanced/cpi).
+
+## Porównanie [#comparison]
+
+<Columns cols={2}>
+<Card title="ERC6551">
+
+- Rejestr wdraża jeden kontrakt konta na każde NFT.
+- Konto może wywoływać dowolny kontrakt z dowolnymi danymi calldata.
+- Działa z istniejącymi kolekcjami ERC721 bez żadnych zmian.
+
+</Card>
+<Card title="Solana">
+
+- Jeden program obsługuje każde NFT, a wyprowadzenie PDA nie wymaga transakcji.
+- To program określa, jakie działania może wykonać PDA, ponieważ każde CPI wymaga
+  wymienienia swoich kont.
+- Działa z każdym NFT, które ma adres mint, bez modyfikowania NFT.
+
+</Card>
+</Columns>
+
+## Pułapki do sprawdzenia [#pitfalls]
+
+Przejrzyj je przed wdrożeniem programu portfela.
+
+- Sprawdź, czy mint jest NFT: podaż równa 1, 0 miejsc dziesiętnych i brak uprawnień
+  do mintowania, które pozwalałyby wyemitować więcej. W przypadku NFT Metaplex to master edition
+  przechowuje to uprawnienie. W przeciwnym razie więcej niż jeden posiadacz może przejść
+  sprawdzenie dla tego samego portfela.
+- Sprawdź ilość, mint i właściciela token account z NFT. Token
+  account z zerowym saldem nadal istnieje po sprzedaży NFT.
+- Zapisz na stałe prefiks seed w programie, aby wywołujący nie mógł wyprowadzić PDA
+  do innego celu.
+- Ogranicz, które programy może wywoływać PDA, albo weryfikuj ID każdego programu docelowego.
+  Instrukcja execute o nieograniczonym zakresie pozwala PDA portfela podpisywać w imieniu dowolnego programu
+  przekazanego przez wywołującego, w tym złośliwego, dostarczonego przez front end.
+- Ostrzegaj kupujących, że zawartość portfela przechodzi wraz z NFT. Sprzedawca może opróżnić
+  portfel tuż przed sprzedażą, dlatego niech transakcja kupującego sprawdza
+  jego zawartość.
+- W przypadku Metaplex Core lub skompresowanych NFT weryfikuj własność za pomocą konta
+  lub dowodu zgodnego z tym standardem, ponieważ nie mają one token account.
+
+## Kolejne kroki [#next-steps]
+
+<Columns cols={3}>
+<Card title="Program Derived Addresses" href="/developers/docs/core/pda" arrow>
+
+Dowiedz się, jak seeds i bumps służą do wyprowadzania adresu.
+
+</Card>
+<Card title="ERC721 na Solanie" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+Porównaj standardy NFT dostępne na Solanie.
+
+</Card>
+<Card title="ERC4337 na Solanie" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Zbuduj inteligentny portfel z użyciem tego samego wzorca PDA.
+
+</Card>
+</Columns>

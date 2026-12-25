@@ -1,0 +1,86 @@
+---
+title: 稀疏默克尔树
+description:
+  Private Channels 如何使用稀疏默克尔树防止提现时的双花
+---
+
+<Info>
+  用户和开发者无需直接与 SMT 交互;排除证明由 `operator-private-channel` 服务自动计算并提交。本页面是面向运营方以及所有构建运营方工具的开发者的参考资料。
+</Info>
+
+<Info>
+  本页面记录的是 solana-private-channels 在提交 `c9e2240` 时的稀疏默克尔树设计,该版本即部署到 devnet 的程序源码(参见[安装](/developers/docs/tools/private-channels/quickstart/installation))。自提交 `46a8e24`(2026-09-09)起,上游 `main` 分支改用链上提现位图,从 `main` 生成的客户端不再包含 SMT 参数或 `ResetSmtRoot`。
+</Info>
+
+## 目的
+
+Private Channels 使用稀疏默克尔树(SMT)来保证每个提现 nonce 只能被结算一次。运营方调用 `ReleaseFunds` 时,必须提供两个证明:一个是针对当前根证明该 nonce 尚不存在的排除证明,另一个是证明该 nonce 存在于调用方提供的新根中的包含证明。只有两项检查都通过后,程序才会存储新的根,从而使今后任何重复使用该 nonce 的尝试都可被证明无效。
+
+## 树参数
+
+- 树高度:`16`
+- 最大叶子数:`65,536`(2^16)
+- 哈希函数: SHA-256
+- 空叶子值:`[0u8; 32]`(32 个零字节)
+- 非空叶子值:`SHA256([1u8; 32])`,以常量 `NON_EMPTY_LEAF_HASH` 存储
+
+```text
+                        Root Hash (32 bytes)
+                       /                    \
+                 Hash(L, R)                Hash(L, R)
+                /         \                /         \
+          Hash(L, R)   Hash(L, R)   Hash(L, R)   Hash(L, R)
+          /      \      /      \      /      \      /      \
+        ...    ...    ...    ...    ...    ...    ...    ...
+       /  \   /  \   /  \   /  \   /  \   /  \   /  \   /  \
+   Leaf0  1  2   3  4   5  6   7  8   9  10 11 12 13 14 15 ...
+   (nonces recorded as leaf positions using their value modulo 65536)
+```
+
+## 叶子结构
+
+每笔提现恰好占用一个叶子。叶子位置由以下方式确定:
+
+```
+leaf_position = transaction_nonce % 65536
+```
+
+当叶子的值等于 `NON_EMPTY_LEAF_HASH`(即 `SHA256([1u8; 32])`)时,该叶子被视为非空。空叶子则全为零。
+
+## Nonce 与叶子位置
+
+`ReleaseFunds` 中的 `transaction_nonce` 是一个 `u64`。它在树中的位置为 `nonce % 65536`,其预期纪元为 `nonce / 65536`。链上程序会验证计算出的纪元是否等于 `Instance.current_tree_index`;不匹配时会抛出 `InvalidTransactionNonceForCurrentTreeIndex`。
+
+## 树轮换
+
+```text
+Tree Index 0 (nonces 0-65,535)              Tree Index 1 (nonces 65,536-131,071)
+┌────────────────────────────┐             ┌────────────────────────────┐
+│ Root: 0x8fe6...            │             │  Root: 0x8fe6... (reset)   │
+│ Nonces Used: 65,536/65,536 │   Rotate    │  Nonces Used: 0/65,536     │
+│ Status: FULL               │   ──────>   │  Status: ACTIVE            │
+└────────────────────────────┘             └────────────────────────────┘
+         (Tree exhausted)                          (Fresh tree)
+```
+
+SMT 的容量固定为 65,536 个叶子。运营方服务通过检查 `nonce % 65536 == 0`(且 `nonce > 0`)来判断是否需要轮换;该边界标志着新纪元的开始。此时,`operator-private-channel` 会在提交下一个 `ReleaseFunds` 之前调用 `ResetSmtRoot`:
+
+- `Instance.current_tree_index` 递增
+- 提现根重置为空树
+- 上一棵树纪元中的 nonce 全部失效
+
+运营方服务还会在每次调用 `ReleaseFunds` 之前,验证其本地 SMT 根与链上的 `Instance.withdrawal_transactions_root` 是否一致;若不一致,将触发安全关停,而不是提交可能无效的证明。
+
+树轮换由存储在链上的 `Instance.current_tree_index: u64` 跟踪。
+
+## ReleaseFunds 中的验证
+
+`ReleaseFunds` 中的 `sibling_proofs` 参数恰好为 `[u8; 512]`:16 个兄弟哈希 × 每个 32 字节,与树高度 16 相匹配。
+
+链上验证流程依次执行两项独立检查:
+
+1. `verify_smt_exclusion_proof` 针对当前的 `Instance.withdrawal_transactions_root`,证明该 nonce 叶子目前为空
+2. `verify_smt_inclusion_proof` 证明该 nonce 叶子存在于调用方提供的 `new_withdrawal_root` 参数中
+3. 只有两项检查都通过,程序才会将 `new_withdrawal_root` 存储为新的 `Instance.withdrawal_transactions_root` 并释放代币
+
+任一检查失败都会抛出 `InvalidSmtProof`。第 3 步中的根更新与每次 `ReleaseFunds` 调用是原子性的。

@@ -1,0 +1,168 @@
+---
+title: Een transfer versturen
+description:
+  Verstuur een offchain SPL-tokentransfer via de Private Channels-gateway
+---
+
+## Overzicht
+
+Channel-transfers zijn standaard SPL-tokentransfers die naar de gateway worden verzonden -
+er is geen speciale transferinstructie voor Private Channels. De gateway stuurt
+de transactie door naar de write node, die deze uitvoert op de offchain
+accounts-laag van het channel. Transfers worden bevestigd wanneer de sequencer ze verwerkt,
+niet wanneer een Solana-blok wordt bevestigd, en verschijnen niet op Mainnet.
+
+## Schakel je wallet-RPC om
+
+Schakel, voordat je een transfer verstuurt, het RPC-endpoint van je wallet om naar de gateway-URL
+in plaats van Solana Devnet:
+
+```
+http://localhost:8899
+```
+
+Transacties die naar een openbare Solana-RPC worden gestuurd, komen terecht op het Solana-cluster (hier devnet),
+niet op het channel.
+
+## Authenticatie
+
+Als je de stack hebt gestart zonder `--profile auth` (de standaard devnet-configuratie),
+werkt de gateway in open modus en is er geen token vereist -
+sla dit gedeelte over.
+
+Wanneer de Auth Service is ingeschakeld (`JWT_SECRET` is ingesteld op de gateway), vereisen alle
+verzoeken een JWT-bearertoken in de `Authorization`-header:
+
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+Zie **[Authenticatie & rollen](/developers/docs/tools/private-channels/concepts/auth)** voor
+hoe je je registreert, inlogt en een token verkrijgt.
+
+## Een transfer bouwen en versturen
+
+Als het associated token account van de ontvanger nog niet bestaat op het channel,
+voeg dan vóór de transfer een `createAssociatedTokenAccountIdempotent`-instructie toe.
+De onderstaande code behandelt beide gevallen:
+
+<Note>
+  `transactionSigner` moet een `TransactionSendingSigner` zijn, zoals een wallet-signer van
+  `@solana/kit-plugin-wallet`. Met een gewone `KeyPairSigner` geeft
+  `assertIsTransactionMessageWithSingleSendingSigner` de fout `No
+  TransactionSendingSigner was identified` en wordt er niets verzonden. Vervang voor keypair-
+  scripts de laatste twee aanroepen door `signTransactionMessageWithSigners`
+  plus `sendAndConfirmTransactionFactory`, of gebruik `client.sendTransaction([...])`.
+</Note>
+
+```typescript
+import {
+  address,
+  createSolanaRpc,
+  pipe,
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  setTransactionMessageLifetimeUsingBlockhash,
+  appendTransactionMessageInstruction,
+  signAndSendTransactionMessageWithSigners,
+  assertIsTransactionMessageWithSingleSendingSigner,
+  getBase58Decoder
+} from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  getCreateAssociatedTokenIdempotentInstruction,
+  getTransferInstruction
+} from "@solana-program/token";
+
+const TOKEN_PROGRAM_ADDRESS = address(
+  "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+);
+
+// Point to the gateway, not a public Solana RPC
+const privateChannelRpc = createSolanaRpc("http://localhost:8899");
+
+// Derive source and destination associated token accounts
+const [sourceAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(senderAddress),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const [destinationAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(recipientAddress),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const transferInstruction = getTransferInstruction({
+  source: sourceAta,
+  destination: destinationAta,
+  authority: transactionSigner,
+  amount: 1_000_000n // 1 USDC (6 decimals)
+});
+
+// Create the destination ATA on the channel if it does not exist yet
+const destinationAtaInfo = await privateChannelRpc
+  .getAccountInfo(destinationAta, { encoding: "base64" })
+  .send();
+
+const { value: latestBlockhash } = await privateChannelRpc
+  .getLatestBlockhash({ commitment: "confirmed" })
+  .send();
+
+// Sent to the Private Channels gateway (not Solana RPC directly), which
+// expects the legacy transaction format - do not switch this to version 0.
+const transactionMessage = !destinationAtaInfo.value
+  ? pipe(
+      createTransactionMessage({ version: "legacy" }),
+      (m) => setTransactionMessageFeePayerSigner(transactionSigner, m),
+      (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+      (m) =>
+        appendTransactionMessageInstruction(
+          getCreateAssociatedTokenIdempotentInstruction({
+            payer: transactionSigner,
+            ata: destinationAta,
+            owner: address(recipientAddress),
+            mint: address(mintAddress)
+          }),
+          m
+        ),
+      (m) => appendTransactionMessageInstruction(transferInstruction, m)
+    )
+  : pipe(
+      createTransactionMessage({ version: "legacy" }),
+      (m) => setTransactionMessageFeePayerSigner(transactionSigner, m),
+      (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+      (m) => appendTransactionMessageInstruction(transferInstruction, m)
+    );
+
+assertIsTransactionMessageWithSingleSendingSigner(transactionMessage);
+
+const signatureBytes =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+const signature = getBase58Decoder().decode(signatureBytes);
+console.log("Transfer signature:", signature);
+```
+
+## De transfer verifiëren
+
+Vraag het channel-saldo van de ontvanger op via de gateway om te bevestigen dat de
+transfer is aangekomen:
+
+```typescript
+const [recipientAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(recipientAddress),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const balance = await privateChannelRpc
+  .getTokenAccountBalance(recipientAta)
+  .send();
+console.log(balance.value.uiAmountString);
+```
+
+## Volgende stappen
+
+**[Tegoeden opnemen](/developers/docs/tools/private-channels/quickstart/withdraw)** -
+neem tokens op naar je Solana-wallet

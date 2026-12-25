@@ -1,0 +1,232 @@
+---
+title: "ERC721 trên Solana: NFT không cần contract"
+sidebarTitle: "ERC721: Token không thể thay thế"
+description: "Ánh xạ ERC721 sang NFT trên Solana: địa chỉ mint thay cho token ID, metadata Metaplex, các tiêu chuẩn NFT, chuyển NFT và ví dụ @solana/kit."
+type: guide
+---
+
+Một bộ sưu tập ERC721 là một contract theo dõi ai sở hữu từng token ID. Một NFT
+trên Solana là một tập hợp account riêng, được xác định bằng địa chỉ riêng của nó,
+và không tồn tại contract bộ sưu tập nào. Hướng dẫn này ánh xạ từng khái niệm
+ERC721 sang khái niệm tương đương trên Solana.
+
+## Cách NFT hoạt động trên Solana [#how-nfts-work]
+
+Trong mô hình NFT gốc của Solana, một NFT là một token có nguồn cung bằng một.
+[Token Program](/developers/docs/tokens) sở hữu mint và token account của người nắm giữ, còn một
+metadata account bổ sung tên, ký hiệu và URI. Không tồn tại token ID: mỗi NFT có
+địa chỉ mint riêng.
+
+Nếu bạn chưa đọc [hướng dẫn ERC20](/developers/docs/migrate-to-solana/ethereum/standards/erc20), hãy bắt đầu từ đó.
+Hướng dẫn này giải thích về mint account và token account, những thứ mà NFT tái sử dụng.
+
+| Thành phần | ERC721 | Solana |
+| --- | --- | --- |
+| Định danh | Địa chỉ contract cộng với `tokenId` | Địa chỉ mint của NFT |
+| Quyền sở hữu | Một ánh xạ chủ sở hữu (owner mapping) trong contract | Chủ sở hữu của token account đang giữ một đơn vị duy nhất |
+| Metadata | `tokenURI()` trên contract | Một metadata account chứa tên, ký hiệu và URI |
+| Bộ sưu tập | Contract | Một NFT bộ sưu tập mà mỗi mục tham chiếu đến và được xác minh bởi authority của bộ sưu tập |
+| Giới hạn nguồn cung | Logic của contract | Nguồn cung bằng 1 với 0 chữ số thập phân. Master edition account nắm giữ mint authority, nên không thể mint thêm. |
+| Tiền bản quyền (royalty) | ERC2981, không bắt buộc đối với các sàn giao dịch | Một khoản phí người bán (seller fee) trong metadata. Một số tiêu chuẩn chỉ cho phép chuyển NFT đến các chương trình có trả khoản phí này. |
+
+## Chọn tiêu chuẩn NFT [#standards]
+
+ERC721 chỉ là một interface. Solana có nhiều tiêu chuẩn NFT, và chúng đánh đổi
+giữa mức độ hỗ trợ của ví, chi phí và tính năng:
+
+<Columns cols={2}>
+<Card title="Metaplex Token Metadata" href="/developers/docs/tokens/metaplex" arrow>
+
+Một mint của Token Program với nguồn cung bằng 1, cùng các metadata account và edition account.
+Được các ví và sàn giao dịch hỗ trợ rộng rãi.
+
+</Card>
+<Card title="Metaplex Core" href="https://www.metaplex.com/docs/smart-contracts/core">
+
+Mỗi NFT một account, với các plugin cho royalty, đóng băng và thuộc tính.
+Chi phí mint thấp hơn vì tạo ít account hơn.
+
+</Card>
+<Card title="NFT nén (Compressed NFT)" href="https://www.metaplex.com/docs/smart-contracts/bubblegum-v2">
+
+Chỉ có hash của mỗi NFT được lưu onchain, trong một Merkle tree account do
+Metaplex Bubblegum quản lý. Các indexer cung cấp dữ liệu NFT. Phù hợp với các bộ
+sưu tập có số lượng mục rất lớn.
+
+</Card>
+<Card title="Token Extensions" href="/developers/docs/tokens/extensions/dynamic-metadata-nft" arrow>
+
+Một mint của Token Extensions lưu metadata ngay trên mint, không cần chương trình
+metadata riêng.
+
+</Card>
+</Columns>
+
+Phần còn lại của hướng dẫn này dùng Metaplex Token Metadata, tiêu chuẩn gần nhất
+với cách các nhà phát triển ERC721 nghĩ về mint và chuyển token. NFT Core và NFT
+nén dùng các instruction riêng cho cùng những thao tác này.
+
+## Các hàm ERC721 trên Solana [#function-map]
+
+Với Token Metadata, các hàm ERC721 được ánh xạ sang các thao tác đọc account và
+các instruction của Token Program.
+
+| ERC721 | Solana | Cách ánh xạ |
+| --- | --- | --- |
+| `name()`, `symbol()` | Các trường metadata | Đọc `name` và `symbol` từ metadata account của NFT. |
+| `tokenURI()` | `uri` của metadata | Đọc `uri` từ metadata account. Nó trỏ đến JSON offchain chứa hình ảnh và các thuộc tính. |
+| `ownerOf()` | Chủ sở hữu token account | Tìm token account đang giữ một đơn vị duy nhất của NFT và đọc owner của nó. |
+| `balanceOf()` | Một truy vấn indexer | Liệt kê các NFT của một ví thông qua nhà cung cấp RPC hỗ trợ Digital Asset Standard (DAS) API. |
+| `transferFrom()` | `TransferChecked` | Chuyển 1 đơn vị với 0 chữ số thập phân đến token account của người nhận. |
+| `safeTransferFrom()` | Không có tương đương | Solana không có callback phía người nhận. Giao dịch chuyển được gửi đến một token account phải tồn tại sẵn, nhưng không có gì kiểm tra xem chủ sở hữu của nó có thể di chuyển NFT hay không, vì vậy bạn cần tự xác minh địa chỉ người nhận. |
+| `approve()` | Một delegate | Phê duyệt một delegate trên token account của NFT. |
+| `setApprovalForAll()` | Không có tương đương | Việc ủy quyền được thực hiện theo từng token account. Không có operator nào có thể di chuyển mọi NFT mà một ví đang nắm giữ. |
+
+## Mint một NFT [#mint-an-nft]
+
+Mint một token ERC721 là gọi một hàm trên contract bộ sưu tập. Mint bằng Token
+Metadata sẽ tạo các account của NFT trong một giao dịch. Các SDK xây dựng những
+instruction này cho bạn, và các bước dưới đây cho thấy chúng làm gì:
+
+<Steps>
+<Step title="Tạo mint">
+
+Tạo một mint account với 0 chữ số thập phân. Địa chỉ của nó xác định NFT.
+
+</Step>
+<Step title="Mint một đơn vị">
+
+Mint chính xác 1 token vào token account của người nắm giữ đầu tiên.
+
+</Step>
+<Step title="Gắn metadata">
+
+Tạo metadata account với tên, ký hiệu và một URI trỏ đến JSON offchain. Đặt
+collection, tức là địa chỉ mint của một NFT bộ sưu tập. Sau đó authority của bộ
+sưu tập sẽ xác minh mục này, và các ứng dụng chỉ tin cậy những tham chiếu bộ sưu
+tập đã được xác minh.
+
+</Step>
+<Step title="Tạo master edition">
+
+Master edition account tiếp quản mint authority, nhờ đó nguồn cung giữ nguyên ở
+mức 1.
+
+</Step>
+</Steps>
+
+## Đọc dữ liệu NFT [#read-nft-data]
+
+Lấy metadata account để biết tên, ký hiệu và URI. Để tìm chủ sở hữu, hãy tra cứu
+token account đang giữ NFT và đọc trường `owner` của nó. Việc tra cứu đó gọi
+`getTokenLargestAccounts`, mà các endpoint RPC công khai từ chối với lỗi giới hạn
+tốc độ, vì vậy ví dụ sử dụng URL của một nhà cung cấp RPC:
+
+```ts
+import { address, createSolanaRpc } from "@solana/kit";
+import { fetchToken } from "@solana-program/token";
+import { fetchMetadataFromSeeds } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+const rpc = createSolanaRpc("<RPC_PROVIDER_URL>");
+const mint = address("<NFT_MINT_ADDRESS>");
+
+// name(), symbol(), and tokenURI()
+const metadata = await fetchMetadataFromSeeds(rpc, { mint });
+console.log(metadata.data.name, metadata.data.symbol, metadata.data.uri);
+
+// ownerOf(): the owner of the token account that holds the single unit
+const { value } = await rpc.getTokenLargestAccounts(mint).send();
+const [largest] = value;
+if (largest?.amount !== "1") throw new Error("No token account holds this NFT");
+const tokenAccount = await fetchToken(rpc, largest.address);
+console.log(tokenAccount.data.owner);
+```
+
+<Note>
+
+**Dùng indexer cho các truy vấn về chủ sở hữu và bộ sưu tập**
+
+Những câu hỏi như ai sở hữu một NFT, một ví đang giữ những NFT nào, hay những NFT
+nào thuộc một bộ sưu tập đều liên quan đến nhiều account. Các nhà cung cấp RPC trả
+lời chúng thông qua [Digital Asset Standard API](https://www.metaplex.com/docs/dev-tools/das-api),
+API này cũng bao gồm NFT Core và NFT nén.
+
+</Note>
+
+## Chuyển và phê duyệt [#transfer]
+
+Chuyển một NFT cũng giống như [chuyển token](/developers/docs/migrate-to-solana/ethereum/standards/erc20#transfer)
+đối với token có thể thay thế, với số lượng 1 và 0 chữ số thập phân. Hãy tạo
+associated token account của người nhận trong cùng giao dịch nếu nó chưa tồn tại.
+
+```ts
+getTransferCheckedInstruction({
+  source, // the current holder's token account
+  mint,
+  destination, // the recipient's token account
+  authority: holder,
+  amount: 1n,
+  decimals: 0,
+});
+```
+
+<Warning>
+
+**Một số NFT không dùng cách chuyển token thông thường**
+
+[Programmable
+NFTs](https://www.metaplex.com/docs/smart-contracts/token-metadata/pnfts) được
+chuyển thông qua chương trình Token Metadata để các quy tắc royalty được áp dụng.
+NFT Core và NFT nén có các instruction chuyển riêng. Hãy kiểm tra tiêu chuẩn
+trước khi xây dựng giao dịch.
+
+</Warning>
+
+Các sàn giao dịch trên Ethereum yêu cầu `setApprovalForAll`. Các sàn giao dịch
+trên Solana hoạt động theo từng NFT: người nắm giữ phê duyệt một PDA của chương
+trình sàn giao dịch làm [delegate](/developers/docs/tokens/basics/approve-delegate) trên token
+account của NFT đó, hoặc chuyển NFT vào một escrow account do chương trình kiểm soát.
+
+## Đánh đổi [#tradeoffs]
+
+<Columns cols={2}>
+<Card title="ERC721: Một contract cho mỗi bộ sưu tập">
+
+- Mỗi bộ sưu tập có thể tùy chỉnh logic mint và chuyển token.
+- Các token ID nằm trong một contract duy nhất, nên các event và các hàm liệt kê
+  (enumeration) tùy chọn của contract đó bao quát toàn bộ bộ sưu tập.
+- Mỗi bộ sưu tập là một lần triển khai cần được rà soát riêng.
+- Royalty phụ thuộc vào việc mỗi sàn giao dịch có tuân thủ ERC2981 hay không.
+
+</Card>
+<Card title="NFT trên Solana: Chương trình dùng chung, một địa chỉ cho mỗi NFT">
+
+- Mint là một giao dịch tương tác với các chương trình đã được kiểm toán.
+- Mỗi NFT là một tập hợp account riêng, nên các truy vấn về bộ sưu tập cần có indexer.
+- Có nhiều tiêu chuẩn, và các ví cùng sàn giao dịch phải hỗ trợ tiêu chuẩn bạn
+  chọn.
+- Programmable NFT và các plugin của Core có thể giới hạn việc chuyển NFT chỉ đến
+  các chương trình có trả royalty.
+
+</Card>
+</Columns>
+
+## Các bước tiếp theo [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 trên Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Tìm hiểu về mint account, token account và cách chuyển token.
+
+</Card>
+<Card title="Metadata Metaplex" href="/developers/docs/tokens/metaplex" arrow>
+
+Tạo và cập nhật metadata account của một token.
+
+</Card>
+<Card title="Hướng dẫn đầy đủ" href="/developers/docs/migrate-to-solana/ethereum/complete-guide">
+
+Ôn lại về account, chương trình và PDA.
+
+</Card>
+</Columns>

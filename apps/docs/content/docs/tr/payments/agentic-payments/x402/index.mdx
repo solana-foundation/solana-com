@@ -1,0 +1,380 @@
+---
+title: Solana üzerinde x402
+sidebarTitle: "x402 nasıl çalışır?"
+description:
+  Solana üzerinde SPL token'ları ile ödemesi gerçekleştirilen, ödeme korumalı HTTP API'leri için güncel bir x402 V2 istemcisi ve kaynak sunucusu oluşturun.
+"og:title": Build x402 V2 Payments on Solana
+"twitter:title": Build x402 V2 Payments on Solana
+---
+
+[x402](https://www.x402.org/), internet kaynakları için açık bir ödeme protokolüdür. Kaynak sunucusu, kabul edilen
+ödeme seçenekleriyle birlikte `402 Payment Required` yanıtı döndürür; uyumlu bir istemci
+seçeneklerden birini imzalar ve isteği yeniden dener.
+
+Bu rehber x402 V2'yi kullanır. V1 entegrasyonlarında `X-PAYMENT` gibi başlıklar ve
+`solana-devnet` gibi ağ adları kullanılıyordu. Yeni bir entegrasyonda bu V1 alanlarını
+kullanmayın.
+
+[Bir uç noktayı ödeme duvarının arkasına alın](/developers/docs/payments/paywall-api) eğitimi bilerek bir istisnadır:
+V1 akışını (`X-PAYMENT`) `@solana/kit` üzerinde elle oluşturur; böylece bir sunucunun
+yaptığı her kontrolü görebilirsiniz. [Canlıya geçiş adımı](/developers/docs/payments/paywall-api/go-live), bu sunucuyu burada
+anlatılan V2 SDK'sına taşır.
+
+Tüm akışı önce denemek için
+[Bir ajanın ödeme yapmasına izin verin (x402)](/developers/docs/payments/pay-sh#let-an-agent-pay-x402)
+rehberini izleyin ve yerel bir sandbox API'ye karşı bir ödeme yapın.
+
+## Protokol rolleri
+
+x402, HTTP uygulamasını ödeme mutabakatı altyapısından ayırır:
+
+- **İstemci** bir kaynak ister, desteklenen bir ödeme gereksinimini seçer,
+  bir ödeme yükü (payload) imzalar ve isteği yeniden dener.
+- **Kaynak sunucusu** kaynağı ve kabul ettiği ödemeleri tanımlar. İsteği
+  yalnızca doğrulama başarılı olduktan sonra karşılar.
+- **Facilitator** isteğe bağlı olarak ödeme yüklerini doğrular ve işlemleri
+  gönderir. Bir kaynak sunucusu kendi facilitator'ı olarak da çalışabilir.
+
+## HTTP V2 akışı
+
+HTTP taşıması, base64 ile kodlanmış protokol nesnelerini üç başlıkta taşır:
+
+| Yön        | Başlık              | Değer                                  |
+| ---------------- | ------------------- | -------------------------------------- |
+| Sunucudan istemciye | `PAYMENT-REQUIRED`  | Bir `PaymentRequired` nesnesi             |
+| İstemciden sunucuya | `PAYMENT-SIGNATURE` | İmzalı bir `PaymentPayload`              |
+| Sunucudan istemciye | `PAYMENT-RESPONSE`  | Doğrulama ve mutabakat sonucu |
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Resource server
+    participant Facilitator
+    participant Solana
+    Client->>API: GET /weather
+    API-->>Client: 402 with PAYMENT-REQUIRED
+    Note over Client,API: Client picks a requirement and checks its spend limits
+    Client->>API: GET /weather with PAYMENT-SIGNATURE
+    API->>Facilitator: POST /verify
+    Facilitator-->>API: Valid payment authorization
+    API->>Facilitator: POST /settle
+    Facilitator->>Solana: Submit transaction
+    Solana-->>Facilitator: Confirmed transaction
+    Facilitator-->>API: Settlement result
+    API-->>Client: 200 with the weather and PAYMENT-RESPONSE
+    %% focal: GET /weather with PAYMENT-SIGNATURE
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="10ff8f40eee2">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-light.svg" alt="x402 V2 Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2.svg" alt="x402 V2 Flow" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-sm-light.svg" alt="x402 V2 Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/10ff8f40eee2-sm.svg" alt="x402 V2 Flow" />
+</div>
+
+<p className="sol-caption">x402 V2 Akışı</p>
+
+Protokol nesneleri taşıma verisidir. Kodlanmış başlıkları dize birleştirme ile
+ayrıştırmayın veya oluşturmayın; bir x402 istemci ya da sunucu kitaplığı kullanın.
+
+## Solana ağları ve varlıkları
+
+x402 V2, ağları
+[CAIP-2](https://chainagnostic.org/CAIPs/caip-2) tanımlayıcılarıyla belirtir:
+
+| Ağ | Tanımlayıcı                                |
+| ------- | ----------------------------------------- |
+| Mainnet | `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` |
+| Devnet  | `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1` |
+
+Bu CAIP-2 tanımlayıcıları protokol tanımlayıcılarıdır; Solana `getGenesisHash` RPC
+yönteminin döndürdüğü tam değer değildir. Bir mainnet RPC'si
+`5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d` değerini döndürür. Bir RPC'nin
+mainnet'e bağlı olduğunu kontrol ederken yanıtını bu tam genesis hash ile karşılaştırın,
+ardından x402'yi yukarıdaki tabloda yer alan mainnet CAIP-2 tanımlayıcısıyla yapılandırın.
+
+Solana gereksinimleri, SPL veya Token-2022 mint'ini `asset` içinde, alıcıyı `payTo`
+içinde ve tutarı token temel birimleriyle belirtir. `"$0.01"` gibi bir fiyat dizesini
+kabul ederseniz, sunucu kitaplığı bunu yapılandırılmış varsayılan stablecoin'e çözümler.
+
+Başlıca Solana şemaları şunlardır:
+
+- **`exact`**: İstemci, gereksinimde belirtilen tam tutarı yetkilendirir. Sabit fiyatlı
+  kaynaklar ve istek başına API çağrıları için kullanın.
+- **`upto`**: İstemci bir üst sınır yetkilendirir ve satıcı gerçek kullanımı bu sınıra
+  kadar tahsil eder. Yalnızca istemci, sunucu ve facilitator'ın tümü Solana `upto`
+  uygulamasını destekliyorsa kullanın.
+
+Şema desteği yalnızca sözdizimsel değil, operasyoneldir. Bir `(scheme, network)`
+çiftini duyurmadan önce, kaynak sunucunuzun ve facilitator'ınızın bu çifti
+üretimde doğrulayıp ödemesini tamamlayabildiğinden emin olun.
+
+## Express kaynak sunucusu oluşturun
+
+Bir proje oluşturun ve x402 V2 paketlerini yükleyin. `"type": "module"` ayarı, bu
+sayfadaki betiklerin üst düzey `await` kullanmasını sağlar:
+
+```bash
+npm init -y && npm pkg set type=module
+npm install @x402/core @x402/express @x402/svm express
+npm install --save-dev @types/express tsx
+```
+
+Bir Solana alıcısı ve bir x402 facilitator URL'si ayarlayın, ardından bir rotayı koruyun:
+
+```ts server.ts
+import express from "express";
+import { HTTPFacilitatorClient } from "@x402/core/server";
+import { paymentMiddleware, x402ResourceServer } from "@x402/express";
+import { ExactSvmScheme } from "@x402/svm/exact/server";
+
+const network = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
+const payTo = process.env.SOLANA_PAY_TO;
+const facilitatorUrl = process.env.FACILITATOR_URL;
+
+if (!payTo || !facilitatorUrl) {
+  throw new Error("Set SOLANA_PAY_TO and FACILITATOR_URL");
+}
+
+const facilitator = new HTTPFacilitatorClient({ url: facilitatorUrl });
+const resourceServer = new x402ResourceServer(facilitator).register(
+  network,
+  new ExactSvmScheme()
+);
+
+const app = express();
+
+app.use(
+  paymentMiddleware(
+    {
+      "GET /weather": {
+        accepts: [
+          {
+            scheme: "exact",
+            price: "$0.001",
+            network,
+            payTo
+          }
+        ],
+        description: "Weather data",
+        mimeType: "application/json"
+      }
+    },
+    resourceServer
+  )
+);
+
+app.get("/weather", (_req, res) => {
+  res.json({ weather: "sunny", temperature: 21 });
+});
+
+app.listen(4021, () => {
+  console.log("x402 API listening on http://127.0.0.1:4021");
+});
+```
+
+Sunucuyu alıcı cüzdanınız ve bir facilitator ile başlatın. Devnet'te
+`https://x402.org/facilitator` adresindeki herkese açık facilitator'ı kullanabilirsiniz.
+Bu facilitator, Solana devnet üzerinde `exact` şemasını destekler ve bir ödemenin
+mutabakatını yaparken ağ ücretini öder:
+
+```bash
+SOLANA_PAY_TO=<YOUR_WALLET_ADDRESS> FACILITATOR_URL=https://x402.org/facilitator npx tsx server.ts
+```
+
+Sıradan bir istek artık bir V2 ödeme gereksinimi alır:
+
+```bash
+curl -i http://127.0.0.1:4021/weather
+```
+
+Bir istemcinin bu örneği tamamlayabilmesi için, facilitator'ın `/supported` uç noktasında
+(`curl https://x402.org/facilitator/supported`) yapılandırılan Solana ağı için `exact`
+desteğini listelemesi gerekir.
+
+Rotayı duyurmadan önce, kabul edilen mint için alıcının associated token account'unu
+oluşturun. Bunu kurulum sırasında idempotent biçimde hazırlayın ve rent'i hangi hesabın
+karşılayacağına karar verin. Bir facilitator mutabakat işlemi ücretlerini üstlenebilir,
+ancak bu, alıcı hesabını oluşturacağı veya rent'ini karşılayacağı anlamına gelmez.
+
+Bu betik, `SOLANA_PAY_TO` için devnet USDC hesabını idempotent create talimatıyla
+oluşturur; bu yüzden tekrar çalıştırmak hiçbir şeyi değiştirmez. `~/.config/solana/id.json`
+konumundaki Solana CLI keypair'i rent'i öder; bu hesaba [faucet.solana.com](https://faucet.solana.com)
+adresinden devnet SOL yükleyin:
+
+```bash
+npm install @solana/kit@^8 @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/token
+```
+
+```ts create-recipient-account.ts
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import {
+  address,
+  createClient,
+  createKeyPairSignerFromBytes
+} from "@solana/kit";
+import { solanaDevnetRpc } from "@solana/kit-plugin-rpc";
+import { signer } from "@solana/kit-plugin-signer";
+import {
+  findAssociatedTokenPda,
+  getCreateAssociatedTokenIdempotentInstructionAsync,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const payTo = address(process.env.SOLANA_PAY_TO!);
+const usdcMint = address("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
+const payer = await createKeyPairSignerFromBytes(
+  new Uint8Array(
+    JSON.parse(readFileSync(`${homedir()}/.config/solana/id.json`, "utf8"))
+  )
+);
+
+const client = createClient().use(signer(payer)).use(solanaDevnetRpc());
+
+// Succeeds whether or not the account already exists
+await client.sendTransaction([
+  await getCreateAssociatedTokenIdempotentInstructionAsync({
+    payer,
+    owner: payTo,
+    mint: usdcMint
+  })
+]);
+
+const [recipientAccount] = await findAssociatedTokenPda({
+  owner: payTo,
+  mint: usdcMint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+console.log("Recipient USDC account:", recipientAccount);
+```
+
+## Ödemeden haberdar bir istemci oluşturun
+
+fetch istemcisini ve Solana imzalayıcı bağımlılıklarını yükleyin. `@x402/svm`,
+`@solana/kit` 8 veya üzeri gerektirir:
+
+```bash
+npm install @scure/base @solana/kit@^8 @x402/fetch @x402/svm
+```
+
+İstemci, `SOLANA_PRIVATE_KEY` içinden base58 gizli anahtar olarak okuduğu tek kullanımlık
+bir devnet keypair'i ile imzalar. Bir tane oluşturmak için Solana CLI'yı kullanın ve
+kodlayın (bunu, `@scure/base` paketinin yüklü olduğu proje klasöründe çalıştırın):
+
+```bash
+solana-keygen new --no-bip39-passphrase --outfile client.json
+export SOLANA_PRIVATE_KEY=$(node --input-type=module -e '
+import { base58 } from "@scure/base";
+import { readFileSync } from "node:fs";
+console.log(base58.encode(new Uint8Array(JSON.parse(readFileSync("client.json", "utf8")))));
+')
+```
+
+[Circle faucet](https://faucet.circle.com) üzerinden Solana Devnet'i seçerek istemcinin adresine
+(`solana-keygen pubkey client.json`) devnet USDC gönderin. İstemcinin SOL'a ihtiyacı
+yoktur: işlem ücretini facilitator öder.
+
+Aşağıdaki istemci, Solana şemasını kaydetmeden önce yalnızca `0.01` USDC'ye
+(`10,000` temel birim) kadar olan devnet USDC gereksinimlerini kabul eder:
+
+```ts client.ts
+import { base58 } from "@scure/base";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+import { x402Client, wrapFetchWithPayment } from "@x402/fetch";
+import { ExactSvmScheme } from "@x402/svm/exact/client";
+
+const secret = process.env.SOLANA_PRIVATE_KEY;
+
+if (!secret) {
+  throw new Error("Set SOLANA_PRIVATE_KEY for this development example");
+}
+
+const signer = await createKeyPairSignerFromBytes(base58.decode(secret));
+const client = new x402Client();
+
+client.registerPolicy((_version, requirements) =>
+  requirements.filter(
+    ({ network, asset, amount }) =>
+      network === "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" &&
+      asset === "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU" &&
+      BigInt(amount) <= 10_000n
+  )
+);
+client.register("solana:*", new ExactSvmScheme(signer));
+
+const fetchWithPayment = wrapFetchWithPayment(fetch, client);
+const response = await fetchWithPayment("http://127.0.0.1:4021/weather");
+
+if (!response.ok) {
+  throw new Error(`Request failed with ${response.status}`);
+}
+
+console.log(await response.json());
+console.log(response.headers.get("PAYMENT-RESPONSE"));
+```
+
+Sunucu çalışırken bir istek için ödeme yapın:
+
+```bash
+npx tsx client.ts
+```
+
+<Danger>
+  **Üretimde kısıtlı bir imzalayıcı kullanın**
+
+  Ortam değişkenindeki bir anahtar yalnızca tek kullanımlık bir geliştirme hesabı için
+  kabul edilebilir. Üretimdeki ajanlar, ham özel anahtar materyali yerine ödeme başına ve
+  kümülatif limitleri olan bir imzalama arayüzü almalıdır.
+</Danger>
+
+## Doğrulama gereksinimleri
+
+Solana `exact` şeması için doğrulama, bir işlemin geçerli bir imzaya sahip olduğunu
+kontrol etmekten daha fazlasını içerir. Doğrulayıcı; beklenen talimat düzenini, tutarı,
+mint'i, alıcının associated token account'unu, transfer yetkilisini, compute-budget
+sınırlarını ve ücret ödeyen (fee-payer) kısıtlamalarını zorunlu kılmalıdır.
+
+Ayrıca şunları da doğrulayın:
+
+- Yük, seçilen gereksinimle ve istenen kaynakla eşleşiyor.
+- Ağ ve varlık, hizmetiniz tarafından izin verilenler listesinde.
+- Yetkilendirmenin süresi dolmamış ve yeniden oynatılmamış (replay edilmemiş).
+- Mutabakat, talep karşılanmadan önce gereken onay düzeyine ulaşıyor.
+- Yeniden deneme, aynı satın alımın iki kez tamamlanmasına veya karşılanmasına yol açamıyor.
+
+Kısmi bir işlem doğrulayıcısı yazmak yerine referans SDK'yı veya uyumlu bir
+uygulamayı kullanın.
+
+## Sonraki adımlar
+
+<Columns cols={2}>
+  <Card title="Eğitim: Bir uç noktayı ödeme duvarının arkasına alın" href="/developers/docs/payments/paywall-api">
+    Yerel bir ağda, her ödeme kontrolü görünür biçimde, adım adım ödeme duvarlı bir uç
+    nokta oluşturun.
+  </Card>
+  <Card
+    title="Bir ajanın ödeme yapmasına izin verin (x402)"
+    href="/developers/docs/payments/pay-sh#let-an-agent-pay-x402"
+  >
+    Gerçek fon taşımadan, yerel bir sandbox API'ye karşı bir x402 V2 ödemesi
+    tamamlayın.
+  </Card>
+  <Card title="Bir x402 Facilitator'ı olun" href="/developers/docs/tools/x402-facilitator" arrow>
+    Yönetilen, kendi kendine barındırılan ve süreç içi doğrulama ile mutabakat
+    yaklaşımlarını karşılaştırın.
+  </Card>
+  <Card title="x402'yi Kora ile kullanın" href="/developers/docs/tools/kora/guides/x402" arrow>
+    Solana işlem politikası ve ücret sponsorluğu Kora tarafından sağlanan bir referans
+    facilitator çalıştırın.
+  </Card>
+</Columns>
+
+## Protokol referansları
+
+- [x402 protokol spesifikasyonu](https://github.com/x402-foundation/x402/blob/main/specs/x402-specification-v2.md)
+- [x402 HTTP taşıması](https://github.com/x402-foundation/x402/blob/main/specs/transports-v2/http.md)
+- [Solana için x402 exact şeması](https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_svm.md)

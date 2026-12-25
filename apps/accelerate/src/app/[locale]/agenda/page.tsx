@@ -21,8 +21,8 @@ export async function generateMetadata({
     path: "/hong-kong/agenda",
     title: t("hongKongAgenda.title"),
     description: t("hongKongAgenda.description"),
-    siteTitle: t("site.title"),
-    siteDescription: t("site.description"),
+    siteTitle: t("series.title"),
+    siteDescription: t("series.description"),
     keywords: [
       "Solana Accelerate APAC Hong Kong agenda",
       "Hong Kong Solana conference schedule",

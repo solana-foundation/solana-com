@@ -1,0 +1,325 @@
+---
+title: Uwierzytelnianie i role
+description:
+  Uwierzytelnianie JWT i kontrola dostępu oparta na rolach w Private Channels
+---
+
+## Przegląd
+
+Private Channels zawiera opcjonalną usługę Auth Service, która ogranicza dostęp do gatewaya
+za pomocą uwierzytelniania JWT i kontroli dostępu opartej na rolach (RBAC). Gdy
+uwierzytelnianie jest wyłączone, gateway akceptuje wszystkie połączenia. Gdy jest włączone,
+klienci muszą przedstawiać prawidłowy JWT w każdym żądaniu.
+
+Ta strona jest przeznaczona dla obu grup odbiorców:
+
+- **Deweloperzy** - rejestracja, logowanie, weryfikacja portfela oraz wysyłanie
+  uwierzytelnionych żądań
+- **Operatorzy** - włączanie usługi uwierzytelniania, konfigurowanie `JWT_SECRET` oraz
+  przydzielanie roli `operator`
+
+## Włączanie uwierzytelniania
+
+Uwierzytelnianie włącza się, ustawiając `JWT_SECRET` (niepusty) zarówno na
+gatewayu, jak i w usłudze Auth Service. Usługa Auth Service wymaga również
+`AUTH_DATABASE_URL`.
+
+Gdy `JWT_SECRET` nie jest ustawiony, gateway działa w trybie otwartym; token nie jest
+wymagany.
+
+> **Docker Compose:** Usługa uwierzytelniania jest profilem Docker Compose i **nie jest
+> uruchamiana domyślnie**. Aby ją uwzględnić, przekaż `--profile auth` do polecenia
+> `docker compose`, dodając `--env-file .env`, aby sekrety takie jak
+> `JWT_SECRET` i `POSTGRES_PASSWORD` zostały faktycznie rozwiązane (Compose wyłącza
+> automatyczne wczytywanie `.env`, gdy tylko zostanie przekazana jakakolwiek flaga `--env-file`):
+>
+> ```bash
+> docker compose -f docker-compose.devnet.yml --env-file versions.env --env-file .env.devnet --env-file .env --profile auth up -d
+> ```
+
+## API usługi Auth Service
+
+Wszystkie endpointy znajdują się pod `/auth`. Usługa uwierzytelniania nasłuchuje na `AUTH_PORT`
+(domyślnie `8903`).
+
+### `POST /auth/register`
+
+Tworzy nowe konto. Wszyscy użytkownicy są rejestrowani z rolą `user`.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+- Nazwa użytkownika: 5-32 znaki, alfanumeryczne oraz `_` i `-`
+- Hasło: 6-128 znaków
+- Zwraca utworzonego użytkownika; hasło nigdy nie jest zwracane
+
+### `POST /auth/login`
+
+Uwierzytelnia użytkownika i zwraca podpisany JWT ważny przez 24 godziny.
+
+```json
+{ "username": "alice", "password": "hunter2" }
+```
+
+Zwraca `{ "token": "<jwt>" }`. Zarówno błędna nazwa użytkownika, jak i błędne hasło zwracają
+`401`, co zapobiega wyliczaniu nazw użytkowników.
+
+### `POST /auth/challenge-wallet`
+
+Żąda wyzwania do podpisania, aby udowodnić posiadanie portfela Solana. Wymaga
+prawidłowego JWT; żądanie nie ma treści.
+
+Zwraca wiadomość, nonce i czas wygaśnięcia. Wyzwanie wygasa po 10 minutach. Podpisz
+pole `message` dokładnie w takiej postaci, w jakiej zostało zwrócone; zawiera ono identyfikator użytkownika i nonce:
+
+```json
+{
+  "message": "PrivateChannel wallet verification\nuser: <uuid>\nnonce: <uuid>\nexpires: <unix>",
+  "nonce": "<uuid>",
+  "expires_at": "<iso8601>"
+}
+```
+
+### `POST /auth/verify-wallet`
+
+Prześlij podpisane wyzwanie, aby zarejestrować portfel jako zweryfikowany. Wymaga prawidłowego
+JWT.
+
+```json
+{
+  "pubkey": "<base58 pubkey>",
+  "nonce": "<uuid from challenge>",
+  "signature": "<base58 Ed25519 signature>"
+}
+```
+
+Usługa odtwarza wiadomość wyzwania, weryfikuje podpis Ed25519
+i zapisuje portfel. Każdy nonce może zostać zużyty tylko raz; ponowne użycie jest
+odrzucane z błędem `400 invalid or expired challenge`.
+
+Zwraca `{ "pubkey": "<base58>", "created_at": "<iso8601>" }`.
+
+### `GET /auth/wallets`
+
+Wyświetla wszystkie zweryfikowane portfele uwierzytelnionego użytkownika. Wymaga prawidłowego JWT.
+
+### `DELETE /auth/wallets/{pubkey}`
+
+Usuwa zweryfikowany portfel z konta uwierzytelnionego użytkownika. Wymaga prawidłowego
+JWT. Zwraca `204` w przypadku powodzenia lub `400 wallet not associated with this user`, jeśli
+portfel nie jest powiązany z użytkownikiem.
+
+### `GET /health`
+
+Sprawdzenie żywotności (liveness). Zwraca `200` z pustą treścią. Uwierzytelnianie nie jest wymagane.
+
+## Struktura JWT
+
+Tokeny używają algorytmu HS256 i wygasają 24 godziny po wydaniu.
+
+| Claim  | Wartość                           |
+| ------ | ------------------------------- |
+| `sub`  | UUID użytkownika                       |
+| `role` | `"user"` lub `"operator"`        |
+| `iss`  | `"private-channel-auth"`        |
+| `aud`  | `"private-channel-gateway"`     |
+| `exp`  | Znacznik czasu Unix (24 h od wydania) |
+
+> `iss` i `aud` są obecne w ładunku JWT, ale są walidowane przez
+> konfigurację JWT gatewaya, a nie deserializowane do struktury claimów aplikacji.
+> Kod warstwy aplikacji ma dostęp wyłącznie do `sub`, `role` i `exp`.
+
+Przekaż token w nagłówku `Authorization`:
+
+```
+Authorization: Bearer <JWT_TOKEN>
+```
+
+## Role
+
+### user
+
+Domyślna rola przy rejestracji.
+
+- Dostęp jest ograniczony do własnych zweryfikowanych portfeli użytkownika
+- Zablokowane: `getBlock`, `getTransaction`, `simulateTransaction`
+- Może: wywoływać `Deposit` w Escrow Program, inicjować wypłaty za pomocą
+  `WithdrawFunds`
+
+### operator
+
+Rola podwyższona. Musi być przydzielona bezpośrednio; nie istnieje samoobsługowa ścieżka
+awansu z `user` na `operator`.
+
+**Przydziel rolę** za pomocą Admin CLI (`auth-admin`, zainstalowanego w obrazie Dockera
+usług). Odczytuje adres URL bazy danych uwierzytelniania z `AUTH_DATABASE_URL` i
+identyfikuje użytkowników po nazwie użytkownika:
+
+```bash
+export AUTH_DATABASE_URL=postgres://<user>:<password>@<host>/<db>
+
+auth-admin set-role --username alice --role operator
+```
+
+Działa również bezpośrednie zapytanie SQL:
+
+<Warning>
+  To uprzywilejowana operacja na bazie danych. Odpowiednio ogranicz dostęp do bazy danych
+  usługi Auth Service i audytuj wszelkie zmiany ról.
+</Warning>
+
+```sql
+UPDATE private_channel_auth.users SET role = 'operator' WHERE username = 'alice';
+```
+
+**Zarejestruj portfel z pominięciem przepływu samoweryfikacji (Admin CLI, `auth-admin`,
+te same zmienne środowiskowe co powyżej):**
+
+```bash
+auth-admin attach-wallet --username alice --pubkey <base58-pubkey>
+```
+
+Wstawia zweryfikowany portfel bezpośrednio do tabeli `verified_wallets`,
+omijając przepływ wyzwania i weryfikacji. Wymusza ograniczenie unikalności na
+`(user_id, pubkey)`. **Nie** przyznaje samodzielnie roli `operator`; użyj do tego
+`set-role` lub powyższej aktualizacji SQL. To polecenie służy do przypisania
+portfela do konta (na przykład konta serwisowego) bez konieczności przechodzenia
+przez interaktywny przepływ wyzwania i weryfikacji.
+
+**Uprawnienia:**
+
+- Pomija wszystkie kontrole własności portfela
+- Pełny dostęp do wszystkich metod RPC gatewaya, w tym `getBlock`,
+  `getTransaction`, `simulateTransaction`
+- Wymagana dla: `ReleaseFunds`, `ResetSmtRoot` (`RotateBitmap` w upstream `main`)
+
+## Pełny przepływ uwierzytelniania
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Auth as Auth Service
+
+    Client->>Auth: POST /auth/register { username, password }
+    Auth-->>Client: created user (role: "user")
+
+    Client->>Auth: POST /auth/login { username, password }
+    Auth-->>Client: { token: "<jwt>" }
+
+    Note over Client: Include JWT in subsequent requests:<br/>Authorization: Bearer <token>
+
+    Client->>Auth: POST /auth/challenge-wallet
+    Auth-->>Client: { message, nonce, expires_at }
+
+    Note over Client: Sign message with wallet private key (Ed25519)
+
+    Client->>Auth: POST /auth/verify-wallet { pubkey, nonce, signature }
+    Auth-->>Client: { pubkey, created_at }
+
+    Note over Client: Wallet verified - gateway now allows access<br/>to accounts owned by this wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="a738ffd1c227">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm-light.svg" alt="Full Authentication Flow diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/a738ffd1c227-sm.svg" alt="Full Authentication Flow diagram" />
+</div>
+
+## Wysyłanie uwierzytelnionych żądań
+
+Wysyłaj token z każdym żądaniem do gatewaya. Ten przykład odczytuje saldo
+token account kanału użytkownika, które rola `user` może odpytać, ponieważ
+właścicielem tego konta jest jeden ze zweryfikowanych portfeli użytkownika:
+
+```typescript
+import { address } from "@solana/kit";
+import {
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+const [channelAta] = await findAssociatedTokenPda({
+  mint: address(mintAddress),
+  owner: address(walletAddress),
+  tokenProgram: TOKEN_PROGRAM_ADDRESS
+});
+
+const response = await fetch("http://localhost:8899/", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${jwtToken}`
+  },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTokenAccountBalance",
+    params: [channelAta]
+  })
+});
+const data = await response.json();
+```
+
+RPC kanału obsługuje wyłącznie metody z
+[macierzy dostępu](#rpc-method-access-matrix) poniżej. Nie ma `getBalance`, więc
+salda tokenów odczytuj za pomocą `getTokenAccountBalance`.
+
+## Endpointy gatewaya
+
+Te endpointy nie wymagają uwierzytelniania:
+
+| Endpoint  | Metoda | Opis                               | Powodzenie                  | Niepowodzenie                     |
+| --------- | ------ | ----------------------------------------- | ------------------------ | --------------------------- |
+| `/health` | GET    | Sprawdzenie żywotności                            | `200 {"status":"ok"}`    | -                           |
+| `/ready`  | GET    | Dogłębne sprawdzenie gotowości; sonduje węzły zapisu i odczytu | `200 {"status":"ready"}` | `503 {"status":"degraded"}` |
+
+Informacje o `JWT_SECRET` i zmiennych środowiskowych gatewaya znajdziesz w
+[dokumentacji konfiguracji](/developers/docs/tools/private-channels/operators/configuration).
+
+## Macierz dostępu do metod RPC
+
+Poniższe metody są rozpoznawane przez gateway. Gdy ustawiony jest `JWT_SECRET`,
+dostęp zależy od roli JWT:
+
+| Metoda                        | Trasa      | Brak JWT | `user`           | `operator` |
+| ----------------------------- | ---------- | ------ | ---------------- | ---------- |
+| `sendTransaction`             | Węzeł zapisu | ✓      | ✓                | ✓          |
+| `getLatestBlockhash`          | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getSlot`                     | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getRecentBlockhash`          | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getSignatureStatuses`        | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getTransactionCount`         | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getFirstAvailableBlock`      | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getBlocks`                   | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getBlocksWithLimit`²         | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getBlockHeight`²             | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getEpochInfo`                | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getEpochSchedule`            | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getRecentPerformanceSamples` | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getBlockTime`                | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getVoteAccounts`             | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getSupply`                   | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getSlotLeaders`              | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `isBlockhashValid`            | Węzeł odczytu  | ✓      | ✓                | ✓          |
+| `getAccountInfo`              | Węzeł odczytu  | 401    | zależny od własności¹ | ✓          |
+| `getTokenAccountBalance`      | Węzeł odczytu  | 401    | zależny od własności¹ | ✓          |
+| `getSignaturesForAddress`     | Węzeł odczytu  | 401    | zależny od własności¹ | ✓          |
+| `getBlock`                    | Węzeł odczytu  | 401    | 403              | ✓          |
+| `getTransaction`              | Węzeł odczytu  | 401    | 403              | ✓          |
+| `simulateTransaction`         | Węzeł odczytu  | 401    | 403              | ✓          |
+
+¹ **Zależny od własności**: w przypadku SPL Token account (pole owner to `TokenkegQ...`
+lub `TokenzQ...`, dane o rozmiarze co najmniej 165 bajtów) gateway sprawdza, czy pole
+`owner` lub `delegate` odpowiada jednemu ze zweryfikowanych portfeli uwierzytelnionego
+użytkownika. W przypadku każdego innego typu konta (portfela System Program lub nieznanego
+PDA) sprawdza natomiast, czy odpytywany pubkey sam jest jednym ze zweryfikowanych portfeli
+użytkownika, ponieważ takie konta nie mają pola owner/delegate do sprawdzenia.
+Niepowodzenie którejkolwiek z kontroli zwraca 403.
+
+² Nieobsługiwane w commicie `c9e2240`, czyli wersji, której dotyczy ta dokumentacja; upstream
+`main` je dodaje.

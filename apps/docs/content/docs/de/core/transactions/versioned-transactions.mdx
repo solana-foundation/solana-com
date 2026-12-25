@@ -1,0 +1,313 @@
+---
+title: Versionierte Transaktionen
+sidebarTitle: "Versionierte Transaktionen"
+description:
+  Legacy-, v0- und v1-Transaktionsformate auf Solana, einschließlich Address Lookup Tables (ALTs), Versionserkennung, der v1-Transaktionskonfiguration und Ressourcenlimits.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/accounts/account-types
+---
+
+import VersionedTransactionAlt from "/snippets/examples/cookbook/transactions/versioned-transaction-alt/versioned-transaction-alt.mdx";
+import V1TransactionsBuild from "/snippets/examples/cookbook/transactions/v1-transactions/build.mdx";
+import V1TransactionsEstimate from "/snippets/examples/cookbook/transactions/v1-transactions/estimate.mdx";
+import V1TransactionsRead from "/snippets/examples/cookbook/transactions/v1-transactions/read.mdx";
+
+<Info>
+  **Zusammenfassung**
+
+  Solana kennt drei Transaktionsformate: Legacy, v0 und v1. **v0** führt Address
+  Lookup Tables (ALTs) ein, um Konten über 1-Byte-Indizes zu referenzieren. **v1**
+  erhöht das Größenlimit auf 4.096 Bytes, verlagert die Ressourcenlimits in die
+  Nachricht selbst und entfernt ALTs.
+</Info>
+
+Solana unterstützt drei Transaktionsformate: **Legacy**, **v0** und **v1**. Jedes
+wird unten anhand derselben drei Aspekte beschrieben: wie es seine Bytes für die
+Übertragung anordnet, wie es Konten referenziert und woher seine Ressourcenlimits stammen.
+
+<Warning>
+  **Aktivierungsstatus von v1**
+
+  Das [v1-Format](https://solana.com/upgrades/larger-transaction-sizes) ist
+  auf Mainnet, Devnet und Testnet aktiv. Das Lesen von Transaktionen ist eine
+  Breaking Change: Clients, die sich nicht dafür entscheiden, schlagen bei v1-Transaktionen fehl.
+  Bestehende Apps sollten [die Vorbereitung auf v1](#preparing-for-v1) prüfen.
+</Warning>
+
+## Formatvergleich
+
+| Limit                 | Legacy                     | v0                         | v1                                                                                 |
+| --------------------- | -------------------------- | -------------------------- | ---------------------------------------------------------------------------------- |
+| Maximale Transaktionsgröße  | 1.232 Bytes                | 1.232 Bytes                | **4.096 Bytes**                                                                    |
+| Kontoadressen     | ~32, größenbeschränkt            | 64, über Lookup Tables      | **64, inline** (96 mit [SIMD-0596](https://solana.com/upgrades/v1-account-limit)) |
+| Address Lookup Tables | nicht unterstützt              | unterstützt                  | **nicht unterstützt**                                                                  |
+| Ressourcenlimits       | ComputeBudget-Anweisungen | ComputeBudget-Anweisungen | **Nachrichtenkonfiguration**                                                                 |
+
+Direkt zu: [Legacy](#legacy-format) · [v0](#v0-format) · [v1](#v1-format)
+
+## Legacy-Format
+
+Das ursprüngliche Format und in den meisten Tools weiterhin der Standard. Es hat
+überhaupt kein Versionspräfix: Das erste Byte der Transaktion ist die compact-u16-Anzahl
+des Signatur-Arrays, und das erste Byte der Nachricht ist `num_required_signatures`,
+dessen höchstes Bit immer ungesetzt ist.
+
+### Legacy-Wire-Layout
+
+| Feld              | Größe                          | Beschreibung                                      |
+| ------------------ | ----------------------------- | ------------------------------------------------ |
+| `num_signatures`   | compact-u16                   | Anzahl der Signaturen                             |
+| `signatures`       | `num_signatures` x 64 Bytes   | Ed25519-Signaturen                               |
+| `header`           | 3 Bytes                       | MessageHeader – das erste Byte hat das Versionsbit ungesetzt |
+| `num_account_keys` | compact-u16                   | Anzahl der Konto-Keys                           |
+| `account_keys`     | `num_account_keys` x 32 Bytes | Public Keys, alle inline                          |
+| `recent_blockhash` | 32 Bytes                      | Gültigkeitsangabe                               |
+| `num_instructions` | compact-u16                   | Anzahl der Anweisungen                           |
+| `instructions`     | variabel                      | Jede Anweisung wird fortlaufend serialisiert         |
+
+Jedes Array variabler Länge wird mit einer compact-u16-Länge eingeleitet: 1 Byte für
+Werte von 0–127, 2–3 Bytes für größere Werte. Das Layout pro Anweisung und eine
+Beispielrechnung zur Größe finden Sie im
+[binären Transaktionsformat](/developers/docs/core/transactions/transaction-structure#transaction-binary-format).
+
+### Konten im Legacy-Format
+
+Jedes Konto wird als vollständiger 32-Byte-Public-Key in `account_keys` geschrieben, und
+Anweisungen referenzieren sie über einen 1-Byte-Index in dieses Array. Es gibt keine Möglichkeit,
+ein Konto zu referenzieren, das nicht in der Transaktion ausgeschrieben ist. Dadurch ist eine
+Legacy-Transaktion auf etwa 32 Konten begrenzt, bevor ihre 1.232 Bytes aufgebraucht sind.
+
+### Ressourcenlimits im Legacy-Format
+
+Compute-Unit-Limit, Größenlimit für geladene Kontodaten, Heap-Größe und priority fee
+werden alle angefordert, indem
+[ComputeBudget-Programmanweisungen](/developers/docs/core/fees/compute-budget) in die
+Transaktion aufgenommen werden. Jede kostet einen slot für Anweisungen und 150 Compute Units. Sie wegzulassen
+ist unbedenklich: Die Runtime greift auf Standardwerte zurück, nämlich 200.000 CU pro Anweisung
+(begrenzt auf 1,4 Mio.), ein Datengrößenlimit von 64 MiB, einen Heap von 32 KiB und eine priority fee
+von null.
+
+## v0-Format
+
+v0 ist eine Legacy-Nachricht plus zwei Dinge: ein `0x80`-Versionspräfix-Byte und ein
+`address_table_lookups`-Array, das nach den Anweisungen angehängt wird. Alles davor
+ist byte-identisch mit Legacy.
+
+### v0-Wire-Layout
+
+| Feld                   | Größe                          | Beschreibung                                     |
+| ----------------------- | ----------------------------- | ----------------------------------------------- |
+| `num_signatures`        | compact-u16                   | Anzahl der Signaturen                            |
+| `signatures`            | `num_signatures` x 64 Bytes   | Ed25519-Signaturen                              |
+| `0x80`                  | 1 Byte                        | Versionspräfix-Byte – erstes Byte der Nachricht |
+| `header`                | 3 Bytes                       | MessageHeader (wie bei Legacy)                  |
+| `num_account_keys`      | compact-u16                   | Anzahl der statischen Konto-Keys                   |
+| `static_account_keys`   | `num_account_keys` x 32 Bytes | Keys, die wörtlich in der Transaktion stehen   |
+| `recent_blockhash`      | 32 Bytes                      | Gültigkeitsangabe                              |
+| `num_instructions`      | compact-u16                   | Anzahl der Anweisungen                          |
+| `instructions`          | variabel                      | Gleiches Format wie bei Legacy                           |
+| `address_table_lookups` | compact-u16 + variabel        | ALT-Referenzen (siehe unten)                      |
+
+Jeder Address-Table-Lookup-Eintrag enthält:
+
+| Feld              | Größe                     | Beschreibung                                 |
+| ------------------ | ------------------------ | ------------------------------------------- |
+| `account_key`      | 32 Bytes                 | Der Public Key des ALT-Kontos                |
+| `writable_indexes` | compact-u16 + N x 1 Byte | Indizes in der ALT für beschreibbare Konten  |
+| `readonly_indexes` | compact-u16 + N x 1 Byte | Indizes in der ALT für schreibgeschützte Konten |
+
+### Address Lookup Tables
+
+Eine ALT ist ein Onchain-Konto, das bis zu 256 Public Keys speichert. Durch die Referenzierung
+einer ALT kann eine Transaktion zusätzliche Konten mit 1-Byte-Indizes
+statt 32-Byte-Public-Keys einbinden, was den Overhead pro Konto erheblich reduziert.
+
+Zur Laufzeit lösen die Validatoren vor Beginn der Ausführung alle ALT-Referenzen
+in vollständige Public Keys auf. Die aufgelösten Adressen werden an die statischen Konto-
+Keys angehängt, um die vollständige Liste der Konto-Keys zu bilden. Über ALT aufgelöste Konten folgen derselben
+Reihenfolge wie statische Konten: Beschreibbare Lookups stehen vor schreibgeschützten
+Lookups.
+
+<Note>
+  Address Lookup Tables beeinflussen nur, wie Konten in der übertragenen
+  Transaktion referenziert werden. Zum Ausführungszeitpunkt löst die Runtime alle Indizes in vollständige
+  Kontoadressen auf. Über ALT aufgelöste Konten können nur beschreibbar oder schreibgeschützt
+  (Nicht-Signer) sein; sie können keine Signer sein.
+</Note>
+
+### Eine Address Lookup Table erstellen und verwenden
+
+Dieses Beispiel erstellt eine Lookup Table, fügt eine Adresse hinzu und verwendet die Tabelle, um
+eine v0-Transaktion zu kompilieren und zu senden.
+
+<VersionedTransactionAlt />
+
+Nur Nicht-Signer-Konten können aus einer Lookup Table geladen werden. Der Fee Payer und
+jeder erforderliche Signer verbleiben in der statischen Kontoliste der Nachricht. Eine Adresse
+kann außerdem nicht in demselben slot nachgeschlagen werden, in dem sie hinzugefügt wurde, daher
+wartet das Beispiel auf den nächsten bestätigten slot, bevor die v0-Nachricht kompiliert wird.
+
+### Ressourcenlimits in v0
+
+Unverändert gegenüber Legacy: ComputeBudget-Anweisungen mit denselben Standardwerten, wenn
+sie weggelassen werden.
+
+## v1-Format
+
+v1 erhöht das Größenlimit auf 4.096 Bytes und strukturiert die Nachricht um eine
+**Transaktionskonfiguration** herum: Ressourcenlimits wandern aus ComputeBudget-Anweisungen
+in Felder mit fester Position in der Nachricht selbst. So kann das Netzwerk eine
+Transaktion anhand der priority fee mit einem einzigen Lesezugriff an festem Offset einstufen, statt
+die Liste der Anweisungen zu durchsuchen und zu deserialisieren.
+
+### v1-Wire-Layout
+
+| Feld                  | Größe         | Beschreibung                                                                        |
+| ---------------------- | ------------ | ---------------------------------------------------------------------------------- |
+| `0x81`                 | 1 Byte       | Versionspräfix-Byte – das erste Byte der Transaktion                            |
+| `header`               | 3 Bytes      | MessageHeader (wie bei Legacy)                                                     |
+| `config_mask`          | 4 Bytes      | `u32`-LE-Bitmaske, die markiert, welche Konfigurationswerte vorhanden sind                           |
+| `recent_blockhash`     | 32 Bytes     | Gültigkeitsangabe                                                                 |
+| `num_instructions`     | 1 Byte       | Zähler fester Breite, max. 64                                                          |
+| `num_addresses`        | 1 Byte       | Zähler fester Breite, max. 64 (96 mit SIMD-0596)                                      |
+| `addresses`            | N x 32 Bytes | Kontoadressen, alle inline – keine Lookup-Table-Referenzen                         |
+| `config_values`        | 0–20 Bytes   | Ein Wert pro gesetztem Maskenbit, in Bitreihenfolge (siehe unten)                               |
+| `instruction_headers`  | N x 4 Bytes  | Pro Anweisung: `program_id_index` (u8), `num_accounts` (u8), `data_len` (u16 LE) |
+| `instruction_payloads` | variabel     | Pro Anweisung: Konto-Indizes, dann instruction data                            |
+| `signatures`           | N x 64 Bytes | Am Ende, ohne Längenpräfix – die Anzahl ergibt sich aus dem Header               |
+
+Zwei strukturelle Unterschiede zu Legacy und v0 sind beim Schreiben eines
+Decoders zu beachten. Die Zähler sind `u8`-Felder fester Breite statt compact-u16, und die
+Anweisungen sind in zwei Abschnitte aufgeteilt: zuerst alle Header fester Größe, dann alle
+Payloads variabler Länge, statt dass jede Anweisung zusammenhängend ist.
+
+### Konten in v1: keine Address Lookup Tables
+
+v1 entfernt die ALT-Unterstützung bewusst. 64 Rohadressen sind 2.048 Bytes, und die nach
+[SIMD-0596](https://solana.com/upgrades/v1-account-limit) erlaubten 96
+Adressen sind 3.072 Bytes – beides passt bequem in das 4.096-Byte-Limit, sodass jede Adresse wie bei
+Legacy inline steht. Wenn Ihre Anwendung auf Lookup Tables angewiesen ist, bedeutet der Umstieg auf v1,
+dass diese Adressen inline eingebunden werden müssen.
+
+### Ressourcenlimits in v1: die Transaktionskonfiguration
+
+Die Konfiguration besteht aus einer `u32`-Bitmaske, gefolgt von Werten fester Breite für jedes Feld,
+dessen Bit gesetzt ist:
+
+| Bit(s) | Feld                           | Breite | Hinweise                                       |
+| ------ | ------------------------------- | ----- | ------------------------------------------- |
+| 0–1    | priority fee                    | u64   | **Gesamt-lamports** – beide Bits werden zusammen gesetzt |
+| 2      | Compute-Unit-Limit              | u32   |                                             |
+| 3      | Größenlimit für geladene Kontodaten | u32   |                                             |
+| 4      | Angeforderte Heap-Größe             | u32   |                                             |
+
+Unbekannte Bits werden abgelehnt. Da die Nachricht signiert ist, dürfen unbekannte Konfigurations-
+felder nicht stillschweigend verworfen werden.
+
+<Warning>
+  **Die priority fee ist die Gesamtsumme in lamports, kein Preis**
+
+  In Legacy und v0 wird die priority fee über `SetComputeUnitPrice` als
+  **micro-lamports pro Compute Unit** festgelegt und mit dem Compute-Unit-Limit multipliziert. In
+  v1 ist sie ein **absoluter Gesamtbetrag in lamports** – keine Multiplikation, keine Rundung.
+  Übernehmen Sie die Berechnung pro CU nicht. Die Formel für die Gesamtgebühr bleibt ansonsten
+  unverändert: `(signatures × lamports_per_signature) + priority_fee`.
+</Warning>
+
+#### ComputeBudget-Anweisungen sind in v1 No-ops
+
+Eine v1-Transaktion lehnt ComputeBudget-Anweisungen nicht ab – sie **ignoriert**
+sie für die Konfiguration. Sie werden weiterhin als erfolgreiche No-ops ausgeführt, verbrauchen 150
+Compute Units und einen der 64 slots für Anweisungen, ohne Auswirkung auf das
+Budget. Entfernen Sie sie beim Erstellen von v1-Transaktionen und suchen Sie beim Lesen
+von v1-Transaktionen nicht mehr nach ihnen: Die Werte stehen in der Nachrichtenkonfiguration.
+
+#### Konfigurationsfelder müssen explizit gesetzt werden
+
+Die wichtigste Verhaltensänderung für Sender: Anders als bei Legacy und v0 müssen v1-
+Transaktionen das Compute-Unit-Limit und das Größenlimit für geladene Kontodaten
+explizit setzen, sonst schlägt Ihre Transaktion fehl.
+
+| Nicht gesetztes Feld               | Legacy / v0                    | v1          | Symptom bei Auslassung                                              |
+| ------------------------- | ------------------------------ | ----------- | --------------------------------------------------------------- |
+| Compute-Unit-Limit        | 200.000 pro Anweisung, max. 1,4 Mio. | **0 CU**    | Schlägt sofort fehl, Budget erschöpft                                |
+| Größe der geladenen Kontodaten | 64 MiB                         | **0 Bytes** | `MaxLoadedAccountsDataSizeExceeded` beim ersten geladenen Konto |
+| priority fee              | 0                              | 0           | —                                                               |
+| Heap-Größe                 | 32 KiB                         | 32 KiB      | —                                                               |
+
+Empfohlen wird, einmal mit beiden Limits auf Maximum zu simulieren und dann die
+zurückgegebenen Werte `unitsConsumed` und `loadedAccountsDataSize` in die Konfiguration zu übernehmen,
+wobei die Datengröße für etwas Spielraum auf die nächste 32-KiB-Seite aufgerundet wird (das Block-Kostenmodell
+rechnet in 32-KiB-Seiten ab, Spielraum bis zur nächsten Seitengrenze ist also
+kostenlos).
+
+### Eine v1-Transaktion erstellen
+
+Eine v1-Nachricht wird über dieselbe Pipeline zusammengestellt wie eine Legacy- oder v0-Nachricht. Der
+Unterschied ist `setTransactionMessageConfig`: Die Ressourcenlimits sind eine Eigenschaft
+der Nachricht, sodass die Liste der Anweisungen nur die Programmanweisungen enthält.
+
+<V1TransactionsBuild />
+
+Kit stellt außerdem für jedes Konfigurationsfeld einen eigenen Setter bereit –
+`setTransactionMessagePriorityFeeLamports`,
+`setTransactionMessageComputeUnitLimit`,
+`setTransactionMessageLoadedAccountsDataSizeLimit` und
+`setTransactionMessageHeapSize` –, um sie einzeln zu setzen.
+
+### Limits per Simulation bemessen
+
+Statt die beiden obligatorischen Limits zu raten, messen Sie sie. Die Simulation läuft
+mit beiden auf das Runtime-Maximum angehobenen Limits, sodass sie nicht aus Mangel an
+den Ressourcen scheitern kann, die sie misst. Der zurückgegebene Wert entspricht genau den Kosten eines
+simulierten Durchlaufs, planen Sie daher einen Puffer ein, bevor Sie sich darauf verlassen.
+
+<V1TransactionsEstimate />
+
+## Vorbereitung auf v1
+
+v1 verändert das **Lesen** von Transaktionen, nicht nur das Senden. Jeder Client, der
+`getTransaction` oder `getBlock` aufruft, ohne sich dafür zu entscheiden, schlägt bei v1-Transaktionen fehl:
+
+- Übergeben Sie `maxSupportedTransactionVersion: 1` – die JSON-**Ganzzahl** `1`, nicht den
+  String `"1"` – an [`getTransaction`](/developers/docs/rpc/http/gettransaction) und
+  [`getBlock`](/developers/docs/rpc/http/getblock). Die Übergabe von `0` schlägt bei v1-Transaktionen
+  genauso fehl wie das Weglassen des Parameters, sodass eine während der v0-
+  Einführung aktualisierte Codebasis den Wert dennoch ändern muss.
+- `getTransaction` schlägt bei einer v1-Transaktion mit dem Fehler `-32015` fehl, und eine v1-
+  Transaktion lässt eine **gesamte** `getBlock`-Antwort mit demselben Fehler fehlschlagen –
+  es gibt kein Teilergebnis.
+- [`blockSubscribe`](/developers/docs/rpc/websocket/blocksubscribe) liefert `block: null` und
+  kommt nicht mehr voran, sodass ein Consumer, der das als leeren Block liest, ab dem ersten v1-slot
+  unbemerkt zurückfällt.
+- `getSignaturesForAddress` prüft nie den Inhalt von Transaktionen, daher werden v1-Signaturen
+  normal aufgelistet.
+- Antworten bei aktivierter Unterstützung enthalten für v1-Transaktionen ein `transactionConfig`-Objekt in der Nachricht
+  (bei Legacy und v0 fehlt es vollständig). Pipelines, die priority fee oder Compute-Limits
+  durch die Suche nach ComputeBudget-Anweisungen ermitteln, melden
+  unbemerkt für jede v1-Transaktion **null**.
+- Verwenden Sie `encoding: 'base64'`, wenn Sie Transaktionen clientseitig dekodieren, sowie für
+  `sendTransaction`/`simulateTransaction` mit Transaktionen über 1.232 Bytes –
+  die base58-Kodierung bleibt auf die alte Größe begrenzt.
+- Die Unterstützung in Client-Bibliotheken erfordert aktuelle Versionen: `@solana/kit` 8.0+, Rust-Crates der
+  Agave-4.2.x-Generation oder web3.js v3. web3.js v1 liest v1 ab 1.99.0,
+  kann es aber weder erstellen noch senden.
+
+### Eine v1-Transaktion lesen
+
+Die Aktivierung erfolgt über die JSON-Ganzzahl `1`. Das Dekodieren der zurückgegebenen Bytes liefert die
+Version und die Konfiguration, in der die Ressourcenlimits stehen – die Suche in der
+Liste der Anweisungen nach ComputeBudget-Anweisungen findet nichts.
+
+<V1TransactionsRead />
+
+Den vollständigen Migrationsleitfaden – einschließlich Client-Bibliotheksunterstützung, Streaming-
+(Geyser/gRPC-)Versionserkennung und Simulationsverhalten – finden Sie auf der
+[Upgrade-Seite zum Transaktionsformat v1](https://solana.com/upgrades/larger-transaction-sizes).
+Lauffähige Beispiele in TypeScript, Rust, Python und Go finden Sie in
+[solana-foundation/upgrades-examples](https://github.com/solana-foundation/upgrades-examples/tree/main/transaction-v1).

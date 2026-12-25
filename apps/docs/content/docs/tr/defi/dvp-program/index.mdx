@@ -1,0 +1,276 @@
+---
+title: Ödeme Karşılığı Teslim (DvP) programı
+sidebarTitle: "Ödeme karşılığı teslim (DvP) programı"
+description:
+  Solana Foundation'ın DvP programı, bir varlık bacağını ve bir nakit bacağını, alım satımda adı geçen bir takas yetkilisi her ikisini tek bir işlemde takas edene kadar program sahipli escrow hesabında tutar. Program kimliğini, rolleri, hesap düzenini, hataları, desteklenen token'ları ve TypeScript ile Rust'ta adım adım rehberleri kapsar.
+type: reference
+related:
+  - /developers/docs/defi/dvp-program/create-a-trade
+  - /developers/docs/tokenization/dvp
+  - /developers/docs/tokenization/token-acl
+"og:title": Solana DvP Program for Atomic Delivery versus Payment
+"twitter:title": Solana DvP Program for Atomic Delivery versus Payment
+---
+
+DvP programı, Solana'da ödeme karşılığı teslim için standart programdır; Solana Foundation tarafından sürdürülür ve Cantina tarafından denetlenmiştir. İki taraf bir alım satım üzerinde anlaşır, her biri kendi bacağını sıradan bir token transferiyle bir escrow hesabına gönderir ve bir takas yetkilisi her iki bacağı tek bir işlemde takas eder; böylece ya ikisi birden gerçekleşir ya da hiçbiri gerçekleşmez. Takas yetkilisi, alım satımda adı geçen üçüncü bir adrestir; örneğin alım satımı düzenleyen platform veya aracı. Taraflardan hiçbiri program yazmaz veya dağıtmaz; standart bir token transferi (`TransferChecked`) gönderebilen bir cüzdan veya saklayıcı kurum, DvP'ye özgü herhangi bir entegrasyon olmadan bir bacağı fonlayabilir. Takas gerçekleşene kadar her iki taraf da kendi bacağını geri alabilir veya alım satımı geri sarabilir.
+
+<Warning>
+
+**İşlem yapmadan önce kaydı okuyun**
+
+Alım satım kaydı oluşturmak izin gerektirmez; dolayısıyla bir kaydın varlığı anlaşmanın kanıtı değildir. Her taraf fonlamadan önce, takas yetkilisi ise takas etmeden önce saklanan koşulları okur (bkz. [doğrulama](#verification-before-funding-and-settlement)).
+
+</Warning>
+
+## Nasıl çalışır
+
+Her alım satım için programa ait bir kayıt ve her bacak için birer tane olmak üzere iki escrow hesabı oluşturulur. Varlık bacağı tarafı (`user_a`) ve nakit bacağı tarafı (`user_b`), token'ları ilgili bacağın escrow hesabına aktararak kendi bacağını fonlar. Takas edebilen tek imzalayan takas yetkilisidir. Takas, her bacağın üzerinde anlaşılan miktarını karşı tarafa aktarır, fazlalığı bacağın sahibi olan tarafa iade eder ve kaydı ile her iki escrow hesabını kapatır. Atomiklik, Solana [işlemlerinden](/developers/docs/core/transactions) gelir: her iki transfer de tek bir işlemdedir; dolayısıyla ya ikisi birden geçerli olur ya da hiçbiri.
+
+Her iade, geri alma ve fazlalık iadesi tarafın kendi associated token account'ına gider: `mint_a` için `user_a`'nın, `mint_b` için `user_b`'nin hesabına. Bir saklayıcı kurum veya hazine sistemi bir bacağı kendi hesabından fonlayabilir, ancak iade edilen her şey saklayıcıya değil tarafın hesabına gelir. Her alım satım ayrıca kalıcı bir işaretleyici hesap bırakır (bkz. [Durum](#state)).
+
+## Rehberler
+
+Adım sayfaları, her talimat için TypeScript ve Rust örnekleriyle bir alım satımı oluşturulmasından takasına kadar ele alır.
+
+<Columns cols={2}>
+  <Card title="Alım satım oluşturma" href="/developers/docs/defi/dvp-program/create-a-trade">
+    İstemcileri kurun ve alım satımın koşullarını CreateDvp ile kaydedin
+  </Card>
+  <Card title="Bacakları fonlama" href="/developers/docs/defi/dvp-program/fund-the-legs">
+    Saklanan koşulları doğrulayın, ardından her bacağı basit bir transferle fonlayın
+  </Card>
+  <Card title="Alım satımı takas etme" href="/developers/docs/defi/dvp-program/settle-the-trade">
+    Takas yetkilisi olarak her iki bacağı tek bir işlemde takas edin
+  </Card>
+  <Card title="Alım satımı geri sarma" href="/developers/docs/defi/dvp-program/unwind-a-trade">
+    Bir bacağı geri alın, alım satımı iptal edin veya reddedin ve geç yatırılan tutarları kurtarın
+  </Card>
+</Columns>
+
+Bir [devnet demosu](https://solana.com/delivery-vs-payment/demo) alım satımı baştan sona çalıştırır: alım satımı oluşturur, her iki escrow hesabını standart token transferleriyle fonlar ve her iki bacağı tek bir işlemde takas eder.
+
+## Program ile delegasyon arasında seçim yapma
+
+[Delegasyon kullanan Ödeme Karşılığı Teslim (DvP)](/developers/docs/tokenization/dvp), aynı değişimi program olmadan takas eder: her taraf pozisyonunu bir takas aracısına delege eder ve aracı her iki bacağı tek bir işlemde hareket ettirir.
+
+- **Program** delegasyon gerektirmez; bu nedenle token account başına tek delege sınırı geçerli olmaz ve takas yetkilisi gelirleri başka bir yere yönlendiremez. Her alım satım, yükseltilebilir bir programa ve onun yükseltme yetkilisine bağlıdır.
+- **Delegasyon deseninin** program bağımlılığı yoktur ve Scaled UI Amount taşıyan mint'lerle çalışır. Program bu mint'leri reddeder; bu da Mosaic'in `tokenized-security` şablonundan oluşturulan tüm mint'leri dışarıda bırakır (bkz. [mint yapılandırma kısıtları](#mint-configuration-constraints)).
+
+## Roller
+
+Program simetriktir. Arayüzünde iki taraf, `mint_a`'yı teslim eden `user_a` ve `mint_b`'yi teslim eden `user_b`'dir. README ve oluşturulan istemciler `mint_a`'ya varlık bacağı, `mint_b`'ye nakit bacağı der ve bu sayfalar da bu gösterimi izler; ancak programda nakit bacağının bir nakit enstrümanı olmasını gerektiren hiçbir şey yoktur. İki varlık veya iki stablecoin de aynı şekilde takas edilir.
+
+| Rol                 | Kim                               | İmzaladığı işlemler                                              | Notlar                                                                                                                                                                                                     |
+| -------------------- | --------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Varlık bacağı tarafı      | `user_a`, `mint_a`'yı teslim eder       | Kendi fonlama transferi; Reclaim, Reject, Recover | Bir keypair cüzdanı veya multisig kasası gibi PDA tabanlı bir akıllı cüzdan. Bir SPL Token multisig hesabı veya bir program account taraf olamaz: Create, `PartyNotSignerCapable` hatasıyla başarısız olur                   |
+| Nakit bacağı tarafı       | `user_b`, `mint_b`'yi teslim eder       | Kendi fonlama transferi; Reclaim, Reject, Recover | Aynı gereklilik                                                                                                                                                                                          |
+| Takas yetkilisi | Oluşturma sırasında belirtilen üçüncü bir adres | Settle, Cancel                                     | Takas edebilen tek imzalayan. Oluşturma sırasında sabitlenen gelirleri başka bir yere yönlendiremez. Takas veya iptal ettiğinde kapatılan hesapların rent'ini alır                                         |
+| Rent ödeyen           | `CreateDvp`'yi kim imzalıyorsa         | Create                                             | Kayıt, nonce tombstone ve her iki escrow hesabı için rent'i (bir hesabı açık tutan SOL depozitosu) karşılar. Rent alıcısı olarak kaydedilmez: kapatılan hesapların rent'i alım satımı kapatan kişiye gider |
+
+## Program kimliği
+
+```text
+dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq
+```
+
+| Cluster      | Program                                       | Yükseltme yetkilisi                              | Son dağıtılan slot |
+| ------------ | --------------------------------------------- | ---------------------------------------------- | ------------------ |
+| mainnet      | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `DXtFpbPjcn2hxPnw79x1Pfoj35vXh5AsWBkS37YnXMVv` | 452,058,374        |
+| devnet       | `dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq` | `5EX1zFeJWj4rGYZv432WnYw8CbaSUeTdxPx4r573UgYU` | 479,376,863        |
+
+Program her iki cluster'da da yükseltilebilir. Yukarıdaki değerler, `solana program show` komutunun 2 Ekim 2026'da bildirdiği değerlerdir; güncel değerler için aynı komutu çalıştırın. Devnet derlemesi, adım sayfalarının esas aldığı commit'ten daha eskidir (bkz. [Kurulum](/developers/docs/defi/dvp-program/create-a-trade#install)), ancak talimat ve hata kümesi aynıdır.
+
+## Yaşam döngüsü
+
+```mermaid
+flowchart TD
+  accTitle: DvP trade lifecycle
+  accDescr: CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open.
+  C["CreateDvp<br/>anyone; the rent payer signs"] --> FA["Fund escrow A<br/>asset-leg party, TransferChecked"]
+  C --> FB["Fund escrow B<br/>cash-leg party, TransferChecked"]
+  FA --> G{Both legs<br/>funded?}
+  FB --> G
+  G -->|settlement authority| S["SettleDvp<br/>cash to A, asset to B;<br/>surplus refunded;<br/>accounts closed"]
+  G -->|settlement authority| X["CancelDvp<br/>both legs refunded;<br/>accounts closed"]
+  G -->|either party| R["RejectDvp<br/>both legs refunded;<br/>accounts closed"]
+  FA -.->|asset-leg party, while open| L["ReclaimDvp<br/>own leg back;<br/>trade stays open"]
+  S -.->|escrow recreated after close| V["RecoverDvp<br/>drain the recreated escrow"]
+  class S focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="7ac83b34b476">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm-light.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/7ac83b34b476-sm.svg" alt="DvP trade lifecycle. CreateDvp opens the trade; each party funds its escrow; once both legs are funded the settlement authority settles or cancels, or either party rejects; a party can reclaim its own leg while the trade is open." />
+</div>
+
+Bir alım satım, `CreateDvp` ile başlar ve Settle, Cancel veya Reject'ten biri onu kapatana kadar açık kalır. Fonlamanın kendi talimatı yoktur: bir bacak, escrow hesabı üzerinde anlaşılan miktarın en az tamamını tuttuğunda fonlanmış sayılır. Reclaim bacak bazındadır ve alım satımı açık bırakır; bu nedenle bir bacaktaki sorun diğer tarafı tüm alım satımı iptal etmeye zorlamaz.
+
+## Durum
+
+Her alım satımın, programa ait 458 baytlık tek bir `SwapDvp` hesabı vardır. Adresi; takas yetkilisinden, iki taraftan, iki mint'ten ve bir nonce'tan türetilir (seed'ler: `["dvp", settlement_authority, user_a, user_b, mint_a, mint_b, nonce]`). Miktarlar ve zamanlar hesabın içinde saklanır ve adresi etkilemez; bu yüzden tahmin edilmek yerine okunmaları gerekir. Alım satımla birlikte oluşturulan ve asla kapatılmayan küçük bir işaretleyici hesap olan `["nonce", swap_dvp]` adresindeki nonce tombstone sayesinde, taraflar, mint'ler, yetkili ve nonce'un her kombinasyonu yalnızca bir alım satım için kullanılabilir.
+
+```mermaid
+flowchart TD
+  accTitle: Accounts of one DvP trade
+  accDescr: The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed.
+  R["SwapDvp record, 458 bytes<br/>PDA of #quot;dvp#quot;, settlement_authority,<br/>user_a, user_b, mint_a, mint_b, nonce"]
+  R -->|token account owner| EA["Escrow A<br/>ATA of the record for mint_a"]
+  R -->|token account owner| EB["Escrow B<br/>ATA of the record for mint_b"]
+  R -.->|created with the trade| N["Nonce tombstone<br/>PDA of #quot;nonce#quot;, the record<br/>no data, never closed"]
+  class R focal
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="ca23f17b3234">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm-light.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/ca23f17b3234-sm.svg" alt="Accounts of one DvP trade. The SwapDvp record owns two escrow token accounts, one per mint, and is created together with a nonce tombstone that is never closed." />
+</div>
+
+| Alan                                  | Tür          | Anlamı                                                                                                 |
+| -------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------- |
+| `bump`                                 | `u8`          | PDA bump                                                                                                |
+| `user_a`, `user_b`                     | `Pubkey`      | İki taraf                                                                                         |
+| `mint_a`, `mint_b`                     | `Pubkey`      | Varlık bacağı ve nakit bacağı mint'leri                                                                        |
+| `settlement_authority`                 | `Pubkey`      | Takas veya iptal edebilen tek imzalayan                                                               |
+| `token_program_a`, `token_program_b`   | `Pubkey`      | Her mint'in sahibi olan token programı; bir alım satımda SPL Token ve Token-2022 bacakları karışık olabilir                    |
+| `amount_a`, `amount_b`                 | `u64`         | Her bacağın üzerinde anlaşılan miktarı, mint'in en küçük biriminde (temel birimler)                                 |
+| `expiry_timestamp`                     | `i64`         | Bu ağ zamanından (zincir üstü saat) sonra Settle reddedilir. Reclaim, Cancel ve Reject yine de çalışır |
+| `nonce`                                | `u64`         | Diğer seed'leri paylaşan alım satımları birbirinden ayırır. Tek kullanımlıktır                                             |
+| `ref_string`                           | `[u8; 64]`    | Sıfırlarla doldurulmuş, anlamı istemciye ait opak bir referans; program bunu asla okumaz                                     |
+| `user_a_settlement_destination`        | `Pubkey`      | Settle sırasında nakit bacağını alır; varsayılan olarak `user_a`                                                   |
+| `user_b_settlement_destination`        | `Pubkey`      | Settle sırasında varlık bacağını alır; varsayılan olarak `user_b`                                                  |
+| `mint_a_authority`, `mint_b_authority` | `Pubkey`      | Oluşturma sırasında kaydedilen mint yetkilileri; biri değişmişse Settle başarısız olur                           |
+| `earliest_settlement_timestamp`        | `Option<i64>` | Ayarlanmışsa, bu ağ zamanından önce Settle reddedilir                                                     |
+
+Alan listesi, [Alım satım oluşturma](/developers/docs/defi/dvp-program/create-a-trade#install) bölümünde adı geçen commit'teki programın IDL'sinden alınmıştır.
+
+## Talimatlar
+
+| Talimat  | İmzalayan               | Etkisi                                                                                                                                                              |
+| ------------ | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CreateDvp`  | Herhangi bir ödeyen            | `SwapDvp` kaydını, nonce tombstone'unu ve her iki escrow hesabını oluşturur. Hiçbir token hareket ettirmez                                                                        |
+| `ReclaimDvp` | `user_a` veya `user_b` | İmzalayanın kendi bacağını escrow'dan iade eder. Alım satım açık kalır ve bacak yeniden fonlanabilir                                                                      |
+| `SettleDvp`  | Takas yetkilisi | `amount_a` tutarını `user_b`'nin hedefine, `amount_b` tutarını `user_a`'nın hedefine aktarır, fazlalığı bacağın tarafına iade eder, kaydı ve her iki escrow hesabını kapatır |
+| `CancelDvp`  | Takas yetkilisi | Escrow A'nın tuttuğu her şeyi `user_a`'ya, escrow B'nin tuttuğunu `user_b`'ye iade eder; kaydı ve her iki escrow hesabını kapatır                                                            |
+| `RejectDvp`  | `user_a` veya `user_b` | Cancel ile aynı etki; bir taraf tarafından imzalanır                                                                                                                            |
+| `RecoverDvp` | `user_a` veya `user_b` | Alım satım kapatıldıktan sonra: yeniden oluşturulmuş bir escrow hesabını imzalayanın kendi token account'ına boşaltır ve kapatır. Settle, Cancel veya Reject'ten sonra yatırılan tutarı kapsar  |
+
+Escrow'u kim fonlamış olursa olsun, her iade, tarafın o bacağın mint'i için kendi associated token account'ına gider.
+
+Her talimatın hesapları ve argümanları, o adımın sayfasında yer alır.
+
+## Hatalar
+
+| Kod | Hata                            | Ne zaman                                                                                                   |
+| ---- | -------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 0    | `SignerNotParty`                 | Reclaim, Reject veya Recover'ın `user_a` ya da `user_b` olmayan bir adres tarafından imzalanması                      |
+| 1    | `DvpExpired`                     | `expiry_timestamp` sonrasında Settle                                                                        |
+| 2    | `SettlementAuthorityMismatch`    | Settle veya Cancel'ın takas yetkilisi dışındaki bir adres tarafından imzalanması                              |
+| 3    | `SettlementTooEarly`             | `earliest_settlement_timestamp` öncesinde Settle                                                          |
+| 4    | `LegNotFunded`                   | Bir escrow hesabı, anlaşılan miktardan az tutarken Settle                                               |
+| 5    | `ExpiryNotInFuture`              | Geçerlilik süresi geçerli ağ zamanına eşit veya ondan önce olacak şekilde Create                                            |
+| 6    | `EarliestAfterExpiry`            | En erken takas zamanı geçerlilik süresinden sonra olacak şekilde Create                                               |
+| 7    | `SelfDvp`                        | `user_a` ile `user_b` eşit olacak şekilde Create                                                                 |
+| 8    | `SameMint`                       | `mint_a` ile `mint_b` eşit olacak şekilde Create                                                                 |
+| 9    | `ZeroAmount`                     | Bacaklardan birinde sıfır miktarla Create                                                                |
+| 10   | `BlockedMintExtension`           | TransferFee, InterestBearing, ScaledUiAmount veya NonTransferable taşıyan bir mint ile Create veya Settle |
+| 11   | `SettlementAuthorityIsParty`     | Takas yetkilisi bir tarafa eşit olacak şekilde Create                                                  |
+| 12   | `SettlementAuthorityExecutable`  | Çalıştırılabilir bir takas yetkilisiyle Create                                                         |
+| 13   | `NonceAlreadyUsed`               | Zaten bir tombstone'u olan bir `(seeds, nonce)` değerini yeniden kullanan Create                                         |
+| 14   | `ExpiryTooFarInFuture`           | Geçerlilik süresi bir yıldan fazla ilerideyken Create                                                         |
+| 15   | `RefStringTooLong`               | 64 bayttan uzun bir referansla Create                                                           |
+| 16   | `DvpStillOpen`                   | Alım satım hâlâ açıkken Recover; bunun yerine Reclaim kullanın                                                     |
+| 17   | `DvpNeverCreated`                | Tombstone'u olmayan seed'lerle Recover                                                              |
+| 18   | `EscrowPreloadedWithLamports`    | Yerel olmayan bir escrow, rent muafiyeti asgarisinin üzerinde lamport tutarken Create                           |
+| 19   | `SettlementDestinationIsSwapDvp` | Takas hedefi alım satım kaydına eşit olacak şekilde Create                                         |
+| 20   | `SwapDvpPreloadedWithLamports`   | Kayıt adresi, rent rezervinin üzerinde lamport tutarken Create                                   |
+| 21   | `RecipientAtaMismatch`           | Bir alıcı veya iade token account'ının artık beklenen cüzdana ve mint'e ait olmaması                  |
+| 22   | `PartyNotSignerCapable`          | Sistem sahipli, çalıştırılamaz bir hesap olmayan bir tarafla Create                                 |
+| 23   | `MintAuthorityChanged`           | Bir bacağın mint yetkilisi, oluşturma sırasında kaydedilen değerden farklıyken Settle                         |
+
+## Olaylar ve indeksleme
+
+Program zincir üstü olay yaymaz. Bir indeksleyici veya mutabakat sistemi, `SwapDvp` hesap durumunu ve iki escrow hesabının token bakiyelerini okur; bir alım satımı zincir dışı siparişiyle eşleştirmek için `ref_string` değerini kullanır. Kayıt takas sırasında kapatıldığından, koşullara sonradan ihtiyaç duyan bir sistem bunları okuduğu anda saklar veya alım satımı oluşturan işlemden yeniden oluşturur.
+
+## Desteklenen token'lar
+
+Bir alım satım, bir SPL Token bacağını bir Token-2022 bacağıyla eşleştirebilir; her bacak kendi token programını taşır. Wrapped SOL bacakları desteklenir.
+
+| Bir bacağın mint'indeki Token-2022 uzantısı                                                     | Program davranışı                                                  |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| TransferFee, InterestBearing, ScaledUiAmount, NonTransferable                            | Create ve Settle sırasında `BlockedMintExtension` ile reddedilir         |
+| PermanentDelegate, Pausable, DefaultAccountState, bir freeze authority, MintCloseAuthority | Kabul edilir; her yetkili escrow'daki token'lar üzerinde işlem yapabilir           |
+| ConfidentialTransfer                                                                     | Kabul edilir; o bacaktaki miktarlar herkese açıktır                          |
+| TransferHook                                                                             | Desteklenir; bacak başına en fazla 32 ek hesap                        |
+| Bir hedef veya iade hesabında MemoTransfer                                          | Kabul edilir; program transferden önce gerekli memo'yu yayar |
+
+Bir transfer ücreti, alıcı tarafın anlaşılan miktarın altında kalmasına yol açar. Interest Bearing ve Scaled UI Amount ham miktarları değiştirmez, ancak oranları veya çarpanları bir alım satımın oluşturulması ile takası arasında değişebilir; bu da anlaşılan miktarların nasıl görüntüleneceğini değiştirir. NonTransferable ise her iki bacağı da kilitleyip bırakır.
+
+Kabul edilen yetkililer, alım satımın ömrü boyunca escrow'daki token'ları taşıyabilir, dondurabilir veya durdurabilir (aşağıya bakın). Escrow, gizli transferleri alacak şekilde yapılandırılamaz; bu nedenle gizli bir bacaktaki escrow'daki ve takas edilen miktarlar herkese açıktır.
+
+Hook'lu bir mint için istemci, hook'un ek hesaplarını çözümler ve bunları Settle, Cancel, Reject, Reclaim ve Recover'a ekler. Bacak başına 32'lik üst sınır, hook programını ve doğrulama hesabını da sayar. Hook yetkilisi hook'un hesap listesini bu sınırın ötesine genişletirse, yetkili bunu geri alana kadar o bacaktaki her transfer, Reclaim, Cancel, Reject ve Recover dahil, başarısız olur. Her iki bacak da hook taşıdığında, işlem hesap sınırı bacak başına düşen sınırdan önce devreye girebilir.
+
+Bir hedef veya iade hesabı memo gerektirdiğinde, program transferden önce Memo programını çağırır; bu nedenle token'ları escrow'dan çıkaran her talimat bir `memo_program` hesabı alır.
+
+### Mint yapılandırma kısıtları
+
+**Scaled UI Amount.** Solana Foundation'ın ihraç araç seti [Mosaic](https://github.com/solana-foundation/mosaic)'teki `tokenized-security` şablonu her zaman Scaled UI Amount ekler; bu nedenle program, bu şablondan oluşturulmuş bir mint'i bacak olarak kabul etmez. Bu program için tasarlanan bir mint, uzantı olmadan oluşturulabilir (bkz. [Token Extensions](/developers/docs/tokens/extensions)); [delegasyon kullanan DvP](/developers/docs/tokenization/dvp) ise delege edilmiş yetki üzerinden takas eder ve bu kontrolü uygulamaz.
+
+**Varsayılan olarak dondurulmuş mint'ler.** Her alım satımın escrow hesabı, o alım satım için yeni oluşturulan bir Program Derived Address'e ait bir associated token account'tır. Default Account State değeri frozen olarak ayarlanmış bir mint'te escrow hesabı dondurulmuş olarak oluşturulur ve çözülene kadar buna yapılan fonlama transferi başarısız olur. [Token ACL](/developers/docs/tokenization/token-acl) kapsamında bu, ihraççının veya transfer aracısının fonlamadan önce alım satımın escrow hesabını kabul etmesi anlamına gelir: ya alım satım kaydının adresini (escrow'un sahibi) izin listesine ekleyerek, böylece mint'in Token ACL yapılandırması izinsiz çözmeyi etkinleştiriyorsa herkes escrow'u çözebilir, ya da freeze authority'nin onu doğrudan çözmesiyle. Dondurulmuş bir escrow ayrıca o bacaktaki Settle, Reclaim, Cancel, Reject ve Recover işlemlerini de engeller; bu nedenle freeze authority ve hook'lu bir mint'te hook yetkilisi, alım satımın ömrü boyunca güvenilen bir taraftır. Dondurulmuş escrow yolu burada açıklanmıştır ve devnet kod parçalarında denenmemiştir.
+
+## Sınırlar
+
+- Eşleştirme, fiyat keşfi veya emir defteri yoktur. Taraflar koşulları defter dışında kararlaştırır ve biri bunları kaydeder.
+- Netleştirme yoktur ve yalnızca ikili işlem desteklenir: bir kayıt, iki taraf arasındaki tek bir alım satımdır.
+- Kısmi dolum yoktur. Settle, her bacağın tam olarak anlaşılan miktarını aktarır ve fazlalığı bacağın tarafına iade eder.
+- Defter dışı bacak yoktur. Her iki bacak da Solana üzerindeki token account'lardır; mevcut altyapılar üzerindeki bir nakit bacağı ayrıca takas edilir ve mutabakata bağlanır.
+- Uygunluk kontrolü, izin listesi veya KYC yoktur. Hamil uygunluğu, mint'in kendi kontrolleriyle sağlanır.
+- Otomatik takas yoktur. Takas yetkilisinin imzalaması gerekir.
+- Olay yoktur; işlem ücretleri ve rent dışında protokol ücreti de yoktur.
+
+Program, iki taraf arasındaki anapara riskini ortadan kaldırır: ikisi birden hareket etmedikçe hiçbir bacak hareket etmez. Ancak her iki token'daki ihraççı kredi veya itfa riskini, bir mint'in freeze, pause veya permanent delegate yetkisinin escrow'daki token'lar üzerinde işlem yapabilmesini (bkz. [desteklenen token'lar](#supported-tokens)) ya da takas yetkilisinin imzalamak üzere hazır bulunmasına bağımlılığı ortadan kaldırmaz.
+
+## Fonlama ve takas öncesinde doğrulama
+
+`CreateDvp` izin gerektirmez: yalnızca ödeyen imzalar; taraflar ve takas yetkilisi imzalamaz. Dolayısıyla herkes, istediği tarafları ve koşulları adlandıran bir kayıt oluşturabilir. Fonlamadan önce ve takas etmeden önce yeniden, `SwapDvp` hesabını okuyun ve şunları doğrulayın:
+
+1. Hesap DvP programına aittir ve tam olarak 458 bayttır. Programa ait olmayan bir hesap, gerçek bir kayıt gibi çözümlenen baytlarla doldurulabilir.
+2. `user_a`, `user_b`, `mint_a`, `mint_b` ve `settlement_authority`, anlaşılan alım satımla eşleşir.
+3. `amount_a`, `amount_b`, `expiry_timestamp` ve `earliest_settlement_timestamp`, anlaşılan koşullarla eşleşir.
+4. Her iki takas hedefi de anlaşılan adreslerdir. Sahte bir kayıt gelirleri başka yere yönlendirebilir.
+
+[Bacakları fonlama](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms) sayfası, oluşturulan istemcilerin kontrol eden okuyucularını listeler ve kontrolü kodla gösterir.
+
+Settle işlemi [`finalized`](/developers/docs/rpc#configuring-state-commitment) seviyesine ulaştığında bir işlemi (trade) takas edilmiş sayın. Bu, bir ağ taahhüt seviyesidir; aynı zamanda hukuki açıdan takas kesinliğini de ifade edip etmediği, tarafların sözleşmelerine ve geçerli düzenlemelere bağlıdır.
+[Takas ve kesinlik](/developers/docs/defi/finality) her ikisini de ele alır.
+
+## Sürümleme
+
+`SwapDvp` hesabında sürüm alanı yoktur. Düzeni 458 bayt olarak sabittir
+(`SwapDvp::LEN`) ve denetimli okuyucular başka uzunluktaki hesapları reddeder.
+IDL'nin kendi sürümü vardır; 2 Ekim 2026 itibarıyla `0.1.0`'dır.
+
+Program her iki cluster'da da yükseltilebilir (bkz. [Program ID](#program-id)). Bir işlem kaydı yalnızca takas edilene, iptal edilene veya reddedilene kadar bulunur; bu nedenle bir yükseltmenin açık işlemlere nasıl davrandığını görmek için depoyu kontrol edin ve istemcileri dağıtılmış sürümün IDL'sinden yeniden oluşturun.
+
+## Depo ve denetim
+
+Kaynak kod, IDL, oluşturulan istemciler ve testler MIT lisansı altında
+[`solana-foundation/dvp`](https://github.com/solana-foundation/dvp) deposunda yer alır. Program, `no_std` bir Pinocchio programıdır; istemciler IDL'den Codama ile oluşturulur. Güvenlik açığı bildirimleri, deponun `SECURITY.md` dosyasında belirtildiği üzere deponun güvenlik danışma bağlantısı üzerinden iletilir.
+
+Program, [Cantina](https://cantina.xyz/portfolio/fe870bb4-d96d-4902-8aec-9dfcfa2d6a79) tarafından denetlenmiştir.
+
+## İlgili
+
+- [Nakit bacağının seçimi](/developers/docs/defi/cash-leg): varlığa karşı hangi nakit enstrümanının takas edildiği ve bunun mint'in kontrolleriyle nasıl etkileşime girdiği
+- [Delegasyon kullanarak Teslimat karşılığı Ödeme (DvP)](/developers/docs/tokenization/dvp): program olmadan delegasyon deseni
+- [Token ACL](/developers/docs/tokenization/token-acl): geçitli bir mint'in escrow hesaplarıyla nasıl etkileşime girdiği
+- [Takas ve kesinlik](/developers/docs/defi/finality): işlemin ne zaman takas edilmiş sayıldığı

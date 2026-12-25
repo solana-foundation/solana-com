@@ -1,0 +1,250 @@
+---
+title: "Porting Starknet Privacy and ZK Features to Solana"
+sidebarTitle: "Privacy and ZK"
+description: "Map Tongo, STRK20, Garaga, and STARK proofs on Starknet to Confidential Balances, shielded pools, Sunspot, and Groth16 verification on Solana."
+type: guide
+---
+
+Tongo, STRK20, and Garaga each have a Solana counterpart, but none hides exactly the same things. This guide compares what each option reveals, lists the choices for anonymous transfers, and ports a Noir circuit with Sunspot.
+
+## At a glance [#at-a-glance]
+
+Match the tool you use on Starknet to its closest counterpart, then read the section for what differs.
+
+| On Starknet | What it hides | On Solana |
+| --- | --- | --- |
+| [Tongo](#encrypted-balances) | Balances and amounts | Confidential Balances |
+| [STRK20](#shielded-pools) | Sender, recipient, and amount inside the pool | A shielded pool. The choice depends on what you must hide. |
+| [Shadow accounts](#shielded-pools) | The link between a user and their DeFi activity | No direct equivalent. See private DeFi below. |
+| [Noir with Garaga](#noir) | Whatever your circuit keeps private | Noir with Sunspot |
+| [Offchain Cairo proofs](#stark-proofs) | Nothing. It proves a computation. | A zkVM proof wrapped in Groth16 |
+
+## Encrypted balances: Tongo to Confidential Balances [#encrypted-balances]
+
+This is the closest match. Tongo and Solana's [confidential transfers](/developers/docs/tokens/extensions/confidential-transfer) share a design: balances are ElGamal ciphertexts, and zero-knowledge proofs show that each transfer is valid. Both hide amounts. The accounts involved and the token stay visible.
+
+<Columns cols={2}>
+<Card title="Tongo">
+
+- A wrapper contract per ERC20 token.
+- A separate Tongo key holds the encrypted balance.
+- Proofs are generated in the client.
+- Supports an auditor and viewing keys.
+
+</Card>
+<Card title="Confidential Balances">
+
+- An extension the issuer enables when creating the mint.
+- Each token account configures an ElGamal key.
+- Proofs are generated in the client and verified by a native program.
+- The mint can set an auditor key that decrypts transfer amounts.
+
+</Card>
+</Columns>
+
+<Steps>
+<Step title="Deposit">
+
+Move tokens from the public balance to the pending confidential balance.
+
+</Step>
+<Step title="Apply">
+
+Apply the pending balance to the available confidential balance.
+
+</Step>
+<Step title="Transfer">
+
+Send an encrypted amount to the recipient's pending confidential balance.
+
+</Step>
+<Step title="Apply received funds">
+
+The recipient applies their pending balance to their available confidential balance.
+
+</Step>
+<Step title="Withdraw">
+
+The recipient moves tokens from their available confidential balance back to their public balance.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">The lifecycle of a confidential balance on Solana.</p>
+
+Because the extension is set on the mint, you cannot add it to an existing token: decide before you [create the mint](/developers/docs/tokens/extensions/confidential-transfer/create-mint). Issuers should read the [issuer guide](/developers/docs/tokens/extensions/confidential-transfer/issuer-guide), and apps the [integration guide](/developers/docs/tokens/extensions/confidential-transfer/integration-guide).
+
+## Shielded pools: STRK20 on Solana [#shielded-pools]
+
+STRK20 hides the sender, recipient, and amount of transfers inside its pool. Solana has several shielded pools, and they differ in what they hide and in whom you trust. No single one matched STRK20 on every point when this guide was written, so choose by what your app must hide.
+
+| Option | Hides who transacts | Hides amounts | Before you integrate |
+| --- | --- | --- | --- |
+| [Privacy Rings: Default Ring](https://www.helius.dev/docs/privacy) | No. Sender and recipient are public. | Yes, and the asset | Live and permissionless. |
+| [Privacy Rings: anonymous Custom Rings](https://www.helius.dev/docs/privacy) | Yes. A relayer submits the transaction. | Yes, and the asset | Check the [security page](https://www.helius.dev/docs/privacy/security) for whether they are live. |
+| [Umbra](https://docs.nimbusprivacy.xyz/) | Yes, inside the pool. The recipient sees the sender. | Yes, and the token | Access is granted by the team, and a set of attesters co-signs every transfer. |
+| [Privacy Cash](https://github.com/Privacy-Cash/privacy-cash) | Breaks the link between a deposit and a withdrawal. | No. Deposit and withdrawal amounts are public. | There are no transfers inside the pool. Confirm that deposits are open. |
+| [MagicBlock private payments](https://docs.magicblock.gg/pages/ephemeral-spl-token/private-payments) | Makes the recipient harder to link. | No. Amounts are visible on Solana. | A hosted API that relies on a trusted execution environment. |
+
+<Warning>
+
+**Check the trust model**
+
+Some options rely on zero-knowledge proofs alone. Others add a committee that co-signs, or trusted hardware. On all of them, deposits and withdrawals are public, and privacy weakens when few people use the pool. Read each project's audits, and check who can pause it, upgrade it, or decrypt its data.
+
+</Warning>
+
+### The closest design: Privacy Rings
+
+[Solana Privacy Rings](https://www.helius.dev/docs/privacy) follow the same design as STRK20. Private balances are notes, a spent note publishes a nullifier, and each user holds a viewing key. A Custom Ring is a program that adds its own rules, such as allowlists, freezes, and an auditor key, and it can be anonymous.
+
+<Columns cols={2}>
+<Card title="STRK20">
+
+- One pool contract for all ERC20 tokens.
+- Proofs use S-two and are verified by the sequencer.
+- A paymaster can submit, which keeps the user's address offchain.
+
+</Card>
+<Card title="Privacy Rings">
+
+- One pool for SOL, SPL tokens, and Token Extensions tokens.
+- Proofs are Groth16 and are verified by a Solana program.
+- Your RPC provider generates the proof by default, or you prove locally.
+
+</Card>
+</Columns>
+
+### Private DeFi in place of shadow accounts
+
+STRK20 shadow accounts let a user hold DeFi positions from shielded funds without linking them to a main account. Solana has no direct equivalent. The closest options:
+
+- **Swap from a shielded balance.** Privacy Cash withdraws to a temporary wallet, swaps on Jupiter, and deposits the result back.
+- **Programs that call the pool.** Privacy Rings let a program move private balances through a CPI. See the [escrow and swap examples](https://github.com/helius-labs/zolana-examples).
+- **Private program state.** [Arcium](https://docs.arcium.com) computes on encrypted data with multi-party computation, and [MagicBlock Private Ephemeral Rollups](https://docs.magicblock.gg/pages/tools/tee/introduction) run program logic inside a trusted execution environment.
+
+### Build your own pool
+
+If no option fits, the runtime has what a shielded pool needs: BN254 syscalls for Groth16 verification and a Poseidon syscall for Merkle trees. Write circuits in Noir with [Sunspot](#noir), or start from the open-source [Privacy Rings programs](https://github.com/helius-labs/zolana). You then own the trusted setup, the audits, the relayer, and the work of attracting enough users to make the pool private.
+
+## Noir circuits: Garaga to Sunspot [#noir]
+
+Your Noir circuits port as written. The proving backend and the verifier change. [Sunspot](https://github.com/reilabs/sunspot) converts a compiled circuit to Groth16 and generates a Solana verifier program, because Solana's BN254 syscalls make Groth16 proofs cheap to verify onchain.
+
+<Columns cols={2}>
+<Card title="Starknet with Garaga">
+
+- Barretenberg produces an UltraHonk proof.
+- Garaga generates a Cairo verifier contract.
+- Garaga formats the proof as calldata with hints.
+- No per-circuit trusted setup.
+
+</Card>
+<Card title="Solana with Sunspot">
+
+- Sunspot produces a Groth16 proof of a few hundred bytes.
+- Sunspot generates a verifier program you deploy.
+- Your program calls the verifier with a CPI.
+- Each circuit needs a trusted setup.
+
+</Card>
+</Columns>
+
+```bash
+# Compile the circuit and solve a witness with Noir
+nargo compile
+nargo execute
+
+# Convert the circuit, then generate proving and verifying keys
+sunspot compile target/my_circuit.json
+sunspot setup target/my_circuit.ccs
+
+# Prove, then check the proof locally
+sunspot prove target/my_circuit.json target/my_circuit.gz \
+  target/my_circuit.ccs target/my_circuit.pk
+sunspot verify target/my_circuit.vk target/my_circuit.proof \
+  target/my_circuit.pw
+
+# Build the verifier program and deploy it
+sunspot deploy target/my_circuit.vk
+solana program deploy target/my_circuit.so
+```
+
+<Warning>
+
+**Before you ship**
+
+`sunspot setup` runs a single-party trusted setup, which is unsafe for production. Run a multi-party ceremony with the [trusted setup tool](https://github.com/reilabs/trusted-setup) instead. Sunspot also pins a Noir version, so check its README. The [Noir examples](https://github.com/solana-foundation/noir-examples) show a program that verifies a proof through a CPI.
+
+</Warning>
+
+## STARK proofs and verifiable compute [#stark-proofs]
+
+Most Starknet apps never verify a STARK directly. If yours does, for example by proving a Cairo program offchain and settling the result onchain, the pattern on Solana is different. Solana has no STARK verifier syscall, and a raw STARK proof is too large for a transaction. Prove the computation in a zkVM, wrap the proof in Groth16, and verify that onchain.
+
+[Bonsol](https://docs.bonsol.org/) packages this flow: your program requests an execution, a prover runs it in the RISC Zero zkVM, and Bonsol verifies the wrapped proof on Solana, where your program can act on the result. You rewrite the proven logic from Cairo to Rust.
+
+<Columns cols={2}>
+<Card title="groth16-solana" href="https://github.com/Lightprotocol/groth16-solana" arrow>
+
+Verify Groth16 proofs from circom or gnark circuits in your own program.
+
+</Card>
+<Card title="Syscall reference" href="/developers/docs/core/programs/syscall-reference" arrow>
+
+See the BN254 and Poseidon syscalls available to programs.
+
+</Card>
+</Columns>
+
+## Porting checklist [#checklist]
+
+Work through these before you commit to a design.
+
+- List what your app hides today: amounts, counterparties, or the asset.
+- Pick the option that hides at least as much, check its trust model, and state any gap to your users.
+- Decide on Confidential Balances before you create the mint.
+- Plan a trusted setup ceremony for each Groth16 circuit.
+- Replace Pedersen and Stark-field Poseidon in every circuit and program. See [hashes](/developers/docs/migrate-to-solana/starknet/cryptography#hashes).
+- Decide who holds auditor and viewing keys, and how they are disclosed.
+- Have the circuits and the verifier integration audited.
+
+## Next steps [#next-steps]
+
+<Columns cols={3}>
+<Card title="Signatures and cryptography" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+Replace Starknet's signatures, hashes, and curves.
+
+</Card>
+<Card title="Complete Guide" href="/developers/docs/migrate-to-solana/starknet/complete-guide">
+
+Map contracts, accounts, fees, and tooling to Solana.
+
+</Card>
+<Card title="Confidential transfers" href="/developers/docs/tokens/extensions/confidential-transfer" arrow>
+
+Create a mint and send an encrypted transfer.
+
+</Card>
+</Columns>
+
+## Build private apps on Solana [#resources]
+
+<Columns cols={3}>
+<Card title="Confidential transfers" href="/developers/docs/tokens/extensions/confidential-transfer" arrow>
+
+Create a mint with encrypted balances and send a confidential transfer.
+
+</Card>
+<Card title="Solana Privacy Rings" href="https://www.helius.dev/docs/privacy" arrow>
+
+Shield SOL and tokens in a pool with encrypted balances.
+
+</Card>
+<Card title="Noir examples" href="https://github.com/solana-foundation/noir-examples" arrow>
+
+Run three Noir circuits with verifier programs on Devnet.
+
+</Card>
+</Columns>

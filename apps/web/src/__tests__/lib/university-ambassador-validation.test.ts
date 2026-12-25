@@ -30,7 +30,7 @@ describe("university ambassador application validation", () => {
     const errors = validateAmbassadorApplication({
       ...validApplication,
       email: "not-an-email",
-      graduation: "2026-12",
+      graduation: "2027-04",
       videoShipped: "javascript:alert(1)",
       buildIdea: Array.from({ length: 151 }, () => "word").join(" "),
     });

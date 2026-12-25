@@ -12,6 +12,7 @@ import {
   type DataApiResponse,
   type MetricRow,
 } from "@/app/[locale]/data/data-config";
+import { mapDefaultOff } from "@/app/[locale]/data/dashboard-query";
 import {
   getRangeDates,
   getRangeDayCount,
@@ -80,6 +81,7 @@ function buildDataResponse(
   range: DashboardRange,
 ): DataApiResponse {
   return {
+    defaultOff: mapDefaultOff(result.defaultOff),
     generatedAt: result.generatedAt,
     rangeDays: getRangeDayCount(range),
     truncated: result.truncated,

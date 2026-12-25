@@ -1,0 +1,321 @@
+---
+title: "Solana 上的 ERC20：Token Program"
+sidebarTitle: "ERC20：同质化代币"
+description: "将 ERC20 映射到 Solana 的 Token Program：mint account、token account、转账、授权和 Token Extensions，并附 @solana/kit 示例。"
+type: guide
+---
+
+在以太坊上，每个 ERC20 代币都是一个独立的合约。在 Solana 上，由一个共享的代币程序运行所有同质化代币，新增代币就是新建一个账户。本指南将每个 ERC20 函数映射到对应的 Solana 实现。
+
+## 代币在 Solana 上如何运作 [#how-tokens-work]
+
+ERC20 是一个接口。每个代币都会部署一个实现该接口的合约，并将所有持有者的余额存储在该合约中。Solana 的做法恰好相反：[Token Program](/developers/docs/tokens) 只部署一次，并将每种代币和每笔余额分别存储在不同的账户中。
+
+```mermaid
+flowchart TD
+    C["ERC20 contract<br/>One contract per token."]
+    C -->|holds| C0["Code<br/>transfer, approve, transferFrom"]
+    C -->|holds| C1["Storage<br/>Name, symbol, decimals, balances, allowances"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="18efa40e311d">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/18efa40e311d-light.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/18efa40e311d.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/18efa40e311d-sm-light.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/18efa40e311d-sm.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+</div>
+
+<p className="sol-caption">在以太坊上，一个 ERC20 合约保存所有余额。</p>
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once, shared by every token"]
+    P -->|owns| P0["Mint account<br/>Supply, decimals, authorities"]
+    P -->|owns| P1["Token account<br/>Alice's balance"]
+    P -->|owns| P2["Token account<br/>Bob's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="36ca8c5b158d">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-light.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-sm-light.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-sm.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+</div>
+
+<p className="sol-caption">在 Solana 上，Token Program 将每笔余额保存在各自独立的账户中。</p>
+
+三种账户类型取代了合约：
+
+- **mint account** 代表一种代币。它的地址（即 mint 地址）用于标识该代币，作用相当于以太坊上的合约地址。它存储总供应量、小数位数，以及铸造权限和冻结权限。
+- **token account** 保存某个所有者持有的某一种 mint 的余额。
+- **associated token account（ATA）** 是一种 token account，其地址由所有者、mint 以及该 mint 所用的代币程序推导而来，因此任何人都可以计算出某个钱包持有特定代币的位置。
+
+Solana 有两个代币程序。原始的 Token Program 涵盖铸造、转账和代理人（delegate）功能。Token Extensions Program（也称 Token-2022）包含相同的指令，并为每个 mint 增加了可选功能。
+
+## 创建代币 [#create-a-token]
+
+你通过向 Token Program 发送交易来创建代币，无需编写合约，也无需部署任何内容。使用 `spl-token` CLI，只需三条命令即可创建 mint、创建你的 token account，并铸造 100 个代币：
+
+```bash Terminal
+spl-token create-token
+spl-token create-account <MINT_ADDRESS>
+spl-token mint <MINT_ADDRESS> 100
+```
+
+| 步骤 | 以太坊（ERC20） | Solana（Token Program） |
+| --- | --- | --- |
+| 编写代币 | 编写或导入 Solidity 合约，通常来自 OpenZeppelin。 | 无需编写。Token Program 已经部署。 |
+| 部署 | 编译并部署合约。合约地址用于标识代币。 | 创建 mint account。mint 地址用于标识代币。 |
+| 铸造供应量 | 调用构造函数或 `mint` 函数。 | 铸造权限持有者向某个 token account 发送 mint 指令。 |
+| 接收 | 任何地址都可以在合约存储中持有余额。 | 接收方需要拥有该 mint 对应的 token account。发送方可以在同一笔交易中创建它。 |
+| 更改行为 | 通过代理升级，或部署新合约。 | 在创建 mint 时启用扩展功能，或编写单独的程序。 |
+| 审计 | 每个代币合约都需要单独审查。 | 每个代币都运行在两个经过审计的代币程序之一上。转账钩子（transfer hook）程序是自定义代码，需要单独审查。 |
+
+## Solana 上的 ERC20 函数 [#function-map]
+
+每个 ERC20 函数都对应一个从账户中读取的字段，或一条发送给 Token Program 的指令。
+
+| ERC20 | Solana | 映射方式 |
+| --- | --- | --- |
+| `name()`、`symbol()` | 代币元数据 | 从代币的元数据中读取名称和符号。元数据存储在 Metaplex 元数据账户中，或通过元数据扩展存储在 mint 上。 |
+| `decimals()` | mint account 字段 | 从 mint account 中读取 `decimals`。 |
+| `totalSupply()` | mint account 字段 | 从 mint account 中读取 `supply`。 |
+| `balanceOf()` | token account 数量 | 推导所有者针对该 mint 的 associated token account 并读取其数量。账户不存在则表示余额为 0。若要包含所有者持有的其他 token account，请使用 `getTokenAccountsByOwner`。 |
+| `transfer()` | `TransferChecked` | 在同一 mint 的两个 token account 之间转移代币，由所有者签名。 |
+| `approve()` | `ApproveChecked` | 在 token account 上设置一个代理人及其被授权的额度。 |
+| `transferFrom()` | 由代理人签名的 `TransferChecked` | 代理人对同一条转账指令签名，并从其被授权的额度中支出。 |
+| `allowance()` | token account 字段 | 从 token account 中读取 `delegate` 和 `delegated_amount`。 |
+
+## 读取代币数据 [#read-token-data]
+
+ERC20 的 view 函数在 Solana 上变成了账户读取。通过获取 mint account 得到小数位数和供应量，通过获取所有者的 associated token account 得到余额。本示例使用 `@solana/kit` 和 `@solana-program/token`，mint 属于原始 Token Program。对于 Token Extensions 的 mint，请将对应程序的地址作为 `tokenProgram` 传入。mint account 的所有者会告诉你它使用的是哪个程序。
+
+```ts
+import { address, createSolanaRpc } from "@solana/kit";
+import {
+  fetchMint,
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS,
+} from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mint = address("<MINT_ADDRESS>");
+const owner = address("<WALLET_ADDRESS>");
+
+// decimals() and totalSupply()
+const { data } = await fetchMint(rpc, mint);
+console.log(data.decimals, data.supply);
+
+// balanceOf(owner)
+const [tokenAccount] = await findAssociatedTokenPda({
+  owner,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const { value } = await rpc.getTokenAccountBalance(tokenAccount).send();
+console.log(value.amount);
+```
+
+名称和符号并不是 mint 的字段。代币会将它们存储在以下两个位置之一：与 mint 关联的 [Metaplex Token Metadata](/developers/docs/tokens/metaplex) 账户，或 Token Extensions mint 上的[元数据扩展](/developers/docs/tokens/extensions/metadata)。对于使用 Metaplex 元数据的 mint：
+
+```ts
+import { fetchMetadataFromSeeds } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+// name() and symbol()
+const metadata = await fetchMetadataFromSeeds(rpc, { mint });
+console.log(metadata.data.name, metadata.data.symbol);
+```
+
+## 转移代币 [#transfer]
+
+转账会将代币从发送方的 token account 转移到接收方的 token account。两个账户都必须存在，因此向新持有者转账时，一笔交易通常包含两条指令。
+
+<Steps>
+<Step title="推导 token account">
+
+根据各自的所有者和 mint，计算发送方和接收方的 associated token account。
+
+</Step>
+<Step title="创建接收方的账户">
+
+添加一条幂等的创建指令。如果账户已存在，则不执行任何操作；如果不存在，则由付款方支付 rent 押金，这是一笔可退还的 SOL 余额，用于支付该账户的存储费用。
+
+</Step>
+<Step title="转账">
+
+添加 `TransferChecked`，它会在转移代币之前验证 mint 和小数位数。
+
+</Step>
+<Step title="发送一笔交易">
+
+两条指令要么同时成功，要么同时失败。
+
+</Step>
+</Steps>
+
+```ts
+const [source] = await findAssociatedTokenPda({
+  owner: sender.address,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const [destination] = await findAssociatedTokenPda({
+  owner: recipient,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+
+const instructions = [
+  // Creates the recipient's token account only if it does not exist yet.
+  getCreateAssociatedTokenIdempotentInstruction({
+    payer: sender,
+    ata: destination,
+    owner: recipient,
+    mint,
+  }),
+  getTransferCheckedInstruction({
+    source,
+    mint,
+    destination,
+    authority: sender,
+    amount: 1_000_000n, // 1 token with 6 decimals
+    decimals: 6,
+  }),
+];
+```
+
+<Note>
+
+**金额以基本单位计**
+
+指令接受以代币最小单位表示的整数金额。对于小数位数为 6 的 mint，1 个代币为 `1_000_000n`。有关签名并发送交易的代码，请参阅[转移代币](/developers/docs/tokens/basics/transfer-tokens)。
+
+</Note>
+
+## 授权与代理人 [#approvals]
+
+Solana 同样有授权模型，但你用到它的频率要低得多。像兑换（swap）这样的 ERC20 流程，需要先发送一笔 `approve` 交易，再调用执行 `transferFrom` 的合约。在 Solana 上，用户对调用程序的交易进行签名，这个签名即可让程序在同一笔交易中从用户的 token account 转出代币，因此大多数流程无需长期有效的授权额度。
+
+当其他地址需要在之后支出代币时，例如订阅或托管场景，请将其授权为[代理人](/developers/docs/tokens/basics/approve-delegate)：
+
+<Columns cols={2}>
+<Card title="ERC20 allowance">
+
+- 每对所有者和支出方对应一个授权额度，支出方数量不限。
+- 存储在代币合约中。
+- 无限额度授权很常见，且在撤销之前一直有效。
+
+</Card>
+<Card title="Solana 代理人">
+
+- 每个 token account 只有一个代理人和一个被授权额度。
+- 存储在 token account 上。
+- 新的授权会替换之前的代理人和额度。
+
+</Card>
+</Columns>
+
+```ts
+const approve = getApproveCheckedInstruction({
+  source, // the sender's token account
+  mint,
+  delegate, // address allowed to spend
+  owner: sender, // the token account owner signs the approval
+  amount: 1_000_000n,
+  decimals: 6,
+});
+```
+
+所有者或代理人本人可以通过 [`Revoke`](/developers/docs/tokens/basics/revoke-delegate) 指令移除代理人。如果某个程序需要跨多个用户托管代币，请将代币存放在由 Program Derived Address（PDA）拥有的 token account 中，这是一种只有该程序才能为其签名的地址，而不必收集各用户的授权。
+
+## 超越 ERC20：Token Extensions [#token-extensions]
+
+ERC20 项目通过修改合约来添加功能。在 Solana 上，[Token Extensions Program](/developers/docs/tokens/extensions) 将常见功能作为可在 mint 上启用的选项提供：
+
+<Columns cols={3}>
+<Card title="元数据" href="/developers/docs/tokens/extensions/metadata" arrow>
+
+将名称、符号和 URI 直接存储在 mint 上。
+
+</Card>
+<Card title="转账手续费" href="/developers/docs/tokens/extensions/transfer-fees" arrow>
+
+对每笔转账扣留一定费用。
+
+</Card>
+<Card title="转账钩子" href="/developers/docs/tokens/extensions/transfer-hook" arrow>
+
+在每次转账时调用你自己的程序，以执行自定义规则。
+
+</Card>
+<Card title="永久代理人" href="/developers/docs/tokens/extensions/permanent-delegate" arrow>
+
+授予某个权限方从该 mint 的任意账户中转移或销毁代币的权利。
+
+</Card>
+<Card title="可暂停" href="/developers/docs/tokens/extensions/pausable" arrow>
+
+允许某个权限方暂停该 mint 的转账、铸造和销毁。
+
+</Card>
+<Card title="不可转让" href="/developers/docs/tokens/extensions/non-transferrable-tokens" arrow>
+
+发行持有者无法转移的代币。
+
+</Card>
+</Columns>
+
+<Warning>
+
+**请在创建 mint 之前选择扩展功能**
+
+大多数扩展功能无法在账户初始化之后添加。请提前确定代币需要哪些扩展。
+
+</Warning>
+
+## 权衡取舍 [#tradeoffs]
+
+<Columns cols={2}>
+<Card title="ERC20：每个代币一个合约">
+
+- 每个代币都可以在自己的代码中更改任何行为。
+- 集成方必须检查每个合约是否遵循该接口。
+- 每个新代币都是一次部署，自定义逻辑需要审计。
+- 为所有代币建立索引意味着要追踪大量合约。
+
+</Card>
+<Card title="Token Program：所有代币共享的程序">
+
+- 代币共用同一套指令集，因此基础集成适用于任何 mint。
+- 新增代币只需一笔交易，而非一次部署。
+- 自定义行为仅限于扩展功能或单独的程序。集成方需要检查 mint 使用了哪些扩展，因为转账手续费、转账钩子和永久代理人都会改变转账的行为。
+- 每个持有者针对每个 mint 都需要一个 token account，并需缴纳 rent 押金。
+
+</Card>
+</Columns>
+
+## 后续步骤 [#next-steps]
+
+<Columns cols={3}>
+<Card title="代币快速入门" href="/developers/docs/tokens/quickstart" arrow>
+
+在 Devnet 上创建并转移代币。
+
+</Card>
+<Card title="Solana 上的 ERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+将 NFT 合集映射到 mint 和元数据。
+
+</Card>
+<Card title="Solana 上的 ERC3643" href="/developers/docs/migrate-to-solana/ethereum/standards/erc3643">
+
+使用 Token Extensions 发行许可型代币。
+
+</Card>
+</Columns>

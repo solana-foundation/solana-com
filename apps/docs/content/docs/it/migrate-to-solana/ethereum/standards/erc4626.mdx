@@ -1,0 +1,262 @@
+---
+title: "ERC4626 su Solana: vault tokenizzati"
+sidebarTitle: "ERC4626: vault tokenizzati"
+description: "Crea un vault in stile ERC4626 su Solana con un programma, un token account di proprietà di un PDA e un mint delle quote. Include la mappa delle funzioni, il calcolo delle quote e le insidie da evitare."
+type: guide
+---
+
+ERC4626 standardizza i vault: si deposita un asset, si ricevono quote (share) e si riscattano le quote
+in cambio di una quantità proporzionale dell'asset. Solana non ha uno standard per i vault. Si costruisce
+lo stesso modello a partire da un programma, da un token account controllato dal programma e da un mint
+delle quote. Questa guida mostra i componenti e i calcoli.
+
+## Cosa definisce ERC4626 [#what-erc4626-defines]
+
+Un vault ERC4626 è un contratto ERC20 che detiene un unico token sottostante.
+I depositanti ricevono token di quota, e il rapporto tra asset totali e quote totali
+determina il prezzo di una quota. Lo standard fissa l'interfaccia, quindi aggregatori e
+front end integrano qualsiasi vault allo stesso modo, a prescindere dalla strategia che opera dietro.
+
+Il ciclo di vita prevede quattro punti di ingresso: `deposit` e `mint` spostano gli asset in ingresso, mentre
+`withdraw` e `redeem` li spostano in uscita. Le funzioni di sola lettura come `convertToShares`
+e `previewDeposit` permettono ai client di calcolare gli importi prima di inviare una transazione.
+
+## Gli account dietro un vault Solana [#vault-accounts]
+
+Un contratto ERC4626 è allo stesso tempo il vault, il custode e il token delle quote. Su
+Solana, questi sono account separati che un unico programma controlla tramite un
+[PDA](/developers/docs/core/pda):
+
+```mermaid
+flowchart TD
+    P["Vault program<br/>Deposit and redeem logic, no state"]
+    P -->|controls| P0["Vault state<br/>Share mint address, total assets, bump"]
+    P -->|controls| P1["Vault token account<br/>Holds the underlying asset"]
+    P -->|controls| P2["Share mint<br/>Mint authority is the vault's PDA"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="d1dd6b39541c">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm-light.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/d1dd6b39541c-sm.svg" alt="One vault program can serve many vaults. Each vault is a set of accounts." />
+</div>
+
+<p className="sol-caption">Un solo programma vault può servire molti vault. Ogni vault è un insieme di account.</p>
+
+| Componente | Account | Scopo |
+| --- | --- | --- |
+| Asset sottostante | Un mint esistente | Il token accettato dal vault, ad esempio USDC |
+| Quote | Un nuovo mint con il PDA come mint authority | Tiene traccia della proprietà proporzionale del vault |
+| Custodia | Un token account di proprietà del PDA | Contiene gli asset depositati |
+| Stato del vault | Un piccolo account dati | Memorizza il mint delle quote, gli asset totali, il bump del PDA e le impostazioni |
+| Authority | Un PDA derivato dall'indirizzo dello stato del vault | Firma i trasferimenti in uscita dal vault e i mint delle quote |
+
+## Le funzioni ERC4626 su Solana [#function-map]
+
+Le funzioni che modificano lo stato diventano istruzioni del tuo programma. Le funzioni
+di sola lettura diventano letture di account sul client.
+
+| ERC4626 | Solana | Come si traduce |
+| --- | --- | --- |
+| `asset()` | L'indirizzo del mint sottostante | Leggilo dal token account del vault o dallo stato del vault. |
+| `totalAssets()` | Campo dello stato del vault | Leggi il totale che il programma tiene traccia nello stato del vault. Il saldo di token effettivo può essere modificato da chiunque invii token al vault. |
+| `totalSupply()` | Supply del mint delle quote | Leggi `supply` dal mint delle quote. |
+| `deposit()`, `mint()` | Un'istruzione di deposito | Trasferisce gli asset nel vault ed emette quote a favore del depositante. Una variante `mint` a quote esatte arrotonda gli asset per eccesso. |
+| `withdraw()`, `redeem()` | Un'istruzione di riscatto | Brucia le quote del detentore e trasferisce gli asset in uscita, con la firma del PDA. Una variante `withdraw` ad asset esatti arrotonda le quote per eccesso. |
+| `convertTo*`, `preview*` | Calcolo lato client o simulazione | Calcola a partire dai due saldi, oppure simula la transazione per vedere le variazioni esatte dei saldi prima di firmare. |
+| Trasferimenti dei token di quota | Trasferimenti del Token Program | Le quote sono un normale token. I wallet e gli altri programmi le gestiscono come qualsiasi mint. |
+| Riscatto per conto di un altro proprietario | Un delegato sull'account delle quote | Il detentore delle quote approva un delegato, che poi firma il riscatto. |
+
+## Deposito e riscatto [#deposit-and-redeem]
+
+Un deposito è una singola istruzione che effettua due cross-program invocation (CPI) verso
+il Token Program. Il primo depositante riceve le quote uno a uno. I depositanti
+successivi ricevono `assets × share supply ÷ total assets`. L'esempio calcola
+in base al totale che il vault tiene traccia nel proprio stato, quindi i token inviati direttamente
+al vault non possono alterare il prezzo delle quote.
+
+<Steps>
+<Step title="L'utente chiama deposit">
+
+La transazione elenca i token account dell'utente, il token account del vault, il
+mint delle quote e lo stato del vault.
+
+</Step>
+<Step title="Calcolo delle quote">
+
+Il programma legge la supply delle quote e gli asset totali tracciati, quindi calcola
+le quote da emettere.
+
+</Step>
+<Step title="Trasferimento degli asset in ingresso">
+
+Una CPI sposta gli asset dall'utente al vault. La firma dell'utente
+la autorizza.
+
+</Step>
+<Step title="Emissione delle quote">
+
+Una CPI emette le quote a favore dell'utente. Il PDA firma come mint authority e il programma
+aggiunge il deposito al totale tracciato.
+
+</Step>
+</Steps>
+
+```rust
+pub fn deposit(ctx: Context<Deposit>, assets: u64) -> Result<()> {
+    require!(assets > 0, VaultError::ZeroAmount);
+
+    // Use the total the vault tracks, not the live token balance, so tokens
+    // sent straight to the vault cannot change the share price.
+    let supply = ctx.accounts.share_mint.supply as u128;
+    let total_assets = ctx.accounts.vault_state.total_assets as u128;
+    let shares = if supply == 0 {
+        assets
+    } else {
+        // Integer division rounds down, in the vault's favor.
+        (assets as u128)
+            .checked_mul(supply)
+            .and_then(|value| value.checked_div(total_assets))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(VaultError::MathOverflow)?
+    };
+    require!(shares > 0, VaultError::ZeroShares);
+
+    // Move the assets in. The depositor's signature authorizes the transfer.
+    transfer_checked(
+        CpiContext::new(
+            ctx.accounts.token_program.key(),
+            TransferChecked {
+                from: ctx.accounts.depositor_token_account.to_account_info(),
+                mint: ctx.accounts.asset_mint.to_account_info(),
+                to: ctx.accounts.vault_token_account.to_account_info(),
+                authority: ctx.accounts.depositor.to_account_info(),
+            },
+        ),
+        assets,
+        ctx.accounts.asset_mint.decimals,
+    )?;
+
+    // Mint shares. This vault's PDA signs as the share mint's authority.
+    let vault_key = ctx.accounts.vault_state.key();
+    let signer_seeds: &[&[&[u8]]] = &[&[
+        b"vault-authority",
+        vault_key.as_ref(),
+        &[ctx.accounts.vault_state.authority_bump],
+    ]];
+    mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.key(),
+            MintTo {
+                mint: ctx.accounts.share_mint.to_account_info(),
+                to: ctx.accounts.depositor_share_account.to_account_info(),
+                authority: ctx.accounts.vault_authority.to_account_info(),
+            },
+            signer_seeds,
+        ),
+        shares,
+    )?;
+
+    let vault_state = &mut ctx.accounts.vault_state;
+    vault_state.total_assets = vault_state
+        .total_assets
+        .checked_add(assets)
+        .ok_or(VaultError::MathOverflow)?;
+    Ok(())
+}
+```
+
+Un riscatto procede nella direzione opposta. Il detentore riceve `shares × total
+assets ÷ share supply`.
+
+<Steps>
+<Step title="L'utente chiama redeem">
+
+La transazione elenca gli stessi account di un deposito.
+
+</Step>
+<Step title="Calcolo degli asset">
+
+Il programma calcola gli asset dovuti per le quote.
+
+</Step>
+<Step title="Burn delle quote">
+
+Una CPI brucia le quote dall'account delle quote dell'utente.
+
+</Step>
+<Step title="Trasferimento degli asset in uscita">
+
+Una CPI sposta gli asset all'utente. Il PDA firma per il token account del vault.
+
+</Step>
+</Steps>
+
+## Differenze di progettazione [#design-differences]
+
+<Columns cols={2}>
+<Card title="Vault ERC4626">
+
+- Un unico contratto è sia il vault sia il token delle quote.
+- Molti vault aggiungono una protezione `nonReentrant` a deposit e redeem.
+- Le funzioni view del contratto restituiscono le anteprime.
+- Ogni vault è un nuovo deployment di contratto.
+
+</Card>
+<Card title="Vault Solana">
+
+- Il token delle quote è un mint separato controllato dal PDA del vault.
+- Il runtime blocca la rientranza dal Token Program verso il tuo programma.
+- Ogni account è elencato in anticipo, così i wallet simulano la transazione e mostrano
+  le variazioni dei saldi.
+- Un solo programma può creare un numero qualsiasi di vault come nuovi account.
+
+</Card>
+</Columns>
+
+## Insidie da verificare [#pitfalls]
+
+I bug dei vault sono di solito bug di calcolo o di validazione degli account. Controlla ogni punto prima
+del deploy.
+
+- Calcola le quote prima di trasferire i token. I dati di un account caricati in precedenza
+  non si aggiornano dopo una CPI a meno che tu non li ricarichi.
+- Arrotonda a favore del vault: arrotonda le quote per difetto nel deposito e gli asset per difetto nel
+  riscatto. Le varianti a output esatto arrotondano nel senso opposto, con le quote per eccesso in withdraw
+  e gli asset per eccesso in mint.
+- Tieni traccia degli asset totali nello stato del vault, come fa l'esempio. Un vault che legge il
+  saldo di token effettivo consente a un attaccante di donare token a un vault vuoto e
+  gonfiare il prezzo delle quote.
+- Esegui i calcoli in `u128` con operazioni controllate, restituisci un errore in caso di overflow o
+  divisione per zero e rifiuta i depositi che emetterebbero zero quote.
+- Verifica che il token account del vault, il mint delle quote e i seed del PDA corrispondano
+  allo stato del vault. Sono i chiamanti a scegliere gli account che passano.
+- Deriva il PDA authority del vault dall'indirizzo dello stato del vault. Un unico PDA
+  condiviso da tutti i vault avrebbe l'autorità su ciascuno di essi.
+- Se il mint sottostante usa Token Extensions con commissioni di trasferimento, il vault
+  riceve meno dell'importo inviato. Ricarica il token account del vault dopo il
+  trasferimento e accredita la differenza.
+
+## Prossimi passi [#next-steps]
+
+<Columns cols={3}>
+<Card title="ERC20 su Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Rivedi mint, token account e delegati.
+
+</Card>
+<Card title="CPI del token" href="/developers/docs/tokens/advanced/cpi" arrow>
+
+Trasferisci, emetti e brucia token dal tuo programma.
+
+</Card>
+<Card title="Checklist di sicurezza" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#security">
+
+Verifica la validazione di account e CPI prima del deploy.
+
+</Card>
+</Columns>

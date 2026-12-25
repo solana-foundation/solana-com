@@ -1,0 +1,527 @@
+---
+title: 署名者(Signers)
+description: Kora の署名者のセットアップと管理
+---
+
+_最終更新日: 2025-08-22_
+
+## 署名者(Signer)とは?
+
+**署名者(signer)** とは、Kora ノードが手数料支払者として Solana トランザクションに署名する際に使用する暗号化 keypair です。ユーザーが Kora ノードにトランザクションを送信すると、ノードはそれを検証し、署名者の秘密鍵で共同署名して、SOL のトランザクション手数料を負担します。
+
+**注意**: デフォルトでは、トークンによる手数料の支払いは署名者のアドレスに送られます。ただし、`kora.toml` に別途 `payment_address` を設定すると、署名者を分離したまま、別のアドレスで支払いを受け取れます。詳細は [設定ガイド](/developers/docs/tools/kora/operators/configuration) をご覧ください。
+
+署名者の keypair は、トランザクション手数料の支払いに使用する SOL 資金に直接アクセスできます。万一侵害された場合、攻撃者は次のことを行う可能性があります。
+
+- SOL 残高を使い果たす
+- 不正なトランザクションに署名する
+- ペイマスターサービスを妨害する
+
+## 署名者の設定
+
+Kora RPC CLI では、`--signers-config` フラグで `signers.toml` を指定する必要があります。`signers.toml` ファイルでは、ノードの署名者と署名者の設定を行います。`signers.toml` には次の 2 つのセクションがあります。
+
+1. `[signer_pool]` - 署名者プールの設定
+2. `[[signers]]` - 各署名者の設定(`--no-load-signer` フラグを使用する場合を除き、少なくとも 1 つの署名者が必要です。このフラグを使用すると機能が制限されます)
+
+### `[signer_pool]`
+
+署名者プールの設定では、プール全体に関わる属性を指定します。
+
+- `strategy` - 署名者を選択する戦略。利用可能な戦略は次のとおりです。
+  - `round_robin`(デフォルト)- 署名者を順番に循環して選択します。
+  - `random` - 署名者をランダムに選択します。
+  - `weighted` - 重みに基づいて署名者を選択します。
+
+### `[[signers]]`
+
+各署名者には次の項目を設定します。
+
+- `name`: 署名者を識別する人間が読める名前。署名者プール内で一意である必要があります
+- 任意の `weight`: `strategy` が `weighted` の場合に署名者の重みを指定する数値
+- `type` とタイプ固有の設定([署名者のタイプ](#signer-types)を参照)
+
+`--no-load-signer` フラグを使用する場合を除き、署名者は 1 つ必要です(このフラグを使用すると機能が制限されます)。本番環境では、信頼性とパフォーマンスを向上させるため、複数の署名者を設定することを推奨します。
+
+### 例
+
+以下は、3 つの署名者によるラウンドロビン署名者プールを定義する `signers.toml` ファイルの例です(_注: 署名者のタイプと設定については次のセクションで説明します_)。
+
+```toml
+[signer_pool]
+# Selection strategy: round_robin, random, weighted
+strategy = "round_robin"
+
+# Primary memory signer
+[[signers]]
+name = "signer_1"
+type = "memory"
+private_key_env = "SIGNER_1_PRIVATE_KEY"
+# weight = 1 # Not required if strategy is not weighted
+
+# Backup memory signer
+[[signers]]
+name = "signer_2"
+type = "memory"
+private_key_env = "SIGNER_2_PRIVATE_KEY"
+# weight = 1 # Not required if strategy is not weighted
+
+# Turnkey signer for high-value operations
+[[signers]]
+name = "signer_3_turnkey"
+type = "turnkey"
+api_public_key_env = "TURNKEY_API_PUBLIC_KEY"
+api_private_key_env = "TURNKEY_API_PRIVATE_KEY"
+organization_id_env = "TURNKEY_ORG_ID"
+private_key_id_env = "TURNKEY_PRIVATE_KEY_ID"
+public_key_env = "TURNKEY_PUBLIC_KEY"
+# weight = 2  # Higher weight = selected more often
+```
+
+### 環境変数
+
+設定したすべての署名者に対して環境変数を設定します。
+
+```bash
+# Memory signers
+SIGNER_1_PRIVATE_KEY="your_base58_private_key_1"
+SIGNER_2_PRIVATE_KEY="your_base58_private_key_2"
+
+# Turnkey signer
+TURNKEY_API_PUBLIC_KEY="your_turnkey_api_public_key"
+TURNKEY_API_PRIVATE_KEY="your_turnkey_api_private_key"
+TURNKEY_ORG_ID="your_turnkey_organization_id"
+TURNKEY_PRIVATE_KEY_ID="your_turnkey_private_key_id"
+TURNKEY_PUBLIC_KEY="your_turnkey_public_key"
+```
+
+### 署名者の設定を指定して Kora を起動する
+
+```bash
+kora --config path/to/kora.toml rpc start --signers-config path/to/signers.toml
+```
+
+## 署名者のタイプ
+
+Kora は 4 種類の主要な署名者タイプをサポートしており、それぞれセキュリティ特性と運用特性が異なります(制限付きのテスト用に署名者なしのオプションもあります)。
+
+- [秘密鍵](#private-key-signer) - シンプルで自己管理型
+- [Turnkey](#turnkey-signer) - 鍵管理サービス
+- [Privy](#privy-signer) - 鍵管理サービス
+- [Vault](#vault-signer) - HashiCorp Vault との統合
+- [署名者なし](#no-signer) - 署名者なし(制限付きのテスト用)
+
+## 秘密鍵署名者
+
+最もシンプルな方法です。秘密鍵を環境変数に直接保存するか、CLI フラグで渡します。Kora は次の 3 つの形式の秘密鍵を受け付けます。
+
+### 1. Base58 形式(デフォルト)
+
+Base58 でエンコードされた標準的な Solana 秘密鍵:
+
+```bash
+KORA_PRIVATE_KEY="5KKsLVU6TcbVDK4BS6K1DGDxnh4Q9xjYJ8XaDCG5t8ht..."
+```
+
+### 2. U8Array 形式
+
+JSON 形式の 64 バイトの配列:
+
+```bash
+KORA_PRIVATE_KEY="[174, 47, 154, 16, 202, 193, 206, 113, 199, 190, 53, 133, 169, 175, 31, 56, 222, 53, 138, 189, 224, 216, 117, 173, 10, 149, 53, 45, 73, 251, 237, 246, 15, 185, 186, 82, 177, 240, 148, 69, 241, 227, 167, 80, 141, 89, 240, 121, 121, 35, 172, 247, 68, 251, 226, 218, 48, 63, 176, 109, 168, 89, 238, 135]"
+```
+
+### 3. JSON ファイルパス
+
+keypair を含む JSON ファイルへのパス:
+
+```bash
+KORA_PRIVATE_KEY="/path/to/keypair.json"
+```
+
+`keypair.json` の内容は次のとおりです。
+
+```json
+[
+  174, 47, 154, 16, 202, 193, 206, 113, 199, 190, 53, 133, 169, 175, 31, 56,
+  222, 53, 138, 189, 224, 216, 117, 173, 10, 149, 53, 45, 73, 251, 237, 246, 15,
+  185, 186, 82, 177, 240, 148, 69, 241, 227, 167, 80, 141, 89, 240, 121, 121,
+  35, 172, 247, 68, 251, 226, 218, 48, 63, 176, 109, 168, 89, 238, 135
+]
+```
+
+### 新しい keypair の生成
+
+Solana CLI を使用して、Kora ノード用の新しい keypair を作成できます。
+
+```bash
+# Generate new keypair file
+solana-keygen new --outfile ~/.config/solana/kora-keypair.json
+
+# Get the public key
+solana-keygen pubkey ~/.config/solana/kora-keypair.json
+
+# Fund with SOL for transaction fees
+solana transfer --from <your-funding-wallet> --allow-unfunded-recipient <kora-public-key> 0.1
+```
+
+新しい keypair はまだオンチェーンにアカウントが存在しないため、SOL を送金するには `solana transfer` に `--allow-unfunded-recipient` を指定する必要があります。
+
+### Signer.toml の設定
+
+必須の変数:
+
+- `name` - 署名者の名前
+- `type` - 署名者のタイプ(`memory` である必要があります)
+- `private_key_env` - 秘密鍵を格納する環境変数
+
+```toml
+[[signers]]
+name = "my_memory_signer"
+type = "memory"
+private_key_env = "KORA_PRIVATE_KEY" # (or your environment variable name)
+```
+
+## Turnkey 署名者
+
+[Turnkey](https://www.turnkey.com/) は、ハードウェアセキュリティモジュール(HSM)とポリシー制御を備えた、エンタープライズグレードの鍵管理を提供します。
+
+### 前提条件
+
+Turnkey 署名者を使用するには、**Turnkey アカウント**が必要です。[turnkey.com](https://www.turnkey.com/) でサインアップしてください。
+
+### セットアップ
+
+Turnkey 署名者を使用するには、5 つのキーが必要です。
+
+- Turnkey 組織 ID
+- Turnkey API 公開鍵
+- Turnkey API 秘密鍵
+- Turnkey 秘密鍵 ID
+- Turnkey 公開鍵
+
+Turnkey からこれらを取得しましょう。
+
+#### 1. Turnkey 組織
+
+Turnkey ダッシュボードの右上にあるユーザーメニューをクリックし、組織 ID をコピーします。
+
+<Frame caption="Turnkey 組織 ID">
+  ![Turnkey 組織 ID](/docs-assets/assets/docs/tools/kora/signers/turnkey-org.jpg)
+</Frame>
+
+組織 ID を環境変数に保存します。
+
+```bash
+TURNKEY_ORG_ID="your_organization_id"
+```
+
+#### 2. Turnkey API キー
+
+- Turnkey ダッシュボードの右上にあるユーザーメニューをクリックし、「Account Settings」をクリックします。
+- 「API Keys」の下にある「+ Create API Key」をクリックします。
+- 「Generate API keys in-browser」を選択します。
+- API キーの名前を入力し、「Continue」をクリックします。
+- 公開鍵と秘密鍵を保存し、「Approve」をクリックします。
+
+<Frame caption="Turnkey API キー">
+  ![Turnkey API キー](/docs-assets/assets/docs/tools/kora/signers/turnkey-api.jpg)
+</Frame>
+
+API 公開鍵と API 秘密鍵を環境変数に保存します。
+
+```bash
+TURNKEY_API_PUBLIC_KEY="your_turnkey_api_public_key"
+TURNKEY_API_PRIVATE_KEY="your_turnkey_api_private_key"
+```
+
+#### 3. Turnkey ウォレットキー
+
+メインメニューから [「Wallets」](https://app.turnkey.com/dashboard/wallets)に移動し、「Create Private Key」をクリックします。
+
+アセットアドレスタイプに「Solana」を指定して、新しい ED25519 秘密鍵を作成します。
+
+<Frame caption="Turnkey ウォレット">
+  ![Turnkey ウォレット](/docs-assets/assets/docs/tools/kora/signers/turnkey-pk.jpg)
+</Frame>
+
+「Continue」をクリックし、続けて「Approve」をクリックします。
+
+ウォレットページに新しい秘密鍵が表示されます。クリックして詳細を表示し、「Private key ID」とウォレットの「Address」をコピーします。それらを環境変数に保存します。
+
+```bash
+TURNKEY_PRIVATE_KEY_ID="your_private_key_id" #7936...
+TURNKEY_PUBLIC_KEY="your_solana_address" # 4gBe...
+```
+
+<Frame caption="Turnkey ウォレットの詳細">
+  ![Turnkey ウォレットの詳細](/docs-assets/assets/docs/tools/kora/signers/turnkey-pk2.jpg)
+</Frame>
+
+トランザクション手数料を支払うため、ウォレットに SOL を入金する必要があります。
+
+### 環境変数の設定
+
+これで、次の環境変数が揃っているはずです。
+
+```bash
+# .env file
+TURNKEY_ORG_ID="your_organization_id"
+TURNKEY_API_PUBLIC_KEY="your_turnkey_api_public_key"
+TURNKEY_API_PRIVATE_KEY="your_turnkey_api_private_key"
+TURNKEY_PRIVATE_KEY_ID="your_private_key_id"
+TURNKEY_PUBLIC_KEY="your_solana_public_key"
+```
+
+完全な `.env.example` ファイルについては、[Kora リポジトリ](https://github.com/solana-foundation/kora)をご覧ください。
+
+Turnkey に関するサポートについては、[Turnkey のドキュメント](https://docs.turnkey.com/embedded-wallets/overview)をご覧ください。
+
+### Signer.toml の設定
+
+必須の変数:
+
+- `name` - 署名者の名前
+- `type` - 署名者のタイプ(`turnkey` である必要があります)
+- `api_public_key_env` - Turnkey API 公開鍵を格納する環境変数
+- `api_private_key_env` - Turnkey API 秘密鍵を格納する環境変数
+- `organization_id_env` - Turnkey 組織 ID を格納する環境変数
+- `private_key_id_env` - Turnkey 秘密鍵 ID を格納する環境変数
+- `public_key_env` - Turnkey 公開鍵を格納する環境変数
+
+```toml
+[[signers]]
+name = "my_turnkey_signer"
+type = "turnkey"
+api_public_key_env = "TURNKEY_API_PUBLIC_KEY"
+api_private_key_env = "TURNKEY_API_PRIVATE_KEY"
+organization_id_env = "TURNKEY_ORG_ID"
+private_key_id_env = "TURNKEY_PRIVATE_KEY_ID"
+public_key_env = "TURNKEY_PUBLIC_KEY"
+```
+
+## Privy 署名者
+
+[Privy](https://www.privy.io/) は、Web3 アプリケーション向けに、安全な鍵管理を備えた組み込みウォレットのインフラを提供します。
+
+### 前提条件
+
+Privy 署名者を使用するには、**Privy アカウント**が必要です。[privy.io](https://www.privy.io/) でサインアップしてください。
+
+### セットアップ
+
+Privy 署名者を使用するには、3 つのキーが必要です。
+
+- Privy アプリ ID
+- Privy アプリシークレット
+- Privy ウォレット ID
+
+Privy からこれらを取得しましょう。
+
+#### 1. Privy アプリ ID
+
+ダッシュボードから、Kora に使用するアプリケーションを選択します(まだない場合は「+ New app」をクリックします)。
+
+「Retrieve API Keys」を選択し、「+ New Secret」をクリックします。
+
+<Frame caption="Privy ウォレット">
+  ![Privy ウォレット](/docs-assets/assets/docs/tools/kora/signers/privy-app.jpg)
+</Frame>
+
+「App ID」と「App Secret」をコピーし、環境変数に保存します。
+
+```bash
+PRIVY_APP_ID="your_privy_app_id"
+PRIVY_APP_SECRET="your_privy_app_secret"
+```
+
+#### 2. Privy ウォレット
+
+次に、Kora 用の新しいウォレットを作成します。ダッシュボードのサイドバーで「Wallet Infrastructure」の下にある「Wallets」をクリックし、「New Wallet」を選択します。
+
+ブロックチェーンとして「Solana」を選択し、「Save」をクリックします。
+
+ウォレットをクリックして詳細を表示します。
+
+<Frame caption="Privy ウォレット">
+  ![Privy ウォレット](/docs-assets/assets/docs/tools/kora/signers/privy-wallet.jpg)
+</Frame>
+
+「Wallet ID」をコピーし、環境変数に保存します。
+
+```bash
+PRIVY_WALLET_ID="your_privy_wallet_id"
+```
+
+トランザクション手数料を支払うため、ウォレットに SOL を入金する必要があります。
+
+### 環境変数の設定
+
+これで、次の環境変数が揃っているはずです。
+
+```bash
+# .env file
+PRIVY_APP_ID="your_privy_app_id"
+PRIVY_APP_SECRET="your_privy_app_secret"
+PRIVY_WALLET_ID="your_wallet_id"
+```
+
+完全な `.env.example` ファイルについては、[Kora リポジトリ](https://github.com/solana-foundation/kora)をご覧ください。
+
+Privy に関するサポートについては、[Privy のドキュメント](https://docs.privy.io/wallets/overview)をご覧ください。
+
+### Signer.toml の設定
+
+必須の変数:
+
+- `name` - 署名者の名前
+- `type` - 署名者のタイプ(`privy` である必要があります)
+- `app_id_env` - Privy アプリ ID を格納する環境変数
+- `app_secret_env` - Privy アプリシークレットを格納する環境変数
+- `wallet_id_env` - Privy ウォレット ID を格納する環境変数
+
+```toml
+[[signers]]
+name = "my_privy_signer"
+type = "privy"
+app_id_env = "PRIVY_APP_ID"
+app_secret_env = "PRIVY_APP_SECRET"
+wallet_id_env = "PRIVY_WALLET_ID"
+```
+
+## Vault 署名者
+
+[HashiCorp Vault](https://developer.hashicorp.com/vault) は、署名鍵を [Transit シークレットエンジン](https://developer.hashicorp.com/vault/docs/secrets/transit)に保持できます。Kora は各トランザクションを Vault の `transit/sign/<key name>` エンドポイントに送信し、秘密鍵を直接参照することはありません。
+
+### 前提条件
+
+- `transit/` で Transit シークレットエンジンが有効化された Vault サーバー
+- Transit キーで署名できる Vault トークン
+
+### セットアップ
+
+Kora 用の `ed25519` Transit キーを作成し、その公開鍵を読み取ります。
+
+```bash
+vault secrets enable transit
+vault write -f transit/keys/kora-signer type=ed25519
+
+# The public key is under data.keys."1".public_key, base64-encoded
+vault read -format=json transit/keys/kora-signer
+```
+
+Kora にはキーの Solana アドレスが必要です。これは base58 形式の同じ公開鍵です。`@solana/kit` がインストールされているプロジェクトで変換します。
+
+```bash
+node -e 'import("@solana/kit").then(({ getBase58Decoder }) => console.log(getBase58Decoder().decode(Buffer.from(process.argv[1], "base64"))))' <base64-public-key>
+```
+
+トランザクション手数料を支払うため、そのアドレスに SOL を入金する必要があります。
+
+### 環境変数の設定
+
+```bash
+# .env file
+VAULT_ADDR="https://vault.example.com:8200"
+VAULT_TOKEN="your_vault_token"
+VAULT_KEY_NAME="kora-signer"         # Transit key name
+VAULT_PUBKEY="your_solana_address"   # base58 public key of the Transit key
+```
+
+### Signer.toml の設定
+
+必須の変数:
+
+- `name` - 署名者の名前
+- `type` - 署名者のタイプ(`vault` である必要があります)
+- `vault_addr_env` - Vault アドレスを格納する環境変数
+- `vault_token_env` - Vault トークンを格納する環境変数
+- `key_name_env` - Transit キー名を格納する環境変数
+- `pubkey_env` - 署名者の base58 形式の公開鍵を格納する環境変数
+
+```toml
+[[signers]]
+name = "my_vault_signer"
+type = "vault"
+vault_addr_env = "VAULT_ADDR"
+vault_token_env = "VAULT_TOKEN"
+key_name_env = "VAULT_KEY_NAME"
+pubkey_env = "VAULT_PUBKEY"
+```
+
+リポジトリの `v2.0.5` にある `signers.example.toml` は Vault に `addr_env` と `token_env` を使用していますが、Kora 2.0.5 ではこれらの名前は拒否されます。上記のとおり `vault_addr_env` と `vault_token_env` を使用してください。
+
+## 署名者なし
+
+署名者が設定されていない場合、Kora はエラーを返します。署名者なしで Kora を実行したい場合は、`--no-load-signer` フラグを付けて実行します。
+
+```bash
+kora --config path/to/kora.toml rpc start --no-load-signer
+```
+
+この場合、ノードは署名者を必要としないリクエストのみを処理できるようになる点にご注意ください。署名者を必要とするメソッド(例: `getConfig`)は `Signer pool not initialized` を返します。
+
+## トラブルシューティング
+
+### クイックリファレンス
+
+| エラーメッセージ                                                     | 署名者タイプ  | 対処方法                                                 |
+| ----------------------------------------------------------------- | ------------ | --------------------------------------------------------- |
+| "At least one signer must be configured"                          | すべて          | 署名者ファイルが `signers = []` になっています。署名者を 1 つ以上追加してください |
+| "Failed to read config file"                                      | すべて          | ファイルパスと内容を確認してください                              |
+| "Failed to parse signers config TOML"                             | すべて          | ファイル形式と署名者の内容を確認してください                     |
+| "Duplicate signer name"                                           | すべて          | 設定内の各署名者に一意の名前が付けられていることを確認してください |
+| "Invalid base58 string"                                           | 秘密鍵  | キーの形式を確認し、余分なスペースがないようにしてください                         |
+| "Invalid private key length"                                      | 秘密鍵  | 完全な 64 バイトの Solana キーを使用してください                           |
+| "Environment variable 'KORA_PRIVATE_KEY' required for signer 'main' is not set"(名前は異なります) | 秘密鍵、Turnkey、Privy、Vault | 署名者の `*_env` フィールドで指定された名前の環境変数を設定してください |
+| "Failed to create Vault client"                                   | Vault        | Vault の認証情報を確認してください                                  |
+| "Failed to sign with \[service\]"                                 | すべて          | サービスのステータス、認証情報、レート制限を確認してください          |
+| "Signer pool not initialized"                                     | マルチ署名者 | `signers.toml` のパスと形式を確認してください                      |
+| "Cannot create empty signer pool"                                 | マルチ署名者 | 設定に署名者を 1 つ以上追加してください                         |
+| "Signer with pubkey ... not found"                                | マルチ署名者 | 署名者のヒントが設定済みの署名者と一致しているか確認してください              |
+| "Signers configuration is required unless using --no-load-signer" | すべて          | 署名者の設定ファイルを追加してください                          |
+
+### デバッグ全般のヒント
+
+#### 詳細ログの有効化
+
+問題を診断するために、詳細なログを追加します。
+
+```bash
+RUST_LOG=debug kora --config kora.toml rpc start --signers-config signers.toml
+```
+
+## セキュリティとベストプラクティス
+
+### セキュリティ全般
+
+- Kora には専用の keypair を使用してください(個人用ウォレットを使い回さないでください)
+- 手数料として使ってもよい分の SOL のみを入金してください
+- 自動監視と補充により、運用上の残高は最小限に保ってください
+- 異常なアクティビティに対する監視とアラートを実装してください
+- すべての秘密鍵と API キーは、環境変数またはシークレット管理システム(Railway secrets、AWS Secrets Manager など)に保存してください
+
+## 署名者の指定(クライアント側)
+
+クライアントは、関連する一連の操作で一貫性を保つために、使用したい署名者を指定できます。
+
+```typescript
+// Fetch the signer and payment address by calling getPayerSigner
+const { signer_address, payment_address } = await client.getPayerSigner();
+console.log(signer_address, payment_address);
+
+// Estimate with specific signer
+const estimate = await client.estimateTransactionFee({
+  transaction: tx,
+  fee_token: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
+  signer_key: signer_address, // Public key of preferred signer (one of the signers in the signer pool)
+});
+
+// Sign with same signer
+const signed = await client.signTransaction({
+  transaction: tx,
+  signer_key: signer_address, // Same signer for consistency
+});
+```
+
+署名者キーを指定しない場合、設定された戦略によって署名者が選択されます。同じトランザクションに関連する呼び出しでは、キーを一貫させる必要がある点に注意してください(例: 特定の署名者キーを指定してトランザクションを生成した場合、関連するすべての呼び出しで同じ署名者キーを使用する必要があります)。

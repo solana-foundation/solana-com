@@ -1,0 +1,1046 @@
+---
+title: "نقل عقود CosmWasm"
+sidebarTitle: "عقود CosmWasm"
+description: "مرجع للمطورين لإعادة كتابة عقود CosmWasm الذكية كبرامج سولانا باستخدام Anchor، ويغطي النماذج الذهنية وتعيين التخزين وCPI والاختبار والترقيات والأمان."
+type: guide
+---
+
+استخدم هذا الدليل عندما تنقل منطق العقود الذكية من CosmWasm إلى برنامج سولانا. وهو منظّم حول العمل الفعلي لإعادة الكتابة: تحوّلات النموذج الذهني، و[حسابات سولانا](/developers/docs/core/accounts) بوصفها كائنات الحالة التي يقرؤها برنامجك ويكتب فيها، و[أنماط CPI](/developers/docs/core/cpi) للاستدعاءات بين البرامج، والاختبار، و[ترقيات البرامج](/developers/docs/core/programs/program-deployment)، وقواعد الأمان الخاصة بسولانا.
+
+## نظرة عامة على التصميم [#philosophy-scaling]
+
+هذا الدليل موجّه لمطوري العقود الذكية بلغة Rust الذين يعرفون CosmWasm ويريدون اتخاذ قرارات سليمة في معمارية سولانا بدلًا من محاولة الحفاظ على أنماط لا تنتقل بسلاسة.
+
+أربعة مفاهيم في سولانا تشكّل عملية إعادة الكتابة بأكملها: [البرنامج](/developers/docs/core/programs) هو شيفرة قابلة للتنفيذ على السلسلة، و[الحساب](/developers/docs/core/accounts) هو كائن الحالة الذي يخزّنه وقت التشغيل ويحمّله، و[التعليمة](/developers/docs/core/instructions) هي طلب لتشغيل معالج واحد في برنامج، و[المعاملة](/developers/docs/core/transactions) هي حزمة موقّعة من التعليمات تنجح أو تفشل كوحدة واحدة.
+
+قبل أن تلمس الشيفرة، استوعب الرهانات الأساسية للسلسلتين:
+
+| البُعد | CosmWasm | سولانا / Anchor |
+| --- | --- | --- |
+| استراتيجية التوسع | منظومة أفقية من السلاسل المخصصة للتطبيقات ترتبط عبر IBC | سلسلة واحدة عالية الإنتاجية مع تنفيذ متوازٍ |
+| إيقاع الكتل المعتاد | ثوانٍ | slots أقل من ثانية، وهي نوافذ زمنية يجدولها القائد في سولانا |
+| آلة التنفيذ الافتراضية | شيفرة WASM البايتية | شيفرة sBPF البايتية، وهي صيغة البرامج القابلة للتنفيذ في سولانا |
+| عدم الحتمية | غير مسموح | غير مسموح |
+| نُسخ العقود | نُسخ كثيرة لكل شيفرة مرفوعة | برنامج واحد منشور؛ وحسابات حالة كثيرة |
+| نتيجة التوسع | عزل التطبيقات عبر السلاسل | تنفيذ متوازٍ عبر أقفال حسابات صريحة |
+
+أهم نتيجة عملية هي بيئة التشغيل المتوازية في سولانا: تُصرّح المعاملات مسبقًا بكل حساب ستلمسه. عندها يستطيع وقت التشغيل قفل هذه الحسابات فقط وتشغيل المعاملات التي لا تكتب في الحساب نفسه في الوقت نفسه. وهذا المتطلب يشكّل بقية نموذج البرمجة.
+
+## التحول الجوهري: نموذج الحسابات [#account-model]
+
+هذا هو المفهوم الأصعب استيعابًا، وهو الذي يفسّر تقريبًا كل اختلاف آخر.
+
+### النموذج الذهني في CosmWasm
+
+```bash Terminal
+Code Upload (code_id: 42)
+      |
+      |-- instantiate() -> Contract Address A  [owns its own key-value store]
+      |-- instantiate() -> Contract Address B  [owns its own key-value store]
+      '-- instantiate() -> Contract Address C  [owns its own key-value store]
+```
+
+كل نسخة من العقد قائمة بذاتها. يعيش المنطق والحالة معًا في العنوان نفسه، و`deps.storage` هو النطاق الخاص بالعقد.
+
+### النموذج الذهني في سولانا
+
+```bash Terminal
+Deployed Program (address: Program111...)
+      |
+      |-- Pool Account A   (PDA)
+      |-- Pool Account B   (PDA)
+      '-- User Account C   (PDA)
+```
+
+[برنامج سولانا](/developers/docs/core/programs) هو منطق عديم الحالة. تعيش الحالة في [حسابات](/developers/docs/core/accounts) منفصلة يملكها البرنامج. الملكية مهمة لأن البرنامج المالك وحده يستطيع تعديل بيانات الحساب، وعلى العميل أو البرنامج المستدعي تمرير كل حساب مطلوب إلى كل تعليمة بشكل صريح.
+
+### لماذا يهم هذا عمليًا
+
+- غالبًا ما يخزّن مصنع CosmWasm عناوين العقود الفرعية المنشورة. أما برنامج سولانا فعادةً يشتق العناوين بشكل حتمي بدلًا من تخزينها.
+- يملك عقد CosmWasm مخزن KV واحدًا معزولًا. أما برنامج سولانا فيشبه محرك قواعد بيانات يحدد المخططات والقواعد لصفوف كثيرة مخزّنة كحسابات منفصلة.
+- تُصرّح [المعاملات](/developers/docs/core/transactions) بكل الحسابات التي ستقرأها أو تكتب فيها. وهذا التصريح هو ما يتيح التوازي.
+
+### Program Derived Addresses
+
+تُعدّ [Program Derived Addresses (PDAs)](/developers/docs/core/pda) حجر الزاوية في إدارة الحالة في سولانا. وهي عناوين حسابات حتمية وخارج المنحنى، تُشتق من seeds مع معرّف البرنامج وbump seed. ويعني "خارج المنحنى" أنه لا يوجد مفتاح خاص لهذا العنوان، ولذلك لا يستطيع التوقيع عنه عبر وقت التشغيل إلا البرنامج الذي اشتقّه.
+
+ملاحظة قبل أول مقطع برمجي: توجد في سولانا عدة أطر لكتابة البرامج. تستخدم أمثلة Rust في هذا الدليل [Anchor](https://www.anchor-lang.com/docs)، وهو إطار يحوّل وحدات ماكرو تصريحية مثل `#[derive(Accounts)]` و`#[account(...)]` إلى شيفرة التحقق من الحسابات والتسلسل التي كنت ستكتبها يدويًا لولاه. Anchor هو الخيار الأكثر استخدامًا، لكنه ليس الوحيد: يمكنك أيضًا البناء باستخدام [Pinocchio](https://github.com/anza-xyz/pinocchio) الأقرب إلى المستوى المنخفض، أو دون أي إطار على الإطلاق؛ ويقارن [قسم سلسلة الأدوات](#project-structure) بين الخيارات.
+
+#### PDA في سولانا
+
+```rust
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    pub user: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"counter", user.key().as_ref()],
+        bump,
+    )]
+    pub counter: Account<'info, Counter>,
+}
+```
+
+#### البحث في map في Cosmos
+
+```rust
+pub const USER_COUNTERS: Map<&Addr, u64> = Map::new("user_counters");
+let count = USER_COUNTERS.load(deps.storage, &info.sender)?;
+```
+
+يتحول البحث في map في CosmWasm إلى [اشتقاق PDA](/developers/docs/core/pda/pda-derivation) مع فك تسلسل الحساب في سولانا. والمفتاح هو العنوان.
+
+#### الاشتقاق من جهة العميل
+
+الاشتقاق ليس حكرًا على البرنامج: يستطيع أي عميل حساب العنوان نفسه خارج السلسلة وجلب الحساب مباشرةً، فلا تحتاج الواجهات الأمامية والمفهرسات إلى سجل على السلسلة. وباستخدام [@solana/kit](https://github.com/anza-xyz/kit)، يكون المكافئ بلغة TypeScript للـ seeds أعلاه:
+
+```ts
+import { getAddressEncoder, getProgramDerivedAddress } from "@solana/kit";
+
+const [counterPda, bump] = await getProgramDerivedAddress({
+  programAddress: COUNTER_PROGRAM_ADDRESS,
+  seeds: ["counter", getAddressEncoder().encode(userAddress)],
+});
+```
+
+## بنية المشروع وسلسلة الأدوات [#project-structure]
+
+CosmWasm وسولانا كلتاهما منظومتان بلغة Rust، لكن مسار البناء ونموذج النشر وسير عمل الاختبار تختلف اختلافًا كبيرًا. تُترجم برامج سولانا إلى [sBPF](/developers/docs/core/programs/program-execution)، وهي صيغة الشيفرة البايتية التي ينفذها وقت تشغيل سولانا.
+
+### سلسلة أدوات CosmWasm
+
+```bash Terminal
+rustup target add wasm32-unknown-unknown
+cargo generate --git https://github.com/CosmWasm/cw-template
+cargo build --target wasm32-unknown-unknown --release
+```
+
+الحزم الأساسية: `cosmwasm-std` و`cw-storage-plus` و`cw-multi-test` و`thiserror`.
+
+### خيارات سلسلة أدوات سولانا
+
+يختار معظم فرق Rust في سولانا بين [Anchor](https://www.anchor-lang.com/docs) و[Pinocchio](https://github.com/anza-xyz/pinocchio). كلاهما يستهدف وقت تشغيل سولانا، لكنهما يحسّنان مقايضات مختلفة.
+
+#### سلسلة أدوات Anchor
+
+```bash Terminal
+sh -c "$(curl -sSfL https://release.solana.com/stable/install)"
+cargo install --git https://github.com/solana-foundation/anchor anchor-cli
+
+anchor init my_program
+cd my_program
+anchor build
+anchor test
+```
+
+Anchor هو الإطار الأعلى مستوى. فهو يضيف وحدات ماكرو للتحقق من الحسابات، وتوليد [IDL](/developers/docs/references/terminology#idl)، وروابط العميل، وسير عمل اختبار متكاملًا.
+
+IDL هو وصف مقروء آليًا لتعليمات البرنامج وحساباته وأنواعه. يستطيع العملاء استخدامه لبناء المعاملات بأمان، ما يجعل Anchor الخيار الافتراضي عندما تريد تكرارًا سريعًا وسهولة أكبر في الاستخدام ومنظومة أوسع من الأمثلة.
+
+الحزم الأساسية: `solana-program` و`anchor-lang` و`anchor-spl`، ومكتبات [SPL Token](/developers/docs/tokens) مثل `spl-token`.
+
+#### سلسلة أدوات Pinocchio
+
+```bash Terminal
+cargo add pinocchio
+cargo build-sbf
+```
+
+Pinocchio إطار منخفض المستوى بطبقة تجريد أرق بكثير. فهو يبقيك أقرب إلى بنية برامج سولانا الأصلية، وهو ما قد يفيد عندما تريد تحكمًا أدق في توجيه التعليمات والتعامل مع الحسابات وحجم الملف الثنائي أو سلوك [ميزانية الحوسبة](/developers/docs/core/fees/compute-budget).
+
+ميزانية الحوسبة هي حد سولانا لكل معاملة على عمل التنفيذ، وتُقاس بوحدات الحوسبة. استخدم Anchor عندما تريد دعم الإطار لقيود الحسابات وIDL وتوليد العملاء. واستخدم Pinocchio عندما تريد تجريدًا أخف وتكون مرتاحًا لتولّي مزيد من الشيفرة المتكررة وفحوصات الأمان بنفسك.
+
+قيود الحسابات هي فحوصات تصريحية تخبر Anchor بالحسابات التي يجب أن توقّع، أو تكون قابلة للكتابة، أو تطابق seeds، أو تستوفي قواعد الملكية.
+
+### مقارنة تخطيط المجلدات
+
+<CodeGroup>
+
+```bash CosmWasm
+src/
+  contract.rs
+  msg.rs
+  state.rs
+  error.rs
+tests/
+```
+
+```bash title="Anchor / Pinocchio"
+programs/my_program/src/
+  lib.rs
+  instructions/
+    initialize.rs
+    update_position.rs
+    settle.rs
+  state.rs
+  error.rs
+tests/
+  initialize.rs
+  settle.rs
+```
+
+</CodeGroup>
+
+## نقاط الدخول: الرسائل مقابل التعليمات [#entry-points]
+
+يوفّر CosmWasm نقاط دخول مستقلة لفئات مختلفة من العمل. أما سولانا الأصلية فتوفّر معالج [تعليمات](/developers/docs/core/instructions) واحدًا توجّه إليه الاستدعاءات بنفسك، ويعيد Anchor بناء تجريد متعدد المعالجات فوقه.
+
+لا توجد خطوة instantiate منفصلة في سولانا. التهيئة مجرد تعليمة أخرى، وعادةً ما تنشئ حسابات الحالة وتشتق عناوين PDA التي تستخدمها. أما الاستعلامات فهي [قراءات RPC خارج السلسلة](/developers/docs/rpc/http/getaccountinfo) وليست معالجات على السلسلة؛ إذ يجلب العملاء بيانات الحساب من عقدة RPC ويفكّون ترميزها محليًا. وتمنح [مرمّزات Kit](https://github.com/anza-xyz/kit#codecs) عملاء TypeScript مفكّكات ترميز قابلة للتركيب لتحويل بايتات الحساب الخام إلى بيانات منظّمة.
+
+#### مقارنة نقاط الدخول
+
+<CodeGroup>
+
+```rust CosmWasm
+#[entry_point]
+pub fn instantiate(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: InstantiateMsg,
+) -> Result<Response, ContractError> { ... }
+
+#[entry_point]
+pub fn execute(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> Result<Response, ContractError> { ... }
+
+#[entry_point]
+pub fn query(
+    deps: Deps,
+    env: Env,
+    msg: QueryMsg,
+) -> StdResult<Binary> { ... }
+```
+
+```rust Pinocchio
+use pinocchio::{entrypoint, AccountView, Address, ProgramResult};
+use solana_program_error::ProgramError;
+
+entrypoint!(process_instruction);
+
+fn process_instruction(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    instruction_data: &[u8],
+) -> ProgramResult {
+    match instruction_data.first() {
+        Some(0) => instructions::initialize::process(program_id, accounts, instruction_data),
+        Some(1) => instructions::increment::process(program_id, accounts, instruction_data),
+        Some(2) => instructions::reset::process(program_id, accounts, instruction_data),
+        _ => Err(ProgramError::InvalidInstructionData),
+    }
+}
+```
+
+</CodeGroup>
+
+يحل `match` على البايت الأول محل توجيه `ExecuteMsg` enum في CosmWasm: تبدأ instruction data بمميِّز يسند الحمولة إلى معالج. في Pinocchio تعرّفه وتقرؤه بنفسك: وهنا بايت واحد. أما Anchor فيجرّد الآلية نفسها: إذ يشتق مميِّزًا من 8 بايتات من اسم كل معالج ويوجّه بناءً عليه تلقائيًا، ولهذا لا يظهر توجيه في المقطع أدناه.
+
+```rust Anchor
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>, start_value: i64) -> Result<()> {
+        ctx.accounts.counter.count = start_value;
+        ctx.accounts.counter.authority = ctx.accounts.user.key();
+        ctx.accounts.counter.bump = ctx.bumps.counter;
+        Ok(())
+    }
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        ctx.accounts.counter.count = ctx.accounts.counter.count
+            .checked_add(1)
+            .ok_or(CounterError::Overflow)?;
+        Ok(())
+    }
+}
+```
+
+## إدارة الحالة: تخزين العقد مقابل PDAs [#state-management]
+
+كل `Item` أو `Map` استخدمته في CosmWasm يحتاج إلى نموذج حساب صريح في سولانا. وعمليًا، يتحول كل إدخال منطقي غالبًا إلى حساب مملوك للبرنامج: حساب يُضبط [حقل المالك](/developers/docs/core/accounts/account-structure) فيه على معرّف برنامجك، ما يتيح لبرنامجك الكتابة في بيانات ذلك الحساب.
+
+#### مقارنة إدارة الحالة
+
+<CodeGroup>
+
+```rust CosmWasm
+use cw_storage_plus::{Item, Map};
+
+pub const CONFIG: Item<Config> = Item::new("config");
+pub const BALANCES: Map<&Addr, Uint128> = Map::new("balances");
+pub const ALLOWANCES: Map<(&Addr, &Addr), Uint128> = Map::new("allowances");
+```
+
+```rust Anchor
+#[account]
+#[derive(InitSpace)]
+pub struct UserBalance {
+    pub owner: Pubkey,
+    pub amount: u64,
+    pub bump: u8,
+}
+
+#[derive(Accounts)]
+pub struct TransferTokens<'info> {
+    pub sender: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"balance", sender.key().as_ref()],
+        bump = sender_balance.bump,
+    )]
+    pub sender_balance: Account<'info, UserBalance>,
+}
+```
+
+```rust Pinocchio
+#[repr(C)]
+pub struct UserBalance {
+    pub owner: Address,
+    pub amount: u64,
+    pub bump: u8,
+}
+
+pub fn process_transfer(
+    program_id: &Address,
+    accounts: &[AccountView],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    let [sender, sender_balance, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let (expected_balance, _bump) =
+        Address::derive_program_address(&[b"balance", sender.address().as_ref()], program_id)
+            .ok_or(ProgramError::InvalidSeeds)?;
+
+    if sender_balance.address() != &expected_balance {
+        return Err(ProgramError::InvalidArgument);
+    }
+
+    let balance_data = sender_balance.try_borrow()?;
+    let sender_balance_state = UserBalance::try_from_bytes(&balance_data)?;
+
+    if sender_balance_state.owner != *sender.address() {
+        return Err(ProgramError::IllegalOwner);
+    }
+
+    Ok(())
+}
+```
+
+</CodeGroup>
+
+### Rent وتخصيص المساحة
+
+التخزين في سولانا غير مجرَّد. يجب أن تحمل الحسابات ما يكفي من [lamports](/developers/docs/references/terminology#lamport)، وهي أصغر وحدة من SOL، لتبقى [rent-exempt](/developers/docs/references/terminology#rent-exempt). ويعني الإعفاء من rent أن الحساب يملك الحد الأدنى من الرصيد اللازم للبقاء على السلسلة بحجم البيانات المخصص له، ويجب أن تخصص مسبقًا مساحة كافية للتخطيط الذي تنوي تخزينه. وعلى الرغم من الاسم، فإن rent وديعة قابلة للاسترداد وليست رسمًا: تبقى lamports محجوزة في الحساب لحفظ حالته وتعود كاملة عند إغلاقه.
+
+يطبع سطر الأوامر الوديعة لأي حجم بيانات: هنا 49 بايتًا، وهي المميِّز ذو 8 بايتات إضافةً إلى `UserBalance::INIT_SPACE`:
+
+```bash Terminal
+solana rent 49 -um
+# Rent-exempt minimum: 0.00123192 SOL
+```
+
+```rust
+#[account(
+    init,
+    payer = user,
+    space = 8 + UserBalance::INIT_SPACE,
+)]
+pub user_balance: Account<'info, UserBalance>
+```
+
+التخصيص نفسه في Pinocchio هو CPI صريح إلى System Program: اقرأ rent sysvar، واحسب الحد الأدنى للرصيد للمساحة المطلوبة، وأنشئ الحساب مع جعل برنامجك مالكًا له.
+
+```rust
+use pinocchio::sysvars::{rent::Rent, Sysvar};
+use pinocchio_system::instructions::CreateAccount;
+
+let lamports = Rent::get()?.try_minimum_balance(space)?;
+
+CreateAccount {
+    from: payer,
+    to: user_balance,
+    lamports,
+    space: space as u64,
+    owner: program_id,
+}
+.invoke()?;
+```
+
+في Anchor، تمثّل الـ 8 بايتات الأولى مميِّز الحساب، وهو معرّف نوع يكتبه Anchor قبل بيانات الحساب ليتمكن من رفض نوع الحساب الخاطئ. أما في Pinocchio أو الأطر الأخرى منخفضة المستوى فتعرّف التخطيط الثنائي وتتحقق منه بنفسك. وتتطلب الحقول متغيرة الطول مثل السلاسل النصية والمتجهات انضباطًا صريحًا في تحديد الحجم في الحالتين.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Metadata {
+    #[max_len(32)]
+    pub name: String,
+    #[max_len(200)]
+    pub uri: String,
+}
+```
+
+إذا كنت قد تضيف حقولًا لاحقًا، فإما أن تخصص مساحة احتياطية مسبقًا أو تخطط لمسار [`realloc`](/developers/docs/core/accounts/modification-rules) أو ترحيل: يوضح [مثال برنامج realloc](https://github.com/solana-developers/program-examples/tree/main/basics/realloc) تدفق تغيير الحجم.
+
+تغيّر إعادة التخصيص طول بيانات حساب موجود، لكن لها حدودًا في وقت التشغيل وقد تتطلب lamports إضافية لإبقاء الحساب rent-exempt. ولا تنمو حسابات سولانا الموجودة تلقائيًا بالطريقة التي يبدو بها التخزين المحلي للعقد في CosmWasm.
+
+## التواصل بين العقود: الرسائل الفرعية مقابل CPIs [#cross-program]
+
+يركّب CosmWasm العقود عبر رسائل غير متزامنة. أما سولانا فتركّب البرامج عبر [Cross Program Invocations (CPIs)](/developers/docs/core/cpi) المتزامنة. وCPI هو استدعاء برنامج في سولانا لتعليمة في برنامج آخر خلال المعاملة نفسها.
+
+#### مقارنة استدعاءات العقود
+
+<CodeGroup>
+
+```rust CosmWasm
+let exec = WasmMsg::Execute {
+    contract_addr: pool_contract.to_string(),
+    msg: to_json_binary(&PoolExecuteMsg::Swap { amount_in, min_amount_out })?,
+    funds: coins(amount_in.u128(), "uatom"),
+};
+
+let sub_msg = SubMsg::reply_on_success(exec, SWAP_REPLY_ID);
+Ok(Response::new().add_submessage(sub_msg))
+```
+
+```rust Solana
+let cpi_ctx = CpiContext::new(
+    ctx.accounts.pool_program.to_account_info(),
+    pool_program::cpi::accounts::Swap {
+        pool: ctx.accounts.pool.to_account_info(),
+        user_src: ctx.accounts.user_src.to_account_info(),
+        user_dst: ctx.accounts.user_dst.to_account_info(),
+        authority: ctx.accounts.user.to_account_info(),
+    },
+);
+
+pool_program::cpi::swap(cpi_ctx, amount_in, min_amount_out)?;
+```
+
+</CodeGroup>
+
+| البُعد | CosmWasm | سولانا |
+| --- | --- | --- |
+| التنفيذ | طابور رسائل غير متزامن | مكدّس استدعاءات متزامن |
+| القيم المُعادة | تُلاحَظ عبر `reply` | متاحة فورًا |
+| الحسابات معروفة مسبقًا | لا | نعم، عبر سلسلة الاستدعاءات بأكملها |
+| حد التداخل | تصميم مرن على مستوى التطبيق | [عمق CPI محدود](/developers/docs/core/cpi/cpi-cost-model) |
+
+النتيجة العملية: في سولانا، على المستدعي أن يجمع كل حساب ستحتاجه سلسلة CPI بأكملها وأن يضمّنها في المعاملة.
+
+تنتقل صلاحيات الحساب مثل حالة التوقيع وقابلية الكتابة من المستدعي إلى المستدعى، فلا يستطيع المستدعى استخدام حساب بصلاحيات لم تمنحها المعاملة الأصلية. والمكافأة هي سطح تنفيذ أكثر قابلية للتنبؤ.
+
+## التعامل مع الرموز: وحدة Bank / CW20 مقابل رموز SPL [#token-handling]
+
+يفصل CosmWasm بين تدفقات denom الأصلية وتدفقات CW20. أما سولانا فتوحّد الرموز القابلة للاستبدال حول [SPL Token program](/developers/docs/tokens)، حيث يعرّف mint account الرمز وتحتفظ token accounts بالأرصدة لمالك واحد وmint واحد.
+
+تنتقل SOL نفسها عبر [System Program](/developers/docs/core/programs/builtin-programs#the-system-program)، وهو البرنامج المدمج الذي ينشئ الحسابات ويحوّل SOL ويخصص البيانات ويسند الملكية.
+
+كل مقطع برمجي لسولانا أدناه هو [CPI](/developers/docs/core/cpi) من القسم السابق إلى System Program أو Token Program. والمصطلح الآخر الذي يجب معرفته هو [الجهة المخوّلة (authority)](/developers/docs/references/terminology#authority): الحساب أو PDA الذي يعترف به البرنامج على أنه مسموح له بتنفيذ إجراء مثل تحويل الرموز أو سكّها أو تغيير الإعدادات.
+
+تغطي الأمثلة أدناه حالات التحويل الثلاث الشائعة: تحويل SOL عبر System Program، وتحويل رموز SPL عبر Token Program، وتحويل الرموز من خزنة يتحكم فيها البرنامج بالتوقيع باستخدام seeds الخاصة بـ PDA.
+
+#### مقارنة التعامل مع الرموز
+
+<CodeGroup>
+
+```rust CosmWasm
+let payment = info.funds.iter()
+    .find(|c| c.denom == "uatom")
+    .ok_or(ContractError::NoFundsProvided {})?;
+
+let transfer_msg = Cw20ExecuteMsg::TransferFrom {
+    owner: info.sender.to_string(),
+    recipient: env.contract.address.to_string(),
+    amount,
+};
+```
+
+```rust title="Anchor SOL"
+system_program::transfer(
+    CpiContext::new(
+        ctx.accounts.system_program.to_account_info(),
+        system_program::Transfer {
+            from: ctx.accounts.sender.to_account_info(),
+            to: ctx.accounts.recipient.to_account_info(),
+        },
+    ),
+    lamport_amount,
+)?;
+```
+
+```rust title="Anchor SPL"
+token::transfer(
+    CpiContext::new(
+        ctx.accounts.token_program.to_account_info(),
+        Transfer {
+            from: ctx.accounts.sender_token_account.to_account_info(),
+            to: ctx.accounts.recipient_token_account.to_account_info(),
+            authority: ctx.accounts.sender.to_account_info(),
+        },
+    ),
+    amount,
+)?;
+```
+
+```rust title="Anchor Vault"
+token::transfer(
+    CpiContext::new_with_signer(
+        ctx.accounts.token_program.to_account_info(),
+        Transfer {
+            from: ctx.accounts.vault.to_account_info(),
+            to: ctx.accounts.user_token_account.to_account_info(),
+            authority: ctx.accounts.vault_authority.to_account_info(),
+        },
+        &[&[b"vault_authority", &[ctx.bumps.vault_authority]]],
+    ),
+    amount,
+)?;
+```
+
+```rust title="Native SOL"
+let transfer_ix = system_instruction::transfer(
+    sender.key(),
+    recipient.key(),
+    lamport_amount,
+);
+
+invoke(
+    &transfer_ix,
+    &[
+        sender.clone(),
+        recipient.clone(),
+        system_program.clone(),
+    ],
+)?;
+```
+
+```rust title="Native SPL"
+let transfer_ix = spl_token::instruction::transfer(
+    token_program.key(),
+    sender_token_account.key(),
+    recipient_token_account.key(),
+    sender.key(),
+    &[],
+    amount,
+)?;
+
+invoke(
+    &transfer_ix,
+    &[
+        sender_token_account.clone(),
+        recipient_token_account.clone(),
+        sender.clone(),
+        token_program.clone(),
+    ],
+)?;
+```
+
+```rust title="Native Vault"
+let signer_seeds: [&[u8]; 2] = [b"vault_authority", &[vault_bump]];
+let transfer_ix = spl_token::instruction::transfer(
+    token_program.key(),
+    vault.key(),
+    user_token_account.key(),
+    vault_authority.key(),
+    &[],
+    amount,
+)?;
+
+invoke_signed(
+    &transfer_ix,
+    &[
+        vault.clone(),
+        user_token_account.clone(),
+        vault_authority.clone(),
+        token_program.clone(),
+    ],
+    &[&signer_seeds],
+)?;
+```
+
+</CodeGroup>
+
+| الجانب | CosmWasm | سولانا |
+| --- | --- | --- |
+| استلام الرموز | `info.funds` أو خطّاف استلام CW20 | يُمرَّر token account للمستخدم أو [ATA](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account) بشكل صريح |
+| إرسال الرموز | `BankMsg::Send` أو تنفيذ CW20 | System Program CPI أو SPL Token CPI |
+| معيار الرمز | عقد CW20 لكل رمز | برنامج رموز مشترك مع mint accounts |
+| حجز البرنامج للرموز | رصيد العقد أو بدلات مُتتبَّعة | token accounts للخزنة يتحكم فيها PDA |
+
+[Associated Token Account (ATA)](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account) هو عنوان token account المعتاد لمحفظة وmint. ويُشتق بشكل حتمي، ما يتيح للعملاء إيجاد أو إنشاء token account المتوقع دون مطالبة المستخدمين بإدارة عناوين token accounts مباشرةً.
+
+هناك فرق يفاجئ مطوري Cosmos: يقوم bank send بإضافة الرصيد إلى أي عنوان ضمنيًا، لكن تحويل SPL يفشل ما لم يكن token account الخاص بالمستلم قد هُيّئ بالفعل. أنشئ ATA قبل التحويل؛ ويستطيع أي شخص دفع تكلفة إنشاء واحد لأي محفظة، كما أن الإنشاء المتكرر الآمن (تعليمة create-idempotent في برنامج ATA، أو قيد `init_if_needed` في Anchor) يجعل تضمينه في كل تدفق تحويل آمنًا.
+
+token account الخاص بالخزنة هو token account عادي تكون جهته المخوّلة PDA بدلًا من محفظة مستخدم. ويستطيع برنامجك نقل الرموز من تلك الخزنة فقط عندما يثبت seeds الخاصة بـ PDA لوقت التشغيل عبر [`invoke_signed`](/developers/docs/core/cpi#invoke-vs-invoke_signed) أو مساعدات seeds التوقيع في Anchor.
+
+## التسلسل: JSON / serde مقابل البيانات الثنائية [#serialization]
+
+رسائل CosmWasm تعتمد JSON أولًا وملائمة لسطر الأوامر. أما [instruction data](/developers/docs/core/instructions/instruction-structure) وبيانات الحسابات في سولانا فتعتمد الصيغة الثنائية أولًا: تستقبل البرامج مصفوفات بايتات وتفسّرها وفق التخطيط الخاص بالبرنامج.
+
+يضيف Anchor مميِّزًا من 8 بايتات في بداية كل تعليمة وكل نوع حساب ليتمكن من توجيه المعالجات والتحقق من التخطيطات تلقائيًا. فبالنسبة إلى التعليمات، يحدد المميِّز المعالج الذي يجب تشغيله؛ وبالنسبة إلى الحسابات، يحدد نوع الحساب الذي يجري فك ترميزه.
+
+من المزايا العملية مقارنةً بـ JSON أن الأعداد الصحيحة تبقى أعدادًا صحيحة. فلا تحتاج إلى اصطلاح `Uint128` المرمّز كنص، والذي وُجد لحماية الدقة في أدوات JSON.
+
+إذا كنت تكتب enums لتعليمات سولانا الأصلية دون طبقة IDL الخاصة بـ Anchor، فاختر مرمّزًا ثنائيًا حتميًا مثل `wincode` أو `borsh`، ثم وثّق تلك الصيغة ليتمكن العملاء من ترميز البايتات نفسها.
+
+المقايضة هي سهولة تصحيح الأخطاء: بايتات التعليمة ليست مقروءة للبشر بطبيعتها في طبقة سطر الأوامر، ولذلك يصبح العميل وIDL والاختبارات جزءًا من عقد الواجهة.
+
+#### مقارنة التسلسل
+
+<CodeGroup>
+
+```rust CosmWasm
+#[cw_serde]
+pub enum ExecuteMsg {
+    Transfer { recipient: String, amount: Uint128 },
+    Burn { amount: Uint128 },
+}
+```
+
+```rust Solana
+#[derive(SchemaWrite, SchemaRead)]
+pub enum CounterInstruction {
+    Initialize { start_value: i64 },
+    Increment,
+    Reset { value: i64 },
+}
+```
+
+</CodeGroup>
+
+#### فك التسلسل
+
+يعكس فك التسلسل هذا على جانبي حدّ RPC. داخل البرنامج، يتحقق `Account<'info, T>` في Anchor من المميِّز ويفك ترميز البايتات بـ borsh قبل تشغيل معالجك، ولذلك يكون فك التسلسل جزءًا من التحقق من الحساب. وفي Pinocchio أو الشيفرة الأصلية تفعل ذلك بنفسك، إما باستخدام `try_from_slice` في borsh أو بإعادة تفسير البايتات الخام وفق تخطيط `#[repr(C)]` كما يفعل مثال `try_from_bytes` في قسم الحالة.
+
+على جانب العميل، تعود بيانات الحساب من RPC كبايتات خام ويجب فك ترميزها وفق التخطيط نفسه. يفك عملاء Anchor الترميز عبر IDL (`program.account.userBalance.fetch(pda)`)؛ أما عملاء Kit فيركّبون التخطيط من [المرمّزات](https://github.com/anza-xyz/kit#codecs) نفسها المستخدمة في الترميز، ويستطيع [Codama](https://github.com/codama-idl/codama) توليد مفكّكات الترميز هذه من IDL الخاص بك.
+
+```ts
+import { getAddressCodec, getStructCodec, getU64Codec, getU8Codec } from "@solana/kit";
+
+const userBalanceCodec = getStructCodec([
+  ["owner", getAddressCodec()],
+  ["amount", getU64Codec()],
+  ["bump", getU8Codec()],
+]);
+
+// Skip Anchor's 8-byte account discriminator, then decode the layout.
+const state = userBalanceCodec.decode(accountData.slice(8));
+```
+
+## استدعاء برنامجك: العملاء المولَّدون [#client-generation]
+
+في Cosmos، يرسل العميل رسالة JSON عبر CosmJS وتوجّهها السلسلة إلى العقد. أما في سولانا، فيجمّع العميل المعاملة بأكملها: يختار التعليمة، ويرمّز بياناتها، ويسرد كل حساب تلمسه التعليمة. ولا أحد يكتب ذلك يدويًا لكل تعليمة؛ فالعملاء يُولَّدون من [IDL](/developers/docs/references/terminology#idl)، وتتولى الشيفرة المولَّدة مسك دفاتر الحسابات نيابةً عنك.
+
+#### مقارنة الاستدعاء
+
+```ts
+const client = await SigningCosmWasmClient.connectWithSigner(rpcUrl, signer);
+await client.execute(sender, contractAddress, { increment: {} }, "auto");
+```
+
+```ts
+const program = new Program(idl, provider);
+
+await program.methods
+  .increment()
+  .accounts({ user: wallet.publicKey })
+  .rpc();
+```
+
+يقرأ عميل Anchor أشكال التعليمات وقوائم الحسابات وبيانات seeds الخاصة بـ PDA من IDL، فيشتق PDA العداد ويملأ البرامج المعروفة بنفسه؛ وأنت تمرّر فقط ما لا يستطيع استنتاجه. وتبقى القاعدة السابقة التي تقول إن على المستدعي سرد كل حساب سارية على مستوى الشبكة؛ والعميل المولَّد هو من يتولى السرد.
+
+### عملاء مستقلون باستخدام Codama
+
+يولّد [Codama](/developers/docs/programs/codama/clients) عملاء بلا إطار من IDL نفسه: بُناة TypeScript متوافقة مع [@solana/kit](https://github.com/anza-xyz/kit) عبر `@codama/renderers-js`، وعملاء Rust عبر `@codama/renderers-rust`. ويتحقق كل باني تعليمات مولَّد من المدخلات، ويحل الحسابات الافتراضية والقابلة للاشتقاق، ويرمّز الوسائط، ويعيد تعليمة جاهزة للإرسال، مع مفكّكات ترميز الحسابات ومساعدات PDA؛ وبرامج Kit نفسها تُولَّد بهذه الطريقة.
+
+```bash Terminal
+npx codama init
+npx codama run js
+```
+
+يمكن لمشاريع Anchor دمج هذا في عملية البناء: شغّل `anchor codama generate -l js,rust -p clients target/idl/counter.json`، أو اضبط `[clients] auto = true` في Anchor.toml ليعيد كل `anchor build` توليد العملاء.
+
+## معالجة الأخطاء [#error-handling]
+
+تعتمد المنظومتان على أنواع أخطاء Rust، لكن سولانا تجعل تجنب panics أكثر أهمية لأن panic غالبًا ما ينتهي بفشل غير مفيد في وقت التشغيل. ففضّل قيم Anchor الصريحة `#[error_code]` أو متغيرات `ProgramError` الأصلية ليتمكن المستدعون والاختبارات من تحديد مسار الفشل.
+
+#### مقارنة معالجة الأخطاء
+
+```rust CosmWasm
+#[derive(Error, Debug, PartialEq)]
+pub enum ContractError {
+    #[error("Unauthorized")]
+    Unauthorized {},
+}
+```
+
+```rust Anchor
+#[error_code]
+pub enum CounterError {
+    #[msg("You are not authorized to perform this action")]
+    Unauthorized,
+    #[msg("Arithmetic overflow")]
+    Overflow,
+}
+```
+
+```rust Anchor
+require!(
+    ctx.accounts.counter.authority == ctx.accounts.user.key(),
+    CounterError::Unauthorized
+);
+```
+
+## معلومات الوقت والكتل [#time-block]
+
+يمنحك CosmWasm وقت الإجماع وارتفاع الكتلة في `env`. أما سولانا فتوفّر بيانات الوقت وslot عبر [sysvars](/developers/docs/references/terminology#sysvar)، وهي حسابات نظام للقراءة فقط تكشف حالة المجموعة للبرامج. وأشهرها هنا هو `Clock`.
+
+<CodeGroup>
+
+```rust CosmWasm
+let now_secs = env.block.time.seconds();
+let height = env.block.height;
+```
+
+```rust Solana
+let clock = Clock::get()?;
+
+require!(
+    clock.unix_timestamp >= unlock_time,
+    LockError::NotYetUnlockable
+);
+```
+
+</CodeGroup>
+
+استخدم [`clock.slot`](/developers/docs/references/terminology#slot) للترتيب والتسلسل. الـ slot هو وحدة الزمن المنطقية في سولانا لإنتاج الكتل المجدول عبر القائد. واستخدم `clock.unix_timestamp` لفحوصات الوقت التقريبية مثل نوافذ فتح القفل أو انتهاء الصلاحية. وتعامل مع الطابع الزمني على أنه كافٍ لتجربة المستخدم المعتمدة على الوقت، لا على أنه ساعة رتيبة مثالية.
+
+## الاختبار [#testing]
+
+في سولانا، يُعد تجميع المعاملات جزءًا من واجهة المنتج نفسها. لذلك تختبر الاختبارات الجيدة الحسابات، والموقّعين (signers)، واشتقاق PDA، وحسابات token account، وسلوك CPI، إضافةً إلى منطق الأعمال البحت. الموقّع (signer) هو حساب وقّع مفتاحه الخاص على المعاملة، وصفة الموقّع هي إحدى صلاحيات الحساب التي تتحقق منها بيئة التشغيل قبل التنفيذ.
+
+```rust CosmWasm
+let mut app = App::default();
+let code = ContractWrapper::new(execute, instantiate, query);
+let code_id = app.store_code(Box::new(code));
+```
+
+### LiteSVM
+
+```bash LiteSVM
+cargo add --dev litesvm
+cargo add --dev litesvm-utils
+cargo add --dev litesvm-token
+cargo add --dev anchor-litesvm
+```
+
+```rust LiteSVM
+let mut svm = LiteSVM::new();
+svm.add_program_from_file(PROGRAM_ID, "target/deploy/counter.so")?;
+```
+
+تُعد [LiteSVM](https://www.litesvm.com/) خيارًا افتراضيًا قويًا لاختبارات سولانا المعتمدة على Rust أولًا. فهي تُبقي التنفيذ داخل العملية نفسها، مما يجعلها سريعة في اختبار التعليمات على مستوى التعليمة الواحدة، وتدفقات PDA، وإعداد الحسابات، وتغطية مسارات الفشل.
+
+- `litesvm`: الآلة الافتراضية الأساسية داخل العملية.
+- `litesvm-utils`: أدوات مساعدة عامة للإعداد والتحقق من النتائج وأعمال الاختبار المتكررة.
+- `litesvm-token`: أدوات مساعدة لسيناريوهات mint والحسابات والتحويلات في رموز SPL.
+- `anchor-litesvm`: أدوات مساعدة مدركة لـ Anchor عندما يستخدم برنامجك وحساباتك أنواع Anchor وأنماطه.
+
+للاطلاع على مراجع عملية: يتضمن كل مشروع في [مستودع program-examples](https://github.com/solana-developers/program-examples) مجموعة اختبارات إلى جانب كل تنفيذ لكل إطار عمل، كما يوضح [دليل الاختبارات](https://github.com/LiteSVM/litesvm/tree/master/crates/litesvm/tests) في LiteSVM نفسها كيفية تشغيل بيئة الاختبار من البداية إلى النهاية.
+
+### Surfpool
+
+```bash Surfpool
+surfpool start
+```
+
+تكون [Surfpool](https://docs.surfpool.run/) مفيدة عندما تريد بيئة محلية شبيهة بـ validator مع تدفقات RPC، وفحصًا على غرار المصحّحات (debugger)، ووصولًا عند الطلب إلى حالة العنقود. توفر بيئة validator المحلية عنقود سولانا خاصًا لاختبارات التكامل دون الاعتماد على RPC الخاصة بـ devnet أو mainnet. راجع أيضًا [مستودع Surfpool على GitHub](https://github.com/solana-foundation/surfpool).
+
+انقل اختبارات عقدك القديم من حيث المفهوم، ثم أضف حالات خاصة بسولانا لانتحال الموقّع (signer spoofing)، واستبدال الحسابات، والقراءات القديمة بعد CPI، وإنشاء الحسابات الممولة بـ rent، وسلوك إغلاق الحسابات.
+
+يؤدي إغلاق الحساب إلى تحويل lamports خارجه ويترك الحساب غير صالح للاستخدام مع بنية الحالة القديمة، لذا اختبره في كل موضع يحرر فيه برنامجك أموال الضمان (escrow) أو يحذف الحالة.
+
+## النشر والترقيات [#deployment-upgrades]
+
+يفصل CosmWasm بين رفع الشيفرة والتهيئة (instantiation) ويدعم معالجات migrate صريحة. أما سولانا فتنشر [عنوان برنامج](/developers/docs/core/programs/program-deployment) واحدًا وترقّيه في مكانه تحت صلاحية ترقية (upgrade authority). صلاحية الترقية هي الموقّع المسموح له باستبدال الشيفرة البايتية للبرنامج؛ وإلغاؤها يجعل البرنامج غير قابل للتغيير.
+
+<CodeGroup>
+
+```bash CosmWasm
+# CosmWasm
+cargo build --target wasm32-unknown-unknown --release
+wasmd tx wasm store counter_opt.wasm --from wallet
+wasmd tx wasm instantiate CODE_ID '{"count":0}' --from wallet
+```
+
+```bash Anchor
+# Solana / Anchor programs
+anchor build
+anchor deploy
+
+solana program show PROGRAM_ID
+solana program set-upgrade-authority PROGRAM_ID --final
+```
+
+```bash Pinocchio
+# Solana / Pinocchio programs with the Solana CLI
+cargo build-sbf
+solana program deploy ./target/deploy/my_program.so
+
+solana program show PROGRAM_ID
+solana program deploy --program-id PROGRAM_ID ./target/deploy/my_program.so
+solana program set-upgrade-authority PROGRAM_ID --final
+```
+
+</CodeGroup>
+
+### التكاليف والعناوين وتجارب النشر المجانية على devnet
+
+يؤدي النشر إلى حجز وديعة rent بحجم يتناسب مع الملف التنفيذي للبرنامج: عادةً بضعة SOL، وهي أكبر تكلفة للإطلاق بفارق كبير. تحقق منها مسبقًا، ولاحظ أن إغلاق البرنامج باستخدام `solana program close` يعيد الوديعة:
+
+```bash Terminal
+solana rent $(wc -c < ./target/deploy/my_program.so)
+```
+
+يكون معرّف البرنامج (Program ID) مجرد keypair عادي إلى أن تنشر عليه، لذا غالبًا ما تولّد الفرق أولًا عنوانًا مميزًا (vanity address) سهل التعرف عليه وتنشر عليه:
+
+```bash Terminal
+solana-keygen grind --starts-with CNTR:1
+solana program deploy ./target/deploy/my_program.so --program-id CNTR_KEYPAIR.json
+```
+
+في تجارب النشر على devnet، تُلغي [kora-deploy](https://github.com/solana-foundation/kora/tree/main/crates/kora-deploy) الحاجة إلى SOL تمامًا: يموّل Kora paymaster مستضاف الـ rent والرسوم، ويُسجَّل محفظتك بوصفها المفتاح الوحيد المسموح له بترقية البرنامج، وتُسترد البرامج الخاملة لأكثر من سبعة أيام تلقائيًا.
+
+```bash Terminal
+cargo install kora-deploy
+kora-deploy --program-so ./target/deploy/my_program.so
+```
+
+| الجانب | CosmWasm | سولانا |
+| --- | --- | --- |
+| الرفع مقابل التهيئة | خطوتان منفصلتان | برنامج واحد منشور، وحسابات حالة متعددة |
+| آلية الترقية | نقطة الدخول `migrate` | استبدال الشيفرة البايتية للبرنامج في مكانه |
+| صلاحية الترقية | عنوان المسؤول (admin) في النسخة | مفتاح صلاحية ترقية البرنامج |
+| عدم القابلية للتغيير | إلغاء تعيين المسؤول (admin) | إنهاء صلاحية الترقية نهائيًا |
+
+ترحيل الحالة في سولانا مسؤوليتك. إذا كانت الحسابات القديمة تحتاج إلى بنية جديدة، فإما أن تحجز مساحة مسبقًا للتوافق مع المستقبل، أو تضيف تعليمة ترحيل محمية تُنفَّذ مرة واحدة. تعليمة الترحيل ليست سوى تعليمة برنامج أخرى، لكن يجب أن تخضع لتفويض صارم، وأن تُحمى عادةً بحقل إصدار الحالة.
+
+## مثال كامل جنبًا إلى جنب: عقد العدّاد (Counter) [#counter-example]
+
+يُعد عقد العدّاد seed مفيدًا للترحيل لأنه يجبرك على نمذجة بنية الحالة والصلاحية والتهيئة والقراءات خارج السلسلة دون تعقيد كبير. تعني الصلاحية (Authority) الحساب أو PDA الذي يعتبره برنامجك مخوّلًا بتنفيذ إجراء ما، وغالبًا ما تُفرض عبر التحقق من الموقّع، أو التحقق من seed الخاص بـ PDA، أو مقارنة المفتاح العام المخزَّن.
+
+```rust CosmWasm
+pub const COUNTS: Map<&Addr, i32> = Map::new("counts");
+
+#[entry_point]
+pub fn execute(
+    deps: DepsMut,
+    _env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> Result<Response, ContractError> {
+    match msg {
+        ExecuteMsg::Increment {} => {
+            let count = COUNTS
+                .may_load(deps.storage, &info.sender)?
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(ContractError::Overflow {})?;
+            COUNTS.save(deps.storage, &info.sender, &count)?;
+            Ok(Response::new())
+        }
+        ExecuteMsg::Reset { count } => {
+            COUNTS.save(deps.storage, &info.sender, &count)?;
+            Ok(Response::new())
+        }
+    }
+}
+```
+
+يستخدم مثال Anchor أدناه `init_if_needed`، الذي ينشئ حساب PDA إذا لم يكن موجودًا، وإلا يحمّل الحساب الموجود. هذا مريح في مثال صغير، لكن شيفرة الإنتاج يجب أن تتحقق من صلاحية الحساب الموجود وseeds الخاصة به وإصدار حالته قبل الوثوق به.
+
+```rust Anchor
+#[account]
+#[derive(InitSpace)]
+pub struct Counter {
+    pub count: i64,
+    pub authority: Pubkey,
+    pub bump: u8,
+}
+
+#[derive(Accounts)]
+pub struct ModifyCounter<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    #[account(
+        init_if_needed,
+        payer = user,
+        space = 8 + Counter::INIT_SPACE,
+        seeds = [b"counter", user.key().as_ref()],
+        bump,
+    )]
+    pub counter: Account<'info, Counter>,
+
+    pub system_program: Program<'info, System>,
+}
+```
+
+```rust Anchor
+pub fn increment(ctx: Context<ModifyCounter>) -> Result<()> {
+    let counter = &mut ctx.accounts.counter;
+    if counter.authority == Pubkey::default() {
+        counter.authority = ctx.accounts.user.key();
+        counter.bump = ctx.bumps.counter;
+    }
+    counter.count = counter.count
+        .checked_add(1)
+        .ok_or(CounterError::Overflow)?;
+    Ok(())
+}
+```
+
+```rust Pinocchio
+#[repr(C)]
+pub struct Counter {
+    pub count: i64,
+    pub authority: Address,
+    pub bump: u8,
+}
+
+pub fn process_increment(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    let [user, counter, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let (expected_counter, bump) =
+        Address::derive_program_address(&[b"counter", user.address().as_ref()], program_id)
+            .ok_or(ProgramError::InvalidSeeds)?;
+
+    if counter.address() != &expected_counter {
+        return Err(ProgramError::InvalidArgument);
+    }
+
+    let mut counter_data = counter.try_borrow_mut()?;
+    let counter_state = Counter::try_from_bytes_mut(&mut counter_data)?;
+
+    if counter_state.authority == Address::default() {
+        counter_state.authority = *user.address();
+        counter_state.bump = bump;
+    }
+
+    counter_state.count = counter_state
+        .count
+        .checked_add(1)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+
+    Ok(())
+}
+```
+
+الترجمة المهمة هنا ليست العمليات الحسابية، بل أن عنصر الخريطة لكل مستخدم في CosmWasm يصبح حساب PDA لكل مستخدم في سولانا، وأن القراءة تتم عبر اشتقاق ذلك الـ PDA خارج السلسلة ثم جلب الحساب.
+
+## نقل DEX: دروس من الواقع العملي [#dex-lessons]
+
+تكشف عمليات نقل DEX أكبر الفروق المعمارية بسرعة، لأنها تتعامل مع المصانع (factories) والمجمّعات (pools) والخزائن (vaults) ورموز LP وحالة التسعير ورسوم بيانية متعددة القفزات للحسابات.
+
+في برامج سولانا، تكون الخزنة (vault) عادةً token account يتحكم فيه PDA ويحتفظ بأصول مجمّع أو ضمان (escrow). والرسم البياني متعدد القفزات للحسابات هو القائمة الكاملة بالحسابات المطلوبة لكل مرحلة تبديل في معاملة واحدة.
+
+| النمط | CosmWasm | سولانا |
+| --- | --- | --- |
+| المصنع (Factory) | يخزّن عناوين العقود الفرعية | يشتق PDA للمجمّعات من mint seeds |
+| إنشاء المجمّع | تهيئة عقد واحد لكل مجمّع | إنشاء حساب مجمّع واحد إضافةً إلى حسابات الخزائن |
+| رمز LP | تهيئة عقد CW20 | إنشاء SPL mint، يتحكم فيه PDA غالبًا |
+| اكتشاف المجمّعات | قراءة حالة المصنع | تصفية حسابات البرنامج خارج السلسلة |
+
+يتحول تعقيد جانب العميل بشكل ملحوظ. ففي سولانا، يجب على العميل اشتقاق PDA وإنشاء ATA عند الحاجة وتجميع جميع الحسابات للمعاملة بأكملها. وفي تدفقات الاكتشاف، يستخدم العملاء غالبًا [`getProgramAccounts`](/developers/docs/rpc/http/getprogramaccounts) أو مفهرسًا (indexer) للعثور على الحسابات المملوكة لبرنامج ما. والمقابل هو الوضوح الصريح والتنفيذ الملائم للتوازي.
+
+لهذا السبب لا يقتصر نقل المصنع على إعادة كتابة العقد، بل يشمل أيضًا إعادة كتابة العميل وإعادة كتابة آلية اكتشاف الحالة.
+
+## الأخطاء الشائعة والفخاخ الذهنية [#pitfalls]
+
+1. لا تنسَ تضمين كل حساب مطلوب في المعاملة. إذا لم يُمرَّر الحساب، فلا يستطيع البرنامج التعامل معه.
+2. لا تحاول نشر برنامج جديد لكل مستخدم أو لكل مجمّع. فبرنامج واحد يخدم عادةً حسابات كثيرة.
+3. تعامل مع `init_if_needed` كأداة حادة تتطلب الحذر. يهيّئ قيد Anchor هذا الحساب فقط عند غيابه، لذا اقرنه بتحقق واضح من الصلاحية وseed وإصدار الحالة حتى لا يعيد استخدام حساب في حالة غير صالحة بصمت.
+4. خزّن bump seeds التي ستحتاجها لاحقًا للتوقيع بواسطة PDA بدلًا من إعادة حسابها في كل مكان.
+5. ضمّن دائمًا المميّز (discriminator) الخاص بـ Anchor البالغ 8 بايت في حسابات المساحة.
+6. لا تستخدم حسابات الفاصلة العائمة. استخدم الأعداد الصحيحة والوحدات المقيّسة مثل النقاط الأساسية (basis points).
+7. حوّل فحوص الصلاحيات إلى قيود على الحسابات، وليس فقط إلى شيفرة داخل المعالج.
+8. تذكّر أن [تداخل CPI محدود](/developers/docs/core/cpi/cpi-cost-model). وقد تحتاج الرسوم البيانية العميقة جدًا للاستدعاءات إلى تسطيح أو تقسيم عبر عدة معاملات.
+9. حجم الحساب ثابت ما لم [تعِد تخصيصه](/developers/docs/core/accounts/modification-rules) صراحةً.
+10. استخدم `clock.slot` للترتيب التسلسلي، و`clock.unix_timestamp` للمنطق التقريبي المعتمد على الوقت الفعلي.
+
+## قائمة التحقق للترحيل [#migration-checklist]
+
+استخدم قائمة التحقق هذه عند نقل عقد CosmWasm إلى سولانا باستخدام Anchor.
+
+### البنية المعمارية
+
+- حدّد كل `Item` و`Map` وقرّر أي PDA أو نوع حساب سيحل محله.
+- استبدل `instantiate` بتعليمة تهيئة واحدة أو أكثر.
+- أزل افتراضات الاستعلام داخل السلسلة. تتم القراءات عبر [RPC](/developers/docs/rpc).
+- اربط كل صيغة من `ExecuteMsg` بمعالج تعليمة وبرسم بياني للحسابات.
+
+### الحالة
+
+- عرّف هياكل `#[account]` بأحجام صريحة.
+- أضف حقول bump حيث يحتاجها التوقيع بواسطة PDA أو التحقق منه.
+- خصّص ميزانية لـ rent وللبيانات متغيرة الطول.
+- خطّط لإعادة التخصيص أو لمساحة احتياطية متوافقة مع المستقبل إذا كانت البنى قد تتطور.
+
+### الرموز
+
+- استبدل عمليات الإرسال عبر bank بتحويلات System Program حين يكون الأصل هو SOL.
+- استبدل تدفقات CW20 باستدعاءات CPI إلى [SPL Token](/developers/docs/tokens) ونمذجة token account.
+- أضف إنشاء [ATA](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account) للحائزين الذين يحتاجون إلى token account.
+- استبدل عقود رموز LP بحسابات SPL mint مع سياسة لصلاحية mint.
+- بالنسبة إلى الأصول على نمط CW721، اختر ما إذا كانت نسخة سولانا ستستخدم [بيانات Metaplex الوصفية](/developers/docs/tokens/metaplex) أو [Metaplex Core](https://www.metaplex.com/docs/smart-contracts/core) أو معيار NFT آخر قبل أن تعتمد بنى الحسابات نهائيًا.
+
+### الأمان والاختبار والنشر
+
+- انقل فحوص `info.sender` إلى قيود الموقّع والحسابات حيثما أمكن.
+- اختبر اشتقاق PDA ومقاومة استبدال الحسابات والقراءات القديمة بعد CPI ومسارات تهيئة الحسابات.
+- حدّد استراتيجية لترحيل الحالة قبل أول ترقية في بيئة الإنتاج.
+- قرّر ما إذا كانت صلاحية الترقية ستبقى فعّالة، أو تنتقل إلى multisig، أو تُنهى نهائيًا.
+- راجع [دليل الجاهزية للإنتاج](/developers/docs/tools/transaction-landing#rpc-infrastructure) قبل الإطلاق: RPC احتياطية، ورسوم الأولوية وميزانيات الحوسبة لضمان إدراج المعاملات، واستراتيجية إعادة المحاولة والتأكيد، وإدارة المفاتيح، والمراقبة.
+
+## جدول مرجعي سريع [#quick-reference]
+
+استخدم هذا الجدول خريطة ترجمة سريعة عند نقل عناصر CosmWasm المألوفة إلى أنماط الحسابات والتعليمات الأصلية في سولانا. وتشرح الأقسام المرتبطة أعلاه مصطلحات سولانا المستخدمة في هذا الجدول.
+
+| CosmWasm | Anchor / سولانا |
+| --- | --- |
+| `Item<T>` | حساب PDA مفرد (Singleton) |
+| `Map<K, V>` | PDA لكل مفتاح مع seeds حتمية |
+| `IndexedMap` | حسابات PDA مع تصفية خارج السلسلة أو حسابات فهرس ثانوية |
+| `SnapshotMap` | حسابات ذات إصدارات أو نموذج سجل تاريخي مخصص |
+| `instantiate` | تعليمة initialize مع init أو init_if_needed |
+| `execute` | معالجات التعليمات في #[program] |
+| `query` | قراءة الحسابات عبر RPC وفك الترميز في جانب العميل |
+| `migrate` | ترقية البرنامج مع تعليمة ترحيل صريحة |
+| `reply` | غير ضروري عادةً لأن CPI متزامن |
+| `BankMsg::Send` | CPI لتحويل System Program أو CPI لرمز SPL |
+| `WasmMsg::Execute` | Anchor CPI أو invoke الخام |
+| `ContractError` | تعداد Anchor #[error_code] أو ProgramError |
+| `env.block.time` | Clock::get()?.unix_timestamp |
+| `env.block.height` | Clock::get()?.slot |
+| `info.sender` | الموقّع مع قيود الحسابات |
+| `CW20` | SPL mint مع token accounts أو ATA |
+| `CW721` | SPL mint مع بيانات Metaplex الوصفية أو Core |
+| `cw-multi-test` | anchor test، وvalidator محلي، وLiteSVM |
+| `Contract instance` | برنامج مع حساب مملوك واحد أو أكثر |
+| `Contract admin` | صلاحية مخزّنة مع سياسة صلاحية الترقية |

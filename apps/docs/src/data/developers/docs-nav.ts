@@ -22,6 +22,7 @@ export type DocsTabIcon =
   | "credit-card"
   | "layers"
   | "chart-line"
+  | "arrow-left-right"
   | "box"
   | "wrench"
   | "book"

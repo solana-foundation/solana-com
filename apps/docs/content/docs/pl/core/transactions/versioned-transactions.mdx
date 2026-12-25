@@ -1,0 +1,313 @@
+---
+title: Transakcje wersjonowane
+sidebarTitle: "Transakcje wersjonowane"
+description:
+  Formaty transakcji legacy, v0 i v1 w Solanie, w tym tablice wyszukiwania adresów (ALT), wykrywanie wersji, konfiguracja transakcji v1 oraz limity zasobów.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/accounts/account-types
+---
+
+import VersionedTransactionAlt from "/snippets/examples/cookbook/transactions/versioned-transaction-alt/versioned-transaction-alt.mdx";
+import V1TransactionsBuild from "/snippets/examples/cookbook/transactions/v1-transactions/build.mdx";
+import V1TransactionsEstimate from "/snippets/examples/cookbook/transactions/v1-transactions/estimate.mdx";
+import V1TransactionsRead from "/snippets/examples/cookbook/transactions/v1-transactions/read.mdx";
+
+<Info>
+  **Podsumowanie**
+
+  Solana obsługuje trzy formaty transakcji: legacy, v0 i v1. **v0** dodaje tablice
+  wyszukiwania adresów (Address Lookup Tables, ALT), które umożliwiają odwoływanie się do kont
+  za pomocą 1-bajtowych indeksów. **v1** zwiększa limit rozmiaru do 4096 bajtów,
+  przenosi limity zasobów do samej wiadomości i usuwa ALT.
+</Info>
+
+Solana obsługuje trzy formaty transakcji: **legacy**, **v0** i **v1**. Każdy
+z nich został opisany poniżej według tych samych trzech elementów: jak układa bajty
+w sieci, jak odwołuje się do kont i skąd pochodzą jego limity zasobów.
+
+<Warning>
+  **Status aktywacji v1**
+
+  [Format v1](https://solana.com/upgrades/larger-transaction-sizes) jest
+  aktywny w mainnet, devnet i testnet. Odczyt transakcji jest zmianą łamiącą
+  kompatybilność: klienci, którzy nie wyrażą zgody, kończą się błędem na transakcjach v1. Istniejące aplikacje
+  powinny zapoznać się z sekcją [przygotowanie na v1](#preparing-for-v1).
+</Warning>
+
+## Porównanie formatów
+
+| Limit                 | legacy                     | v0                         | v1                                                                                 |
+| --------------------- | -------------------------- | -------------------------- | ---------------------------------------------------------------------------------- |
+| Maks. rozmiar transakcji  | 1232 bajty                | 1232 bajty                | **4096 bajtów**                                                                    |
+| Adresy kont     | ~32, ograniczone rozmiarem            | 64, przez tablice wyszukiwania      | **64, inline** (96 z [SIMD-0596](https://solana.com/upgrades/v1-account-limit)) |
+| Tablice wyszukiwania adresów | nieobsługiwane              | obsługiwane                  | **nieobsługiwane**                                                                  |
+| Limity zasobów       | instrukcje ComputeBudget | instrukcje ComputeBudget | **konfiguracja wiadomości**                                                                 |
+
+Przejdź do: [Legacy](#legacy-format) · [v0](#v0-format) · [v1](#v1-format)
+
+## Format legacy
+
+Oryginalny format, nadal domyślny w większości narzędzi. Nie ma w ogóle prefiksu
+wersji: pierwszy bajt transakcji to licznik tablicy podpisów w formacie compact-u16,
+a pierwszy bajt wiadomości to `num_required_signatures`,
+którego najstarszy bit jest zawsze wyzerowany.
+
+### Układ bajtów legacy w sieci
+
+| Pole              | Rozmiar                          | Opis                                      |
+| ------------------ | ----------------------------- | ------------------------------------------------ |
+| `num_signatures`   | compact-u16                   | Liczba podpisów                             |
+| `signatures`       | `num_signatures` x 64 bajty   | Podpisy Ed25519                               |
+| `header`           | 3 bajty                       | MessageHeader — w pierwszym bajcie bit wersji jest wyzerowany |
+| `num_account_keys` | compact-u16                   | Liczba kluczy kont                           |
+| `account_keys`     | `num_account_keys` x 32 bajty | Klucze publiczne, wszystkie inline                          |
+| `recent_blockhash` | 32 bajty                      | Określenie okresu ważności                               |
+| `num_instructions` | compact-u16                   | Liczba instrukcji                           |
+| `instructions`     | zmienny                      | Każda instrukcja serializowana w sposób ciągły         |
+
+Każda tablica o zmiennej długości jest poprzedzona długością w formacie compact-u16: 1 bajt dla
+wartości 0–127, 2–3 bajty dla większych wartości. Układ pojedynczej instrukcji oraz
+przykładowe obliczenie rozmiaru znajdziesz w
+[formacie binarnym transakcji](/developers/docs/core/transactions/transaction-structure#transaction-binary-format).
+
+### Konta w legacy
+
+Każde konto jest zapisane w `account_keys` jako pełny 32-bajtowy klucz publiczny,
+a instrukcje odwołują się do nich za pomocą 1-bajtowego indeksu w tej tablicy. Nie ma sposobu, aby
+odwołać się do konta, które nie zostało jawnie zapisane w transakcji, co
+ogranicza transakcję legacy do około 32 kont, zanim wyczerpie się jej
+1232 bajty.
+
+### Limity zasobów w legacy
+
+Limit jednostek obliczeniowych, limit rozmiaru danych załadowanych kont, rozmiar sterty i opłata priorytetowa
+są ustawiane przez dołączenie do transakcji
+[instrukcji programu ComputeBudget](/developers/docs/core/fees/compute-budget). Każda z nich zajmuje miejsce na instrukcję i kosztuje 150 jednostek obliczeniowych. Pominięcie
+ich jest bezpieczne: środowisko uruchomieniowe stosuje wartości domyślne: 200 000 CU na instrukcję
+(maksymalnie 1,4 mln), limit rozmiaru danych 64 MiB, stertę 32 KiB oraz zerową opłatę priorytetową.
+
+## Format v0
+
+v0 to wiadomość legacy plus dwa elementy: bajt prefiksu wersji `0x80` oraz
+tablica `address_table_lookups` dołączona po instrukcjach. Wszystko przed
+nimi jest identyczne bajt w bajt z formatem legacy.
+
+### Układ bajtów v0 w sieci
+
+| Pole                   | Rozmiar                          | Opis                                     |
+| ----------------------- | ----------------------------- | ----------------------------------------------- |
+| `num_signatures`        | compact-u16                   | Liczba podpisów                            |
+| `signatures`            | `num_signatures` x 64 bajty   | Podpisy Ed25519                              |
+| `0x80`                  | 1 bajt                        | Bajt prefiksu wersji — pierwszy bajt wiadomości |
+| `header`                | 3 bajty                       | MessageHeader (taki sam jak w legacy)                  |
+| `num_account_keys`      | compact-u16                   | Liczba statycznych kluczy kont                   |
+| `static_account_keys`   | `num_account_keys` x 32 bajty | Klucze występujące wprost w transakcji   |
+| `recent_blockhash`      | 32 bajty                      | Określenie okresu ważności                              |
+| `num_instructions`      | compact-u16                   | Liczba instrukcji                          |
+| `instructions`          | zmienny                      | Format taki sam jak w legacy                           |
+| `address_table_lookups` | compact-u16 + zmienny        | Odwołania do ALT (patrz niżej)                      |
+
+Każdy wpis wyszukiwania w tablicy adresów zawiera:
+
+| Pole              | Rozmiar                     | Opis                                 |
+| ------------------ | ------------------------ | ------------------------------------------- |
+| `account_key`      | 32 bajty                 | Klucz publiczny konta ALT                |
+| `writable_indexes` | compact-u16 + N x 1 bajt | Indeksy w ALT dla kont zapisywalnych  |
+| `readonly_indexes` | compact-u16 + N x 1 bajt | Indeksy w ALT dla kont tylko do odczytu |
+
+### Tablice wyszukiwania adresów
+
+ALT to konto onchain, które przechowuje do 256 kluczy publicznych. Odwołując się do
+ALT, transakcja może zawierać dodatkowe konta, używając 1-bajtowych indeksów
+zamiast 32-bajtowych kluczy publicznych, co znacząco zmniejsza narzut na konto.
+
+W czasie działania, przed rozpoczęciem wykonania, validator rozwiązuje wszystkie odwołania do ALT
+na pełne klucze publiczne. Rozwiązane adresy są dołączane do statycznych kluczy kont,
+aby utworzyć kompletną listę kluczy kont. Konta rozwiązane z ALT mają taką samą
+kolejność jak konta statyczne: wyszukiwania zapisywalne występują przed wyszukiwaniami
+tylko do odczytu.
+
+<Note>
+  Tablice wyszukiwania adresów wpływają wyłącznie na sposób, w jaki konta są wskazywane w transakcji
+  przesyłanej w sieci. W momencie wykonania środowisko uruchomieniowe rozwiązuje wszystkie indeksy na pełne
+  adresy kont. Konta rozwiązane z ALT mogą być tylko zapisywalne lub tylko do odczytu
+  (niebędące sygnatariuszami); nie mogą być sygnatariuszami.
+</Note>
+
+### Tworzenie i używanie tablicy wyszukiwania adresów
+
+Ten przykład tworzy tablicę wyszukiwania, dodaje adres i używa tej tablicy do
+skompilowania i wysłania transakcji v0.
+
+<VersionedTransactionAlt />
+
+Z tablicy wyszukiwania można ładować wyłącznie konta niebędące sygnatariuszami. Płatnik opłat i
+każdy wymagany sygnatariusz pozostają na statycznej liście kont wiadomości. Adresu
+nie można też wyszukać w tym samym slot, w którym został dodany, dlatego przykład
+czeka na następny potwierdzony slot przed skompilowaniem wiadomości v0.
+
+### Limity zasobów w v0
+
+Bez zmian względem legacy: instrukcje ComputeBudget, z tymi samymi wartościami domyślnymi, gdy
+są pominięte.
+
+## Format v1
+
+v1 zwiększa limit rozmiaru do 4096 bajtów i przebudowuje wiadomość wokół
+**konfiguracji transakcji**: limity zasobów przenoszą się z instrukcji ComputeBudget
+do pól o stałej pozycji w samej wiadomości. Dzięki temu sieć może uszeregować
+transakcję według opłaty priorytetowej pojedynczym odczytem ze stałego offsetu, zamiast
+skanować i deserializować listę instrukcji.
+
+### Układ bajtów v1 w sieci
+
+| Pole                  | Rozmiar         | Opis                                                                        |
+| ---------------------- | ------------ | ---------------------------------------------------------------------------------- |
+| `0x81`                 | 1 bajt       | Bajt prefiksu wersji — pierwszy bajt transakcji                            |
+| `header`               | 3 bajty      | MessageHeader (taki sam jak w legacy)                                                     |
+| `config_mask`          | 4 bajty      | Maska bitowa `u32` LE wskazująca, które wartości konfiguracji są obecne                           |
+| `recent_blockhash`     | 32 bajty     | Określenie okresu ważności                                                                 |
+| `num_instructions`     | 1 bajt       | Licznik o stałej szerokości, maks. 64                                                          |
+| `num_addresses`        | 1 bajt       | Licznik o stałej szerokości, maks. 64 (96 z SIMD-0596)                                      |
+| `addresses`            | N x 32 bajty | Adresy kont, wszystkie inline — bez odwołań do tablic wyszukiwania                         |
+| `config_values`        | 0–20 bajtów   | Jedna wartość na każdy ustawiony bit maski, w kolejności bitów (patrz niżej)                               |
+| `instruction_headers`  | N x 4 bajty  | Dla każdej instrukcji: `program_id_index` (u8), `num_accounts` (u8), `data_len` (u16 LE) |
+| `instruction_payloads` | zmienny     | Dla każdej instrukcji: indeksy kont, a następnie instruction data                            |
+| `signatures`           | N x 64 bajty | Na końcu, bez prefiksu długości — liczba pochodzi z nagłówka               |
+
+Przy pisaniu dekodera warto zwrócić uwagę na dwie różnice strukturalne względem legacy i v0.
+Liczniki są polami `u8` o stałej szerokości, a nie compact-u16, a
+instrukcje są podzielone na dwa ciągi: najpierw wszystkie nagłówki o stałym rozmiarze, potem wszystkie
+ładunki o zmiennej długości, zamiast ciągłego zapisu każdej instrukcji.
+
+### Konta w v1: brak tablic wyszukiwania adresów
+
+v1 celowo usuwa obsługę ALT. 64 surowe adresy to 2048 bajtów, a 96
+adresów dozwolonych po
+[SIMD-0596](https://solana.com/upgrades/v1-account-limit) to 3072 bajty, co w obu przypadkach
+mieści się z zapasem w limicie 4096 bajtów, więc każdy adres jest umieszczony inline, tak jak w
+legacy. Jeśli Twoja aplikacja zależy od tablic wyszukiwania, przejście na v1 oznacza
+umieszczenie tych adresów inline.
+
+### Limity zasobów w v1: konfiguracja transakcji
+
+Konfiguracja to maska bitowa `u32`, po której następują wartości o stałej szerokości dla każdego pola,
+którego bit jest ustawiony:
+
+| Bit(y) | Pole                           | Szerokość | Uwagi                                       |
+| ------ | ------------------------------- | ----- | ------------------------------------------- |
+| 0–1    | Opłata priorytetowa                    | u64   | **Łączna liczba lamports** — oba bity ustawiane razem |
+| 2      | Limit jednostek obliczeniowych              | u32   |                                             |
+| 3      | Limit rozmiaru danych załadowanych kont | u32   |                                             |
+| 4      | Żądany rozmiar sterty             | u32   |                                             |
+
+Nieznane bity są odrzucane. Ponieważ wiadomość jest podpisana, nierozpoznane pola konfiguracji
+nie mogą zostać po cichu pominięte.
+
+<Warning>
+  **Opłata priorytetowa to łączna liczba lamports, a nie cena**
+
+  W legacy i v0 opłata priorytetowa jest ustawiana przez `SetComputeUnitPrice` jako
+  **micro-lamports na jednostkę obliczeniową** i mnożona przez limit jednostek obliczeniowych. W
+  v1 jest to **bezwzględna suma w lamports** — bez mnożenia i bez zaokrąglania.
+  Nie przenoś arytmetyki per CU. Poza tym wzór na całkowitą opłatę pozostaje
+  bez zmian: `(signatures × lamports_per_signature) + priority_fee`.
+</Warning>
+
+#### Instrukcje ComputeBudget są w v1 operacjami pustymi (no-op)
+
+Transakcja v1 nie odrzuca instrukcji ComputeBudget — **ignoruje**
+je pod kątem konfiguracji. Nadal wykonują się jako udane operacje puste (no-op), zużywając 150
+jednostek obliczeniowych i jedno z 64 miejsc na instrukcje, nie wpływając przy tym na
+budżet. Usuwaj je podczas budowania transakcji v1 i przestań ich szukać
+podczas odczytu transakcji v1: wartości znajdują się w konfiguracji wiadomości.
+
+#### Pola konfiguracji muszą być ustawione jawnie
+
+Najważniejsza zmiana zachowania dla nadawców: w przeciwieństwie do legacy i v0, transakcje v1
+muszą jawnie ustawić limit jednostek obliczeniowych i limit rozmiaru danych załadowanych kont,
+w przeciwnym razie transakcja się nie powiedzie.
+
+| Nieustawione pole               | legacy / v0                    | v1          | Objaw w razie pominięcia                                              |
+| ------------------------- | ------------------------------ | ----------- | --------------------------------------------------------------- |
+| Limit jednostek obliczeniowych        | 200 tys. na instrukcję, maks. 1,4 mln | **0 CU**    | Kończy się niepowodzeniem od razu, brak budżetu                                |
+| Rozmiar danych załadowanych kont | 64 MiB                         | **0 bajtów** | `MaxLoadedAccountsDataSizeExceeded` przy załadowaniu pierwszego konta |
+| Opłata priorytetowa              | 0                              | 0           | —                                                               |
+| Rozmiar sterty                 | 32 KiB                         | 32 KiB      | —                                                               |
+
+Zalecane podejście to jednorazowa symulacja z oboma limitami ustawionymi na maksimum, a następnie zapisanie
+zwróconych `unitsConsumed` i `loadedAccountsDataSize` z powrotem w konfiguracji,
+z zaokrągleniem rozmiaru danych w górę do następnej strony 32 KiB dla zapasu (model kosztu bloku
+nalicza opłaty w stronach po 32 KiB, więc zapas poniżej granicy następnej strony jest
+darmowy).
+
+### Budowanie transakcji v1
+
+Wiadomość v1 jest składana tym samym potokiem co wiadomość legacy lub v0. Różnica
+to `setTransactionMessageConfig`: limity zasobów są właściwością
+wiadomości, więc lista instrukcji zawiera wyłącznie instrukcje programów.
+
+<V1TransactionsBuild />
+
+Kit udostępnia też osobny setter dla każdego pola konfiguracji —
+`setTransactionMessagePriorityFeeLamports`,
+`setTransactionMessageComputeUnitLimit`,
+`setTransactionMessageLoadedAccountsDataSizeLimit` oraz
+`setTransactionMessageHeapSize` — do ustawiania ich pojedynczo.
+
+### Dobieranie limitów za pomocą symulacji
+
+Zamiast zgadywać dwa obowiązkowe limity, zmierz je. Symulacja działa
+z obydwoma limitami podniesionymi do maksimum środowiska uruchomieniowego, więc nie może zakończyć się niepowodzeniem z braku
+zasobów, które mierzy. Zwrócona wartość to dokładny koszt jednego
+symulowanego uruchomienia, więc dodaj margines, zanim na niej polegasz.
+
+<V1TransactionsEstimate />
+
+## Przygotowanie na v1
+
+v1 zmienia **odczyt** transakcji, a nie tylko ich wysyłanie. Każdy klient, który
+wywołuje `getTransaction` lub `getBlock` bez wyrażenia zgody, kończy się błędem na transakcjach v1:
+
+- Przekaż `maxSupportedTransactionVersion: 1` — **liczbę całkowitą** JSON `1`, a nie
+  ciąg `"1"` — do [`getTransaction`](/developers/docs/rpc/http/gettransaction) i
+  [`getBlock`](/developers/docs/rpc/http/getblock). Przekazanie `0` kończy się niepowodzeniem na transakcjach v1
+  dokładnie tak samo jak pominięcie parametru, więc baza kodu zaktualizowana podczas wdrażania v0
+  nadal wymaga zmiany tej wartości.
+- `getTransaction` kończy się na transakcji v1 błędem `-32015`, a jedna transakcja v1
+  powoduje, że **cała** odpowiedź `getBlock` kończy się tym samym błędem —
+  nie ma wyniku częściowego.
+- [`blockSubscribe`](/developers/docs/rpc/websocket/blocksubscribe) emituje `block: null` i
+  przestaje postępować naprzód, więc konsument, który interpretuje to jako pusty blok, po cichu
+  pozostaje w tyle, począwszy od pierwszego slot z v1.
+- `getSignaturesForAddress` nigdy nie analizuje treści transakcji, więc podpisy v1
+  są wyświetlane normalnie.
+- Odpowiedzi z włączoną obsługą zawierają dla transakcji v1 obiekt `transactionConfig` w wiadomości
+  (w legacy i v0 w ogóle go brak). Potoki, które wyprowadzają
+  opłaty priorytetowe lub limity obliczeń, skanując w poszukiwaniu instrukcji ComputeBudget,
+  po cichu raportują **zero** dla każdej transakcji v1.
+- Używaj `encoding: 'base64'`, gdy dekodujesz transakcje po stronie klienta, oraz w
+  `sendTransaction`/`simulateTransaction` dla transakcji większych niż 1232 bajty —
+  kodowanie base58 pozostaje ograniczone do starego rozmiaru.
+- Obsługa w bibliotekach klienckich wymaga najnowszych wersji: `@solana/kit` 8.0+, crate'ów Rust
+  z generacji Agave 4.2.x lub web3.js v3. web3.js v1 odczytuje v1 od wersji 1.99.0
+  wzwyż, ale nie potrafi go budować ani wysyłać.
+
+### Odczyt transakcji v1
+
+Wyrażenie zgody wymaga liczby całkowitej JSON `1`. Zdekodowanie zwróconych bajtów daje
+wersję i konfigurację, w której znajdują się limity zasobów — skanowanie
+listy instrukcji w poszukiwaniu instrukcji ComputeBudget niczego nie znajdzie.
+
+<V1TransactionsRead />
+
+Pełny przewodnik migracji — w tym obsługę bibliotek klienckich, wykrywanie wersji
+w streamingu (Geyser/gRPC) i zachowanie symulacji — znajdziesz na
+[stronie aktualizacji do formatu transakcji v1](https://solana.com/upgrades/larger-transaction-sizes).
+Przykłady do uruchomienia w TypeScript, Rust, Python i Go znajdują się w
+[solana-foundation/upgrades-examples](https://github.com/solana-foundation/upgrades-examples/tree/main/transaction-v1).

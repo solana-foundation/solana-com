@@ -10,6 +10,7 @@ import { unstable_cache } from "next/cache";
 
 import {
   type DataApiConfig,
+  type DataApiDefaultOff,
   getDataApiMetricRows,
   isProduction,
 } from "@/lib/databricks/server";
@@ -21,10 +22,12 @@ import {
 
 const DATA_API_CACHE_REVALIDATE_SECONDS = 5 * 60;
 const MAX_RANGE_DAYS = Math.max(...rangeOptions.map((option) => option.value));
-const DATA_API_CACHE_KEY_VERSION = "solana-data-data-api-metric-rows-v1";
+// v2 adds defaultOff; bumping keeps v1 entries (without it) from being served.
+const DATA_API_CACHE_KEY_VERSION = "solana-data-data-api-metric-rows-v2";
 const IS_PRODUCTION = isProduction();
 
 export type DataApiMetricsData = {
+  defaultOff: DataApiDefaultOff;
   generatedAt: string;
   rows: MetricRow[];
   truncated: boolean;
@@ -32,6 +35,7 @@ export type DataApiMetricsData = {
 
 type PackedDataApiMetricsData = {
   compression: "br";
+  defaultOff: DataApiDefaultOff;
   generatedAt: string;
   rows: string;
   truncated: boolean;
@@ -77,6 +81,7 @@ async function fetchPackedMetricsData(config: DataApiConfig) {
 function packMetricsData(data: DataApiMetricsData): PackedDataApiMetricsData {
   return {
     compression: "br",
+    defaultOff: data.defaultOff,
     generatedAt: data.generatedAt,
     rows: brotliCompressSync(Buffer.from(JSON.stringify(data.rows)), {
       params: {
@@ -89,6 +94,7 @@ function packMetricsData(data: DataApiMetricsData): PackedDataApiMetricsData {
 
 function unpackMetricsData(data: PackedDataApiMetricsData): DataApiMetricsData {
   return {
+    defaultOff: data.defaultOff ?? {},
     generatedAt: data.generatedAt,
     rows: JSON.parse(
       brotliDecompressSync(Buffer.from(data.rows, "base64")).toString("utf8"),

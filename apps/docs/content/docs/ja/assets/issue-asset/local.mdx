@@ -1,0 +1,163 @@
+---
+title: "ご自身のマシンで実行する"
+description: "Surfpool または devnet 上で、ターミナルから制限付きアセットを作成し、保有者を承認して、ブロックされる転送、一時停止、回収を自分でテストします。"
+---
+
+import Stepper from "/snippets/paths/en/issue-asset/stepper-3.mdx";
+import Config from "/snippets/examples/paths/assets/issue-asset/config.mdx";
+import Create from "/snippets/examples/paths/assets/issue-asset/create.mdx";
+import Approve from "/snippets/examples/paths/assets/issue-asset/approve.mdx";
+import Blocked from "/snippets/examples/paths/assets/issue-asset/blocked.mdx";
+import RunScript from "/snippets/examples/paths/assets/issue-asset/run.mdx";
+import Confidential from "/snippets/examples/paths/assets/issue-asset/confidential.mdx";
+import ConfidentialRun from "/snippets/examples/paths/assets/issue-asset/confidential-run.mdx";
+import Rpc from "/snippets/concepts/en/rpc.mdx";
+import Rent from "/snippets/concepts/en/rent.mdx";
+
+<Stepper />
+
+このステップでは、最初の2つのステップのコードを、5つのファイルからなるご自身のプロジェクトにまとめます。5つのファイルは、接続ヘルパー、アセット、保有者の承認、ルールをテストする転送、そしてそれらを順番に実行するスクリプトです。最後にあるオプションの機密バリアントでは、さらに2つのファイルを追加します。各ブロックの下に表示される出力は、ローカルの Surfpool ネットワークで得られたものです。
+
+## 1. プロジェクトを作成してパッケージをインストールする
+
+Node.js 20.18 以降が必要です。スクリプトはトップレベルの `await` と `import.meta.url` を使用するため、`package.json` に `"type": "module"` が必要です。これは2番目のコマンドで設定されます。サンプルは `@solana/kit` 8.4、`@solana-program/token-2022` 0.19、`@solana-program/system` 0.15 でテスト済みです。
+
+```bash Terminal
+mkdir issue-asset && cd issue-asset
+npm init -y && npm pkg set type=module
+npm install @solana/kit @solana-program/token-2022 @solana-program/system
+npm install --save-dev tsx
+```
+
+## 2. ネットワークを選ぶ
+
+コードは2つの環境変数からネットワークを読み取り、未設定の場合は devnet を使用します。
+
+- **ローカル:** [Surfpool CLI](/developers/docs/tools/surfpool/toolchain/getting-started)をインストールし、`surfpool start` を実行します。その後、`RPC_URL=http://127.0.0.1:8899` と `RPC_SUBSCRIPTIONS_URL=ws://127.0.0.1:8900` を設定します。これらのページに表示されている出力は、この環境で得られたものです。
+- **Devnet:** 両方とも未設定のままにします。手数料とアカウントのデポジットを支払うため、[Solana Faucet](https://faucet.solana.com/)から無料の devnet SOL を発行者ウォレット(ステップ7でキーファイルが作成されます)に入金します。
+
+<Rpc />
+
+## 3. 接続ヘルパーを追加する
+
+`send` は、instructions のリストからトランザクションを構築し、署名して送信し、承認されるまで待機します。失敗した場合は、エラーに署名とメッセージが保持されるため、トランザクションを検索してプログラムエラーをデコードできます。
+
+<Config />
+
+## 4. アセットを作成する
+
+これを `create-asset.ts` として保存します。前のステップのコードです。
+
+<Create />
+
+ミントの作成には、ネットワーク手数料に加えて、mint account のストレージ用の返金可能なデポジットがかかります。手数料は、発行者と新しい mint account の2つの署名に対する 10,000 lamports でした。
+
+<Rent />
+
+## 5. 保有者を承認する
+
+これを `approve-holder.ts` として保存します。`openAccount` は保有者のトークンアカウントを作成し、最初は凍結状態です。`approveHolder` は freeze authority でそれを解凍し、金額を渡した場合は同じトランザクション内で LSF をミントします。金額は基本単位で指定します。小数点以下6桁の場合、`1_000_000_000n` は 1000 LSF です。
+
+<Approve />
+
+KYC チェックに合格した後にのみ `approveHolder` を呼び出してください。許可リストのアドレスを自動的に承認するには、[Token ACL](/developers/docs/tokenization/token-acl)を使用します。承認を取り消すには、freeze authority でアカウントを再度凍結します。
+
+## 6. ルールをテストする
+
+これを `blocked-transfer.ts` として保存します。ステップ1の転送とコントロールが含まれています。
+
+- `transfer` は `TransferChecked` を使用して保有者間で LSF を送信します。
+- `sendToUnapproved` は `skipPreflight` を使って凍結されたアカウントに送信するため、失敗したトランザクションがチェーンに記録され、`failure` でそのエラー、ログ、手数料を確認できます。エラーには `bigint` 値が含まれており、`JSON.stringify` ではそのまま出力できないため、先に変換します。
+- `sendToUnapprovedWithPreflight` は同じ転送を通常どおり送信し、`isToken2022Error(…, TOKEN_2022_ERROR__ACCOUNT_FROZEN)` で拒否をデコードします。
+- `pause` と `resume` は、アセットのすべての転送をオフ・オンに切り替えます。
+- `clawBack` は permanent delegate を使用して、保有者のアカウントから発行者のアカウントへトークンを移動します。
+
+<Blocked />
+
+## 7. 実行する
+
+これを `run.ts` として保存します。上記の関数を順番に呼び出します。アセットを作成し、新しい保有者に手数料用の少額の SOL を渡し、2人の投資家と発行者自身のアカウントを承認し(`clawBack` がトークンの送り先を持てるようにするため)、承認済みアカウントと未承認アカウントに(preflight あり・なしで)送信し、一時停止し、転送を試み、再開し、50 LSF を回収して、すべての残高を出力します。
+
+<RunScript />
+
+`run.ts` はキーファイルを使って発行者として署名します。キーファイルは `ISSUER_KEYPAIR` で指定したもの、または Solana CLI のデフォルトである `~/.config/solana/id.json` です。まだお持ちでない場合は、これを `keygen.ts` として保存してください。同じ形式の新しいキーファイルを書き出し、発行者のアドレスを出力します。
+
+```ts keygen.ts
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { createKeyPairSignerFromBytes } from "@solana/kit";
+
+// Writes a new key file in the Solana CLI format (64 bytes as a JSON array).
+const keyPath =
+  process.env.ISSUER_KEYPAIR ?? join(homedir(), ".config", "solana", "id.json");
+if (existsSync(keyPath)) throw new Error(`${keyPath} exists; not overwriting it`);
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const bytes = new Uint8Array([
+  ...privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32),
+  ...publicKey.export({ format: "der", type: "spki" }).subarray(-32),
+]);
+mkdirSync(dirname(keyPath), { recursive: true });
+writeFileSync(keyPath, JSON.stringify([...bytes]), { mode: 0o600 });
+console.log(`Issuer address: ${(await createKeyPairSignerFromBytes(bytes)).address}`);
+```
+
+```bash Terminal
+npx tsx keygen.ts
+```
+
+キーファイルは発行者の秘密鍵です。これを持つ人は誰でもアセットを管理できます。バージョン管理には含めないでください。devnet では、出力されたアドレスに Solana Faucet から入金します。Surfpool では、`surfpool start` が起動時に `~/.config/solana/id.json` へ SOL をエアドロップします。キーファイルを後から作成した場合や別の場所に保管している場合は、`surfpool start --airdrop <issuer address>` で再起動してください。
+
+次に、スクリプトを実行します。
+
+```bash Terminal
+npx tsx run.ts
+```
+
+スクリプトの下に示されている状態、エラー、残高が表示されます。アドレスと署名はご自身のものになります。examples パッケージは、そのテストで同じスクリプトを実行しています。
+
+<Note>
+  完全なサンプルは [`packages/docs-examples/paths/assets/issue-asset`](https://github.com/solana-foundation/solana-com/tree/main/packages/docs-examples/paths/assets/issue-asset) にあります。
+</Note>
+
+## 機密性を有効にする(オプション)
+
+残高を一般に非公開にする必要がある場合にのみ、このバリアントを使用してください。上記のステップは変更されません。
+
+Confidential Balances は、トークン残高と転送額を非公開にします。アドレスは公開されたままなので、どのアカウントがアセットを保有し、どのアカウント同士が取引しているかは誰でも確認できます。auditor key を設定した場合、それを持つ人(あなた、またはあなたが渡した規制当局)は、すべての機密転送額を復号できます。
+
+ミントの作成時に `ConfidentialTransferMint` extension を使って有効にします。既存のミントには追加できないため、発行前に決めてください。`autoApproveNewAccounts: false` を設定し、アセットの保有を承認するときと同様に、KYC チェックの後で各保有者を機密利用向けに承認します。auditor の ElGamal 公開鍵も設定します。auditor は自分のウォレットから公開鍵を導出し、公開鍵だけをあなたに送ります。
+
+機密関連のヘルパーには ZK SDK が必要です。暗号化キーの導出と証明の生成を行います(サンプルは `@solana/zk-sdk` 0.5 でテスト済みです)。
+
+```bash Terminal
+npm install @solana/zk-sdk
+```
+
+これを `create-confidential-asset.ts` として保存します。
+
+- `createConfidentialAsset` は、extension をもう1つ追加した `createAsset` です。
+- `enableConfidentialAccount` は保有者側の処理です。1回のウォレット署名から保有者の暗号化キーを導出し、キーが有効であることを示す、保有者のマシン上で生成された証明を送信します。
+- `approveConfidentialHolder` はあなたによる承認です。1つのトランザクションでアカウントを解凍し、機密利用を承認します。
+
+<Confidential />
+
+これを `confidential.ts` として保存します。`run.ts` と同様に、キーファイルを使って発行者として署名します。使い捨ての auditor キーと新しい保有者を作成し、保有者に手数料用の少額の SOL を渡し、アセットを作成してから、保有者のアカウントを有効化して承認します。
+
+<ConfidentialRun />
+
+```bash Terminal
+npx tsx confidential.ts
+```
+
+保有者は、アカウントが凍結されている間もセットアップできますが、承認されるまで使用できません。
+
+機密性がアセットのその他のコントロールとどう連動するか:
+
+- **承認。** 保有者には2つの承認が必要です。freeze authority による解凍と、confidential transfer authority による機密承認です。機密承認を取り消す instruction はありません。保有者を止めるには、アカウントを凍結します。凍結されたアカウントは、入金、出金、機密転送の送受信ができません。
+- **一時停止。** 一時停止すると、機密の入金、転送、出金も停止します。
+- **Permanent delegate。** 任意のアカウントの公開残高は引き続き移動またはバーンできますが、暗号化された残高はできません。機密転送、出金、`ConfidentialMintBurn` によるバーンはいずれも保有者の署名が必要です。暗号化された残高からトークンを回収するには、保有者が先に出金する必要があります。アカウントを凍結しても、トークンはそのまま残ります。この点を踏まえて回復手順書を計画してください。
+- **Auditor。** confidential transfer authority は、後から auditor key を変更できます。変更後に行われた転送は、新しいキーで暗号化されます。
+
+保有者には、ウォレットまたはアプリ内に、自分のキーでゼロ知識証明を生成するソフトウェアも必要です。アカウントのセットアップ、転送、出金には証明が必要です。入金には不要で、受信額の適用には保有者のキーが必要ですが証明は不要です。[Confidential Balances ガイド](/developers/docs/tokens/extensions/confidential-transfer)では Rust と TypeScript で各ステップを紹介しており、[発行者ガイド](/developers/docs/tokens/extensions/confidential-transfer/issuer-guide)では発行者側を扱っています。

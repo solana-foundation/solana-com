@@ -1,0 +1,124 @@
+---
+title: Änderungsregeln
+sidebarTitle: "Änderungsregeln"
+description:
+  Von der Runtime durchgesetzte Regeln zum Ändern von lamports, Daten, Eigentümer, Executable-Flag und Borrow-Semantik bei Solana-Konten.
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+<Info>
+  **Zusammenfassung**
+
+  Runtime-Prüfungen nach jeder Anweisung: Nur der Eigentümer kann lamports abbuchen oder Daten ändern, Daten dürfen pro Anweisung um maximal 10 KiB wachsen, ein Eigentümerwechsel erfordert mit Nullen initialisierte Daten, und das Executable-Flag ist unumkehrbar.
+</Info>
+
+Die Solana-Runtime setzt diese Regeln nach der Ausführung jeder Anweisung über die Methoden von
+[`BorrowedInstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L722-L727)
+durch. Jede Regel wird zum Zeitpunkt der Änderung geprüft, und die Transaktion
+wird zurückgerollt, wenn eine Prüfung fehlschlägt.
+
+## Regeln für lamports
+
+| Regel                                                  | Durchsetzung                                                                                                                                                                                                                          | Fehler                         |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
+| Nur der Eigentümer kann lamports abbuchen                     | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L785): prüft `is_owned_by_current_program()`, wenn `lamports < current`                                                         | `ExternalAccountLamportSpend` |
+| Bei schreibgeschützten Konten können lamports nicht geändert werden       | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L788-L789): prüft `is_writable()`                                                                                                   | `ReadonlyLamportChange`       |
+| Jedes Programm kann beschreibbaren Konten lamports gutschreiben | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L789): Die Eigentümerprüfung gilt nur, wenn das neue Guthaben kleiner als das aktuelle Guthaben ist; die Prüfung auf Beschreibbarkeit gilt weiterhin | `ReadonlyLamportChange`       |
+| lamports müssen über eine Anweisung hinweg ausgeglichen sein           | [`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398): verifiziert `get_lamports_delta() == 0`                                                                          | `UnbalancedInstruction`       |
+
+## Regeln für Daten
+
+| Regel                                         | Durchsetzung                                                                                                                                                                                                                          | Fehler                                |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------ |
+| Nur der Eigentümer kann Daten ändern               | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1013-L1023): prüft `is_owned_by_current_program()`                                                                          | `ExternalAccountDataModified`        |
+| Bei schreibgeschützten Konten können Daten nicht geändert werden | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1015-L1016): prüft `is_writable()`                                                                                          | `ReadonlyDataModified`               |
+| Nur der Eigentümer kann die Datengröße ändern               | [`can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1027-L1037): prüft `is_owned_by_current_program()`, wenn `new_len != old_len`                                                | `AccountDataSizeChanged`             |
+| Maximale Datengröße: 10 MiB                        | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L315-L332): prüft `new_len <= MAX_ACCOUNT_DATA_LEN`                                    | `InvalidRealloc`                     |
+| Maximales Wachstum pro Anweisung: 10 KiB           | Deserialisierung in [`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L626-L629): prüft `post_len - pre_len <= MAX_PERMITTED_DATA_INCREASE`                    | `InvalidRealloc`                     |
+| Maximales Wachstum pro Transaktion: 20 MiB           | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L324-L330): prüft das kumulierte `resize_delta <= MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION` | `MaxAccountsDataAllocationsExceeded` |
+
+## Regeln für den Eigentümer
+
+| Regel                                          | Durchsetzung                                                                                                                                     | Fehler               |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| Nur der aktuelle Eigentümer kann den Eigentümer neu zuweisen | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L753-L755): prüft `is_owned_by_current_program()` | `ModifiedProgramId` |
+| Konten müssen beschreibbar sein                      | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L757-L759): prüft `is_writable()`                 | `ModifiedProgramId` |
+| Daten müssen mit Nullen initialisiert sein                 | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L761-L763): prüft `is_zeroed(data)`               | `ModifiedProgramId` |
+
+<Security title="These rules limit writes, not reads">
+  Jedes Programm kann alle Konten lesen, die ihm übergeben werden. Ein Programm, das Konten deserialisiert,
+  ohne deren Eigentümer zu prüfen, liest Daten, die ein Angreifer mit einem eigenen
+  Programm an einer beliebigen Adresse erstellen kann. Prüfe den Eigentümer, bevor
+  du den Daten vertraust:
+
+  ```rust title="Native Rust"
+  if config_account.owner != program_id {
+      return Err(ProgramError::IncorrectProgramId);
+  }
+  ```
+
+  In Anchor prüft `Account<'info, T>` sowohl den Eigentümer als auch den Discriminator
+  der Konten. `UncheckedAccount` und `AccountInfo` prüfen keines von beiden.
+</Security>
+
+## Regeln für das Executable-Flag
+
+| Regel                            | Durchsetzung                                                                                                                                               | Fehler                            |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| Konten müssen rent-exempt sein     | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L961-L967): prüft `rent.is_exempt(lamports, data_len)` | `ExecutableAccountNotRentExempt` |
+| Nur der Eigentümer kann das Flag setzen | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L969-L971): prüft `is_owned_by_current_program()`      | `ExecutableModified`             |
+| Konten müssen beschreibbar sein        | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L973-L975): prüft `is_writable()`                      | `ExecutableModified`             |
+
+## Statusübergänge bei rent
+
+Konten befinden sich in einem von drei
+[`RentState`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L19-L30)
+-Werten: `Uninitialized` (0 lamports), `RentPaying` (mehr als 0, aber unter
+dem rent-exempt-Minimum) und `RentExempt` (auf oder über dem Minimum).
+Unzulässige Übergänge führen zu `TransactionError::InsufficientFundsForRent`.
+
+Die Runtime setzt diese Regeln über
+[`transition_allowed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L107-L126)
+durch:
+
+- Konten können in `Uninitialized` (Schließen) oder `RentExempt` übergehen.
+- Konten können weder von `Uninitialized` noch von
+  `RentExempt` zu `RentPaying` wechseln. Alle neuen Konten müssen rent-exempt sein.
+
+<Security title="Close accounts completely">
+  Die Runtime entfernt Konten mit null lamports erst nach dem Ende der Transaktion.
+  Bis dahin kann eine spätere Anweisung derselben Transaktion lamports
+  zurücksenden und die Konten mit ihren alten Daten weiterverwenden. Wenn du
+  Konten schließt:
+
+  1. Verschiebe alle lamports an das Ziel.
+  2. Verkürze die Daten auf die Länge null oder setze sie auf null.
+  3. Weise die Konten wieder dem System Program zu.
+
+  Die Constraint `close = destination` von Anchor erledigt alle drei Schritte. Programme, die
+  Konten manuell schließen, sollten außerdem Konten ablehnen, die bereits als
+  geschlossen markiert sind.
+</Security>
+
+## Borrow-Regeln für Konten
+
+Während der Ausführung von Anweisungen setzt die Runtime für Konten Borrow-Semantik mit einem einzigen Schreibzugriff
+durch. Ein Programm kann für Konten entweder eine veränderbare Referenz oder
+mehrere unveränderliche Referenzen erhalten, aber nicht beides gleichzeitig. Wenn ein
+Programm versucht, Konten zu borgen, die bereits veränderbar geborgt sind (oder Konten
+veränderbar zu borgen, die bereits unveränderlich geborgt sind), schlägt die Anweisung
+mit `AccountBorrowFailed` fehl, und zwar über
+[`try_borrow()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L498-L508)
+und
+[`try_borrow_mut()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L512-L520).
+Wenn eine Anweisung abgeschlossen wird, während noch ein Borrow aussteht, gibt die Runtime
+`AccountBorrowOutstanding` in
+[`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L374-L385)
+zurück.

@@ -1,0 +1,117 @@
+---
+title: Sparse Merkle Tree
+description:
+  Cách Private Channels sử dụng Sparse Merkle Tree để ngăn chi tiêu kép khi rút tiền
+---
+
+<Info>
+  Người dùng và nhà phát triển không tương tác trực tiếp với SMT; các exclusion proof
+  được dịch vụ `operator-private-channel` tự động tính toán và gửi đi.
+  Trang này là tài liệu tham khảo dành cho các operator và bất kỳ ai xây dựng
+  công cụ cho operator.
+</Info>
+
+<Info>
+  Trang này mô tả thiết kế Sparse Merkle Tree tại commit `c9e2240` của solana-private-channels,
+  là mã nguồn của chương trình được triển khai trên devnet (xem
+  [Cài đặt](/developers/docs/tools/private-channels/quickstart/installation)).
+  Kể từ commit `46a8e24` (2026-09-09), nhánh `main` upstream sử dụng bitmap rút tiền
+  trên chuỗi thay thế, và các client được tạo từ `main` không bao gồm
+  các tham số SMT hay `ResetSmtRoot`.
+</Info>
+
+## Mục đích
+
+Private Channels sử dụng Sparse Merkle Tree (SMT) để đảm bảo mỗi nonce rút tiền
+chỉ có thể được thanh toán một lần. Khi operator gọi
+`ReleaseFunds`, họ phải cung cấp hai proof: một exclusion proof chứng minh nonce
+CHƯA tồn tại so với root hiện tại, và một inclusion proof chứng minh nonce
+ĐÃ tồn tại trong root mới do bên gọi cung cấp. Chỉ sau khi cả hai bước kiểm tra đều thành công
+chương trình mới lưu root mới, khiến mọi nỗ lực sử dụng lại nonce
+đó trong tương lai đều không hợp lệ một cách có thể chứng minh được.
+
+## Tham số của cây
+
+- Chiều cao cây: `16`
+- Số lá tối đa: `65,536` (2^16)
+- Hàm băm: SHA-256
+- Giá trị lá rỗng: `[0u8; 32]` (32 byte số không)
+- Giá trị lá không rỗng: `SHA256([1u8; 32])`, được lưu dưới dạng hằng số
+  `NON_EMPTY_LEAF_HASH`
+
+```text
+                        Root Hash (32 bytes)
+                       /                    \
+                 Hash(L, R)                Hash(L, R)
+                /         \                /         \
+          Hash(L, R)   Hash(L, R)   Hash(L, R)   Hash(L, R)
+          /      \      /      \      /      \      /      \
+        ...    ...    ...    ...    ...    ...    ...    ...
+       /  \   /  \   /  \   /  \   /  \   /  \   /  \   /  \
+   Leaf0  1  2   3  4   5  6   7  8   9  10 11 12 13 14 15 ...
+   (nonces recorded as leaf positions using their value modulo 65536)
+```
+
+## Cấu trúc lá
+
+Mỗi giao dịch rút tiền chiếm đúng một lá. Vị trí của lá được xác định bởi:
+
+```
+leaf_position = transaction_nonce % 65536
+```
+
+Một lá được coi là không rỗng khi giá trị của nó bằng `NON_EMPTY_LEAF_HASH`
+(tức là `SHA256([1u8; 32])`). Lá rỗng có toàn bộ giá trị bằng không.
+
+## Nonce và vị trí lá
+
+`transaction_nonce` trong `ReleaseFunds` là kiểu `u64`. Vị trí của nó trong cây
+là `nonce % 65536`. Chu kỳ dự kiến của nó là `nonce / 65536`. Chương trình trên chuỗi
+xác thực rằng chu kỳ được tính này bằng `Instance.current_tree_index`; nếu không khớp
+sẽ phát sinh lỗi `InvalidTransactionNonceForCurrentTreeIndex`.
+
+## Luân chuyển cây
+
+```text
+Tree Index 0 (nonces 0-65,535)              Tree Index 1 (nonces 65,536-131,071)
+┌────────────────────────────┐             ┌────────────────────────────┐
+│ Root: 0x8fe6...            │             │  Root: 0x8fe6... (reset)   │
+│ Nonces Used: 65,536/65,536 │   Rotate    │  Nonces Used: 0/65,536     │
+│ Status: FULL               │   ──────>   │  Status: ACTIVE            │
+└────────────────────────────┘             └────────────────────────────┘
+         (Tree exhausted)                          (Fresh tree)
+```
+
+SMT có dung lượng cố định là 65,536 lá. Dịch vụ operator phát hiện khi nào cần
+luân chuyển bằng cách kiểm tra `nonce % 65536 == 0` (với `nonce > 0`);
+ranh giới đó đánh dấu sự bắt đầu của một chu kỳ mới. Tại thời điểm đó,
+`operator-private-channel` gọi `ResetSmtRoot` trước khi gửi
+`ReleaseFunds` tiếp theo:
+
+- `Instance.current_tree_index` được tăng lên
+- Withdrawal root được đặt lại về cây rỗng
+- Các nonce từ chu kỳ cây trước bị vô hiệu hóa
+
+Dịch vụ operator cũng xác minh rằng SMT root cục bộ của nó khớp với
+`Instance.withdrawal_transactions_root` trên chuỗi trước mỗi lần gọi
+`ReleaseFunds`; nếu không khớp, hệ thống sẽ kích hoạt tắt an toàn thay vì gửi
+một proof có thể không hợp lệ.
+
+Việc luân chuyển cây được theo dõi bằng `Instance.current_tree_index: u64`, được lưu trên chuỗi.
+
+## Xác minh trong ReleaseFunds
+
+Đối số `sibling_proofs` trong `ReleaseFunds` có kiểu chính xác là `[u8; 512]`: 16
+hash anh em × 32 byte mỗi hash, khớp với chiều cao cây là 16.
+
+Quy trình xác minh trên chuỗi chạy hai bước kiểm tra riêng biệt theo thứ tự:
+
+1. `verify_smt_exclusion_proof` chứng minh lá của nonce hiện đang rỗng so với
+   `Instance.withdrawal_transactions_root` hiện tại
+2. `verify_smt_inclusion_proof` chứng minh lá của nonce có mặt trong
+   đối số `new_withdrawal_root` do bên gọi cung cấp
+3. Chỉ khi cả hai bước kiểm tra đều thành công, chương trình mới lưu `new_withdrawal_root` làm
+   `Instance.withdrawal_transactions_root` mới và giải phóng token
+
+Nếu một trong hai bước kiểm tra thất bại, lỗi `InvalidSmtProof` sẽ được phát sinh. Việc cập nhật root ở bước 3
+là nguyên tử với mỗi lần gọi `ReleaseFunds`.

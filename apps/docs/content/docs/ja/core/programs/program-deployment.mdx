@@ -1,0 +1,85 @@
+---
+title: プログラムのデプロイ
+sidebarTitle: "プログラムのデプロイ"
+description: Solanaプログラムのデプロイ、アップグレード、検証について説明します。
+type: reference
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/programs/program-execution
+related:
+  - /developers/docs/core/accounts/account-types
+  - /developers/docs/core/programs/builtin-programs
+  - /developers/docs/core/transactions
+---
+
+<Info>
+  **概要**
+
+  loader-v3でデプロイされたプログラムは、アップグレード権限(upgrade authority)が設定されている場合にアップグレードできます。権限を取り消すと、プログラムは不変(immutable)になります。ここでは、アップグレードの仕組み、loader-v3のデプロイおよびアップグレードのinstructions、ビルドの検証、利用可能なローダープログラムについて説明します。
+</Info>
+
+## プログラムのデプロイ
+
+<Columns cols={2}>
+  <Card title="ネイティブRust" href="/developers/docs/programs/deploying">
+    Solana CLIの `solana program deploy` でデプロイします。
+  </Card>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs/quickstart/local">
+    Anchorフレームワークの `anchor program deploy` でデプロイします。
+  </Card>
+</Columns>
+
+## プログラムのアップグレード
+
+プログラムをアップグレードするには、アカウントがアップグレード権限を保持している必要があります（通常は、最初に[プログラムをデプロイした](/developers/docs/programs/deploying)アカウントです）。
+デプロイまたはアップグレード時に、新しいバイトコードが一時的なバッファアカウントにアップロードされ、その後programdata accountに書き込まれます。アップグレード権限を
+`None` に設定すると、プログラムは不変になり、以降の更新は永久にできなくなります。
+
+### アップグレードの仕組み
+
+[`UpgradeableLoaderInstruction::Upgrade`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L662)
+が処理されると、ランタイムは次の処理を行います。
+
+1. Program accountが書き込み可能で、loader-v3が所有していることを検証します。
+2. Bufferアカウントに、正しい権限を持つ `Buffer` ステートが含まれていることを検証します。
+3. ProgramData accountの `upgrade_authority_address` が一致し、`None` でないことを検証します。
+4. 現在のslotでプログラムが既にデプロイされていないことを検証します
+   (`clock.slot != slot`)。
+5. バッファから新しいELFバイトを読み込み、検証します。
+6. 新しいバイトコードをバッファからProgramData accountにコピーし、残りのバイトをゼロで埋めます。
+7. ProgramData accountにrent免除に必要な資金を補充します。
+8. バッファアカウントを空にし（lamportを0に設定）、そのデータを切り詰めます。
+9. 新しいバージョンは次のslotから有効になります (`deployment_slot + 1`)。
+
+`Program` アカウント自体（そのステートと `programdata_address` ポインタ）は、アップグレード中に変更されません。更新されるのは、`ProgramData` アカウントのバイトコードとslotのメタデータのみです。
+
+## Loader-v3 instructionリファレンス
+
+Loader-v3（BPF Loader Upgradeable）は、Solanaでプログラムをデプロイするための現在のデフォルトローダーです。
+
+| Instruction                                                                                                  | 説明                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`InitializeBuffer`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L454)      | バッファアカウントのステートを、指定した権限を持つ `Buffer` に設定します。すでに初期化済みの場合は失敗します。                                                                                                                                        |
+| [`Write`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L469)                 | バッファアカウントの指定したオフセットにバイトを書き込みます。権限者の署名が必要です。                                                                                                                                                               |
+| [`DeployWithMaxDataLen`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L498)  | 新しいプログラムを作成します。ProgramDataアドレスを導出し、System ProgramへのCPI経由でProgramData accountを作成し、バッファからELFを検証してデプロイし、Program accountのステートを設定して、実行可能としてマークします。                   |
+| [`Upgrade`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L662)               | 既存プログラムのProgramData account内のバイトコードを、バッファの内容で置き換えます。                                                                                                                                                            |
+| [`SetAuthority`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L835)          | BufferまたはProgramData accountの権限を変更します。ProgramDataで `None` に設定すると、プログラムは不変になります。Bufferの権限は `None` に設定できません。                                                                            |
+| [`SetAuthorityChecked`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L892)   | `SetAuthority` と同様ですが、新しい権限者もトランザクションに署名する必要があります。                                                                                                                                                            |
+| [`Close`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L960)                 | バッファ、未初期化アカウント、またはProgramData accountを、そのlamportを受取先に転送してクローズします。ProgramDataをクローズすると、プログラムキャッシュに `Closed` のトゥームストーンも書き込まれます。現在のslotでデプロイされたプログラムはクローズできません。 |
+| [`ExtendProgram`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1058)        | ProgramData accountの割り当て容量を指定バイト数だけ拡張します。パーミッションレスで、権限者の署名は不要です。追加のrentは支払者が負担します。[SIMD-0431](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0431-minimum-extend-program-size.md)以降、アカウントを最大サイズまで拡張する場合を除き、各呼び出しで10,240バイト以上を追加する必要があります。`solana program extend` と `solana program deploy`（アップグレードに追加の容量が必要な場合）は、このinstructionを送信します。 |
+| [`ExtendProgramChecked`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1071) | `ExtendProgram` と同様ですが、アップグレード権限者の署名が必要です。フィーチャーゲートによる制御対象で、この機能はMainnetおよびDevnetでは無効のため、instructionは `InvalidInstructionData` で失敗します。                                                            |
+
+## プログラムの検証
+
+Solanaは[検証可能なビルド](/developers/docs/programs/verified-builds)をサポートしており、ユーザーはプログラムのオンチェーンのバイトコードが公開ソースコードと一致することを確認できます。Anchorフレームワークは、検証可能なビルドの[組み込みサポート](https://www.anchor-lang.com/docs/verifiable-builds)を提供しています。
+
+デプロイ済みプログラムの検証ステータスを確認するには、[Solana Explorer](https://explorer.solana.com/address/PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY)でプログラムIDを検索するか、[Solana Verifiable Build CLI](https://github.com/solana-foundation/solana-verifiable-build)を使用してオンチェーンのプログラムを独自に検証してください。
+
+## ローダープログラム
+
+| ローダー                     | アドレス                                       | アップグレード可否                         | 説明                                           |
+| -------------------------- | --------------------------------------------- | ----------------------------------- | ----------------------------------------------------- |
+| **Native Loader**          | `NativeLoader1111111111111111111111111111111` | validatorソフトウェアのアップグレード経由のみ | ビルトイン（System、Vote、Compute Budget）およびその他のローダーを所有 |
+| **BPF Loader (v1)**        | `BPFLoader1111111111111111111111111111111111` | 不可（ローダー管理は無効）     | レガシープログラム                                       |
+| **BPF Loader (v2)**        | `BPFLoader2111111111111111111111111111111111` | 不可（ローダー管理は無効）     | レガシープログラム                                       |
+| **BPF Loader Upgradeable** | `BPFLoaderUpgradeab1e11111111111111111111111` | 可（アップグレード権限が設定されている場合）    | 新しくデプロイされるすべてのプログラムを所有                      |

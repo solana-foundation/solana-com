@@ -1,0 +1,424 @@
+---
+title: 验证地址
+sidebarTitle: "验证地址"
+description:
+  了解如何在 Solana 上发送付款前验证地址，以防止资金损失。
+---
+
+将资金发送到错误的地址可能导致永久损失。地址验证可确保您和您的用户只向能够正常接收并访问资金的地址发送资金。如果您运营交易所，建议执行这些检查，并让用户在发送前自行核实地址。
+
+验证方式取决于您发送的资产：
+
+- **SPL 代币**具有一定的自我保护能力。Token Program 会拒绝账户与预期 mint 不匹配的转账，因此转错目标的代币转账会失败，不会造成资金损失。本页大部分内容讲的是 SPL 代币的发送。
+- **原生 SOL** 没有这样的保护。System Program 的转账可以成功转入任何账户，因此收款方错误会导致 SOL 被永久锁定。请参阅 [发送原生 SOL](#sending-native-sol)。
+
+<Note>
+  有关核心支付概念，请参阅 [Solana 上的支付如何运作](/developers/docs/payments/how-payments-work)。
+</Note>
+
+## 了解 Solana 地址
+
+Solana 账户有两种类型的地址：曲线上（on-curve）地址和曲线外（off-curve）地址。
+
+### 曲线上地址（On-Curve）
+
+标准地址是 Ed25519 keypair 的公钥。这类地址：
+
+- 拥有可用于签署交易的对应私钥
+- 用作钱包地址
+
+### 曲线外地址（PDA）
+
+[Program-derived addresses](/developers/docs/core/pda) 由程序 ID 和 seed 确定性地派生而来。这类地址：
+
+- **没有**对应的私钥
+- 只能由派生该地址的程序代为签名
+
+由程序控制的钱包（通常称为智能钱包或智能账户）使用曲线外地址。本指南通篇使用“智能钱包”这一术语。
+
+## 支付中的账户类型
+
+使用该地址从网络获取 [账户](/developers/docs/core/accounts)，检查其所属程序和账户类型，以确定如何处理该地址。
+
+<Note>
+  知道某个地址是曲线上还是曲线外，并不能告诉您它是什么类型的账户、归哪个程序所有，也无法确定该地址上是否存在账户。您必须从网络获取该账户才能确定这些信息。
+</Note>
+
+### System Program 账户（钱包）
+
+归 System Program 所有的账户是标准钱包。要向钱包发送 SPL 代币，需要派生并使用其 [Associated Token Account (ATA)](/developers/docs/tokens/basics/create-token-account#what-is-an-associated-token-account)。
+
+派生出 ATA 地址后，请检查该 token account 是否已存在于链上。如果 ATA 不存在，您可以在转账的同一笔交易中加入为收款方创建 token account 的指令。不过，这需要为新的 token account 支付 rent。由于 ATA 归收款方所有，发送方无法收回为 rent 支付的 SOL。
+
+System 账户也可能是曲线外地址。如果用户想向曲线外地址发送代币，建议提示用户确认其确实打算向智能钱包发送资金。
+
+<Warning>
+  如果没有防护措施，补贴 ATA 创建可能被利用。恶意用户可以请求转账，让您出资创建其 ATA，然后关闭该 ATA 以收回 rent 中的 SOL，并不断重复这一操作。
+</Warning>
+
+### Token Account
+
+[Token account](/developers/docs/tokens/basics/create-token-account) 归 Token Program 或 Token-2022 Program 所有，用于存放代币余额。如果您收到的地址归某个 token program 所有，则在发送前应验证该账户是 token account（而非 mint account），并且与预期的 token mint account 相匹配。
+
+<Info>
+  Token Programs 会自动验证转账中的两个 token account 持有的是同一种 mint 的代币。如果验证失败，交易会被拒绝，不会造成资金损失。
+</Info>
+
+### Mint Account
+
+[Mint account](/developers/docs/tokens/basics/create-mint) 用于记录特定代币的供应量和元数据。Mint account 同样归 Token Programs 所有，但**不是**有效的代币转账收款方。尝试向 mint 地址发送代币会导致交易失败，但不会损失资金。
+
+### 其他账户
+
+归其他程序所有的账户是有效的，但受相应所属程序所设定的权限规则约束。建议提示用户确认其确实打算向智能钱包发送资金。
+
+## 发送原生 SOL
+
+上述分类决定了 SPL 代币可以发送到哪里。原生 SOL 的要求更严格：唯一安全的收款方是 **System Program 钱包**（或将成为此类钱包的未注资曲线上地址）。
+
+System Program 的转账会向任何账户增加 lamports，包括 mint、token account、程序和 PDA。Lamports 只能由账户所属的程序转出，因此将 SOL 发送到错误的收款方可能导致资金永久丢失。
+
+与 SPL 代币转账不同，当收款方是意料之外的地址时，交易**不会**失败。
+
+发送原生 SOL 时，只有 `IS_WALLET` 结果是可接受的。`IS_TOKEN_ACCOUNT` **不可接受**：token account 用于持有 SPL 代币，发送到那里的 SOL 将脱离发送方的控制。
+
+<Warning>
+  这是 SOL 丢失的常见原因：用户将某个代币的 mint 地址（或程序地址）粘贴到 SOL 提现中。转账会成功，而 SOL 将无法找回。在签署 SOL 转账之前，务必先对收款方进行分类。
+</Warning>
+
+## 验证流程
+
+下图展示了用于验证地址的参考决策树：
+
+```mermaid
+flowchart TD
+    A["Input address"]
+    B["Fetch account info"]
+
+    A --> B
+    B --> C{"Account exists onchain?"}
+
+    %% --- Non-existent account path ---
+    C -- "No" --> D{"Is address off-curve (PDA)?"}
+    D -- "Yes" --> V1["VERIFY: Confirm the recipient intends to use a smart wallet"]
+    D -- "No" --> W1["IS_WALLET: Valid unfunded public key address"]
+
+    %% --- Existing account path ---
+    C -- "Yes" --> F{"Check program owner"}
+
+    F -- "Token Program / Token-2022" --> G{"Is token account for expected mint?"}
+    G -- "Yes" --> T1["IS_TOKEN_ACCOUNT: Send directly"]
+    G -- "No" --> R1["REJECT: Wrong account type or mint"]
+
+    F -- "System Program" --> H{"Is address off-curve?"}
+    H -- "No" --> W2["IS_WALLET: Derive ATA and send"]
+    H -- "Yes" --> V3["VERIFY: Confirm the recipient intends to use a smart wallet"]
+
+    F -- "Other Program" --> K{"Allowed by policy?"}
+    K -- "Yes" --> W3["IS_WALLET: Derive ATA and send"]
+    K -- "No" --> V2["VERIFY: Confirm the recipient intends to use a smart wallet"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="e4b04883fa03">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/e4b04883fa03-light.svg" alt="Address Verification Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/e4b04883fa03.svg" alt="Address Verification Flow" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/e4b04883fa03-sm-light.svg" alt="Address Verification Flow" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/e4b04883fa03-sm.svg" alt="Address Verification Flow" />
+</div>
+
+<p className="sol-caption">地址验证流程</p>
+
+<Steps titleSize="h3">
+<Step title="获取账户">
+
+使用该地址从网络获取账户详情。
+
+</Step>
+<Step title="账户不存在">
+
+如果该地址上不存在账户，请检查该地址是曲线上还是曲线外：
+
+- **曲线外（PDA）**：在创建 ATA 或发送 SPL 代币之前，需要对收款方进行明确验证。在没有现有账户的情况下，仅凭地址无法确定是哪个程序派生了该 PDA，也无法确定收款方的程序能否访问其 ATA。
+
+- **曲线上**：这是一个尚未注资的有效钱包地址（公钥）。派生 ATA，检查其是否存在，然后向其发送代币。如果 ATA 不存在，您必须制定策略来决定是否出资创建该 ATA。
+
+</Step>
+<Step title="账户存在">
+
+如果账户存在，请检查它归哪个程序所有：
+
+- **System Program**：这是标准钱包。派生 ATA，检查其是否存在，然后向其发送代币。如果 ATA 不存在，您必须制定策略来决定是否出资创建该 ATA。
+
+- **Token Program / Token-2022**：验证该账户是 token account（而非 mint account），并且持有您打算发送的代币（mint）。如果有效，则直接向该地址发送代币。如果它是 mint account，或是其他 mint 的 token account，则拒绝该地址。
+
+- **其他程序**：多签钱包等程序可以作为 token account 的所有者。需要用户确认其确实打算向智能钱包发送。
+
+  一些常见的智能钱包：
+
+| 钱包                                              | 程序地址                                                                                                                |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| [Squads](https://squads.xyz/)                       | [SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf](https://explorer.solana.com/address/SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf) |
+| [Swig](https://github.com/anagrambuild/swig-wallet) | [swigypWHEksbC64pWKwah1WTeh9JXwx8H1rJHLdbQMB](https://explorer.solana.com/address/swigypWHEksbC64pWKwah1WTeh9JXwx8H1rJHLdbQMB) |
+
+</Step>
+</Steps>
+
+## 演示
+
+以下示例仅展示地址验证逻辑，是用于说明的参考代码。
+
+<Note>
+  该演示没有展示如何派生 ATA 或构建发送代币的交易。示例代码请参阅 [token account](/developers/docs/tokens/basics/create-token-account#how-to-create-an-associated-token-account) 和 [代币转账](/developers/docs/tokens/basics/transfer-tokens) 文档。
+</Note>
+
+`validateAddress` 接收您打算发送的 mint 以及该 mint 对应的 token program。只有当 token account 在该程序下持有该 mint 时才会通过验证，因此在发送 PYUSD 时，USDC 账户会被拒绝。该演示使用四种可能的结果：
+
+| 结果              | 含义                                 | 操作                                                              |
+| ------------------- | --------------------------------------- | ------------------------------------------------------------------- |
+| `IS_WALLET`         | 有效的钱包地址                    | 派生并发送到 associated token account                         |
+| `IS_TOKEN_ACCOUNT`  | 预期 mint 的 token account     | 直接向该地址发送代币                                |
+| `USER_VERIFICATION` | 地址需要收款方确认 | 在发送 SPL 代币或为 ATA 注资之前，需要明确审核 |
+| `REJECT`            | 无效地址，或 mint 错误      | 请勿发送                                                         |
+
+随后，它通过 `canReceiveNativeSol`（仅限钱包）和 `canReceiveSplToken`（钱包或 token account）将每个结果映射为针对各类资产的可接受性。`USER_VERIFICATION` 结果不会被自动接受；您的应用应在发送 SPL 代币之前让用户确认其意图。Token account 会返回 `IS_TOKEN_ACCOUNT`，因此它可以接收 SPL 代币，但**不能**接收原生 SOL——正是这一区分避免了 SOL 被锁定。
+
+```ts Demo expandable
+
+import {
+  type Address,
+  type Rpc,
+  type GetAccountInfoApi,
+  createSolanaRpc,
+  fetchJsonParsedAccount,
+  isOffCurveAddress,
+  generateKeyPairSigner,
+  getProgramDerivedAddress
+} from "@solana/kit";
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+const defaultRpc = createSolanaRpc("https://api.mainnet.solana.com");
+
+const SYSTEM_PROGRAM = "11111111111111111111111111111111" as Address;
+const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" as Address;
+const TOKEN_2022_PROGRAM =
+  "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" as Address;
+
+// =============================================================================
+// Validation Function
+// =============================================================================
+
+/**
+ * Possible validation results for an input address.
+ */
+export type ValidationResult =
+  | { type: "IS_TOKEN_ACCOUNT" }
+  | { type: "IS_WALLET" }
+  | { type: "USER_VERIFICATION"; reason: string }
+  | { type: "REJECT"; reason: string };
+
+/**
+ * Validates an input address and classifies it as a wallet, token account,
+ * address requiring recipient verification, or invalid.
+ *
+ * @param inputAddress - The address to validate
+ * @param expectedMint - The mint you intend to send
+ * @param expectedTokenProgram - The token program that owns that mint
+ * @param rpc - Optional RPC client (defaults to mainnet)
+ * @returns Classification result:
+ *   - IS_WALLET: Valid wallet address
+ *   - IS_TOKEN_ACCOUNT: Token account for the expected mint
+ *   - USER_VERIFICATION: Require explicit review before sending SPL tokens
+ *   - REJECT: Invalid address for transfers, or a token account for another mint
+ */
+export async function validateAddress(
+  inputAddress: Address,
+  expectedMint: Address,
+  expectedTokenProgram: Address,
+  rpc: Rpc<GetAccountInfoApi> = defaultRpc
+): Promise<ValidationResult> {
+  const account = await fetchJsonParsedAccount(rpc, inputAddress);
+  // Log the account data for demo
+  console.log("\nAccount:", account);
+
+  // Account doesn't exist onchain
+  if (!account.exists) {
+    // An unfunded PDA may belong to a smart wallet, but the address
+    // alone cannot prove that its program can access a newly-created ATA.
+    if (isOffCurveAddress(inputAddress)) {
+      return {
+        type: "USER_VERIFICATION",
+        reason:
+          "Unfunded PDA: confirm the recipient is using a smart wallet and controls this address"
+      };
+    }
+    // On-curve = valid keypair address, treat as unfunded wallet
+    return { type: "IS_WALLET" };
+  }
+
+  // Account exists, check program owner
+  const owner = account.programAddress;
+
+  // A System Program account can be a standard wallet or an off-curve smart
+  // wallet. Require verification before automatically sending to the
+  // latter.
+  if (owner === SYSTEM_PROGRAM) {
+    if (isOffCurveAddress(inputAddress)) {
+      return {
+        type: "USER_VERIFICATION",
+        reason:
+          "Off-curve System Program account: confirm recipient is using a smart wallet"
+      };
+    }
+    return { type: "IS_WALLET" };
+  }
+
+  // Token Program or Token-2022, check if token account for the expected mint
+  if (owner === TOKEN_PROGRAM || owner === TOKEN_2022_PROGRAM) {
+    const data = account.data as {
+      mint?: string;
+      parsedAccountMeta?: { type?: string };
+    };
+
+    // Reject if not a token account (mint account)
+    if (data.parsedAccountMeta?.type !== "account") {
+      return {
+        type: "REJECT",
+        reason: "Not a token account"
+      };
+    }
+    // Reject a token account for another mint or token program
+    if (owner !== expectedTokenProgram || data.mint !== expectedMint) {
+      return {
+        type: "REJECT",
+        reason: `Token account holds ${data.mint}, not ${expectedMint}`
+      };
+    }
+    return { type: "IS_TOKEN_ACCOUNT" };
+  }
+
+  // An account owned by another program can be a smart wallet.
+  return {
+    type: "USER_VERIFICATION",
+    reason:
+      "Program-owned account: confirm the recipient is using a smart wallet"
+  };
+}
+
+/**
+ * Native SOL is only safe to send to a wallet. Any other account locks it.
+ */
+function canReceiveNativeSol(result: ValidationResult): boolean {
+  return result.type === "IS_WALLET";
+}
+
+/**
+ * SPL tokens can go to a wallet (via its ATA) or directly to a token account.
+ */
+function canReceiveSplToken(result: ValidationResult): boolean {
+  return result.type === "IS_WALLET" || result.type === "IS_TOKEN_ACCOUNT";
+}
+
+// =============================================================================
+// Examples
+// =============================================================================
+
+// Wallets
+const EXISTING_WALLET =
+  "H8sMJSCQxfKiFTCfDR3DUMLPwcRbM61LGFJ8N4dK3WjS" as Address;
+const NEW_WALLET = (await generateKeyPairSigner()).address;
+
+// Token accounts
+const USDC_TOKEN_ACCOUNT =
+  "3emsAVdmGKERbHjmGfQ6oZ1e35dkf5iYcS6U4CPKFVaa" as Address;
+const PYUSD_TOKEN_ACCOUNT =
+  "47od2TPRvqJipfPVWZdyenLEngPw8hC36nDxiLyvGsEP" as Address;
+
+// Token mints (should be rejected)
+const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" as Address;
+const PYUSD_MINT = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo" as Address;
+
+// PDA that doesn't exist (requires recipient verification)
+const [NON_EXISTENT_PDA] = await getProgramDerivedAddress({
+  programAddress: (await generateKeyPairSigner()).address,
+  seeds: ["seed"]
+});
+
+// Program account (requires recipient verification)
+const PROGRAM_ACCOUNT =
+  "p1exdMJcjVao65QdewkaZRUnU6VPSXhus9n2GzWfh98" as Address;
+
+async function runExample(
+  label: string,
+  address: Address,
+  expectedMint: Address = USDC_MINT,
+  expectedTokenProgram: Address = TOKEN_PROGRAM
+) {
+  console.log(`\n${"─".repeat(60)}`);
+  console.log(`Example: ${label}`);
+  console.log(`Input: ${address}`);
+  console.log(`Sending: ${expectedMint}`);
+  console.log(`${"─".repeat(60)}`);
+
+  const result = await validateAddress(
+    address,
+    expectedMint,
+    expectedTokenProgram
+  );
+  console.log("\nResult:", result);
+  console.log(
+    `Can receive SOL?   ${canReceiveNativeSol(result) ? "YES" : "NO"}`
+  );
+  console.log(
+    `Can receive token? ${canReceiveSplToken(result) ? "YES" : "NO"}`
+  );
+}
+
+console.log("\n" + "═".repeat(60));
+console.log("  IS_WALLET Examples");
+console.log("═".repeat(60));
+
+await runExample("Existing funded wallet", EXISTING_WALLET);
+await runExample("New wallet (unfunded)", NEW_WALLET);
+
+console.log("\n" + "═".repeat(60));
+console.log("  IS_TOKEN_ACCOUNT Examples");
+console.log("═".repeat(60));
+
+await runExample("USDC token account (Token Program)", USDC_TOKEN_ACCOUNT);
+await runExample(
+  "PYUSD token account (Token-2022)",
+  PYUSD_TOKEN_ACCOUNT,
+  PYUSD_MINT,
+  TOKEN_2022_PROGRAM
+);
+
+console.log("\n" + "═".repeat(60));
+console.log("  USER_VERIFICATION Examples");
+console.log("═".repeat(60));
+
+await runExample("Non-existent PDA", NON_EXISTENT_PDA);
+await runExample("Program account", PROGRAM_ACCOUNT);
+
+console.log("\n" + "═".repeat(60));
+console.log("  REJECT Examples");
+console.log("═".repeat(60));
+
+await runExample("USDC mint address", USDC_MINT);
+await runExample("PYUSD mint address", PYUSD_MINT, PYUSD_MINT, TOKEN_2022_PROGRAM);
+await runExample(
+  "USDC token account when sending PYUSD",
+  USDC_TOKEN_ACCOUNT,
+  PYUSD_MINT,
+  TOKEN_2022_PROGRAM
+);
+
+console.log("\n" + "═".repeat(60));
+console.log("  Done!");
+console.log("═".repeat(60) + "\n");
+```

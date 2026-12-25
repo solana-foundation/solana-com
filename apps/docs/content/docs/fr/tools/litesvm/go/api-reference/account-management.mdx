@@ -1,0 +1,225 @@
+---
+title: Gestion des comptes
+description: Méthodes de gestion des comptes, des soldes et du rent en Go
+anchorAliases:
+  account-methods: account-fields
+---
+
+Méthodes pour alimenter, lire et écrire des comptes.
+
+## Airdrop
+
+```go
+func (s *LiteSVM) Airdrop(pubkey solana.PublicKey, lamports uint64) error
+```
+
+Alimente un compte en lamports. Implémenté sous la forme d'un véritable transfert via le System Program
+depuis le faucet interne ; le destinataire doit donc pouvoir détenir le solde
+résultant.
+
+```go
+priv, err := solana.NewRandomPrivateKey()
+if err != nil {
+    t.Fatal(err)
+}
+payer := priv.PublicKey()
+
+// Airdrop 5 SOL
+if err := svm.Airdrop(payer, 5_000_000_000); err != nil {
+    t.Fatal(err)
+}
+```
+
+## Balance
+
+```go
+func (s *LiteSVM) Balance(pubkey solana.PublicKey) (uint64, bool, error)
+```
+
+Renvoie le solde en SOL du compte. La seconde valeur est `false` lorsque le compte
+n'existe pas, ce qui est différent de « le compte existe avec zéro lamport ».
+
+```go
+lamports, ok, err := svm.Balance(payer)
+if err != nil {
+    t.Fatal(err)
+}
+if !ok {
+    t.Log("account does not exist")
+} else {
+    t.Logf("balance: %d lamports (%.3f SOL)", lamports, float64(lamports)/1e9)
+}
+```
+
+## GetAccount
+
+```go
+func (s *LiteSVM) GetAccount(pubkey solana.PublicKey) *solana.Account
+```
+
+Récupère une copie du compte, ou `nil` si le compte n'existe pas.
+`*solana.Account` est une struct simple issue de
+[`gagliardetto/solana-go`](https://github.com/gagliardetto/solana-go) ; il n'y a donc
+rien à fermer, et modifier la valeur renvoyée ne change pas l'état de la SVM
+tant que vous ne la transmettez pas à `SetAccount`.
+
+```go
+acct := svm.GetAccount(payer)
+if acct == nil {
+    t.Fatal("account missing")
+}
+
+_ = acct.Lamports   // uint64
+_ = acct.Owner      // solana.PublicKey
+_ = acct.Executable // bool
+_ = acct.RentEpoch  // uint64
+_ = acct.Data       // []byte (copy)
+```
+
+### Champs du compte
+
+| Champ        | Type               | Description                       |
+| ------------ | ------------------ | --------------------------------- |
+| `Lamports`   | `uint64`           | Solde en SOL                       |
+| `Owner`      | `solana.PublicKey` | Programme propriétaire                    |
+| `Executable` | `bool`             | Indique si le compte est exécutable |
+| `RentEpoch`  | `uint64`           | Rent epoch                        |
+| `Data`       | `[]byte`           | Copie des données du compte          |
+
+## NewAccount
+
+```go
+func NewAccount(lamports uint64, data []byte, owner solana.PublicKey, executable bool, rentEpoch uint64) (*solana.Account, error)
+```
+
+Construit un `*solana.Account` à transmettre à `SetAccount`. Le résultat d'erreur vaut toujours
+`nil` ; un littéral composite tel que
+`&solana.Account{Lamports: rent, Data: payload, Owner: ownerProgramID}` remplit
+le même rôle.
+
+```go
+payload := []byte{1, 2, 3, 4}
+rent, err := svm.MinimumBalanceForRentExemption(len(payload))
+if err != nil {
+    t.Fatal(err)
+}
+
+acct, err := litesvm.NewAccount(rent, payload, ownerProgramID, false, 0)
+if err != nil {
+    t.Fatal(err)
+}
+t.Logf("account: %d lamports, owner %s", acct.Lamports, acct.Owner)
+```
+
+## SetAccount
+
+```go
+func (s *LiteSVM) SetAccount(pubkey solana.PublicKey, acct *solana.Account) error
+```
+
+Stocke une copie de `acct` à l'adresse `pubkey`, en remplaçant tout compte existant. La SVM conserve
+sa propre copie des données. Écrire à l'adresse d'un sysvar actualise ce sysvar, et un
+compte avec zéro lamport est supprimé au lieu d'être stocké.
+
+```go
+if err := svm.SetAccount(targetAddr, acct); err != nil {
+    t.Fatal(err)
+}
+```
+
+<Info>
+  `SetAccount` est nettement plus rapide que l'exécution de transactions lorsque vous devez simplement
+  préremplir de nombreux comptes pour un test. Assurez-vous que la valeur en lamports soit au
+  moins égale au minimum d'exemption de rent pour la taille des données.
+</Info>
+
+## MinimumBalanceForRentExemption
+
+```go
+func (s *LiteSVM) MinimumBalanceForRentExemption(dataLen int) (uint64, error)
+```
+
+Calcule le nombre de lamports requis pour qu'un compte dont les données ont la longueur donnée soit
+exempté de rent.
+
+```go
+for _, size := range []int{0, 100, 1024} {
+    min, err := svm.MinimumBalanceForRentExemption(size)
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("%4d bytes -> %d lamports", size, min)
+}
+```
+
+## Gestion des programmes
+
+### AddProgram
+
+```go
+func (s *LiteSVM) AddProgram(programID solana.PublicKey, programBytes []byte) error
+```
+
+Charge un programme SBF à partir d'octets en mémoire.
+
+```go
+bytes, err := os.ReadFile("./target/deploy/my_program.so")
+if err != nil {
+    t.Fatal(err)
+}
+if err := svm.AddProgram(programID, bytes); err != nil {
+    t.Fatal(err)
+}
+```
+
+### AddProgramFromFile
+
+```go
+func (s *LiteSVM) AddProgramFromFile(programID solana.PublicKey, path string) error
+```
+
+Charge un programme SBF à partir du chemin d'un fichier `.so`.
+
+```go
+if err := svm.AddProgramFromFile(programID, "./target/deploy/my_program.so"); err != nil {
+    t.Fatal(err)
+}
+```
+
+### AddProgramWithLoader
+
+```go
+func (s *LiteSVM) AddProgramWithLoader(programID solana.PublicKey, programBytes []byte, loader solana.PublicKey) error
+```
+
+Charge un programme SBF avec un loader spécifique. Utile pour tester avec une
+version de loader BPF non par défaut.
+
+## Configuration de comptes par lot
+
+Pour les tests qui nécessitent de nombreux comptes préremplis, bouclez sur `SetAccount` :
+
+```go
+const N = 10
+for i := 0; i < N; i++ {
+    pk := solana.NewWallet().PublicKey()
+    data := []byte{byte(i)}
+    rent, err := svm.MinimumBalanceForRentExemption(len(data))
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    acct, err := litesvm.NewAccount(rent, data, owner, false, 0)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if err := svm.SetAccount(pk, acct); err != nil {
+        t.Fatal(err)
+    }
+}
+```
+
+<Info>
+  `SetAccount` copie les données du compte ; vous pouvez donc réutiliser ou modifier `acct` après
+  l'appel sans affecter la SVM.
+</Info>

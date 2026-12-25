@@ -96,7 +96,7 @@ const Button = ({
 
   const liftClasses = isDisabled
     ? ""
-    : "transition-[box-shadow,transform] duration-[250ms] ease-[ease] [&:not([disabled])]:hover:![box-shadow:0_1rem_2.5rem_rgba(35,35,35,0.1),0_0.5rem_1rem_-0.75rem_rgba(35,35,35,0.1)] [&:not([disabled])]:hover:-translate-y-[3px] [&:not([disabled])]:focus:-translate-y-[3px]";
+    : "transition-[box-shadow,transform] [transition-duration:250ms] [transition-timing-function:ease] [&:not([disabled])]:hover:![box-shadow:0_1rem_2.5rem_rgba(35,35,35,0.1),0_0.5rem_1rem_-0.75rem_rgba(35,35,35,0.1)] [&:not([disabled])]:hover:-translate-y-[3px] [&:not([disabled])]:focus:-translate-y-[3px]";
 
   const noBorderClass =
     noBorder || variant === "captioned" ? "!border-transparent" : "";

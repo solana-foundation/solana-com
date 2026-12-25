@@ -1,0 +1,155 @@
+---
+title: "SolanaにおけるERC4337: プロトコルに組み込まれたアカウントアブストラクション"
+sidebarTitle: "ERC4337: アカウントアブストラクション"
+description: "ERC4337のバンドラー、ペイマスター、スマートアカウントを、Solanaの手数料支払者、複数instructionsのトランザクション、PDAベースのウォレットに対応づけます。"
+type: guide
+---
+
+ERC4337では、バンドラー、EntryPointコントラクト、ペイマスターを追加することで、スマートアカウントが柔軟に手数料を支払い、複数の呼び出しをまとめて実行できるようになります。Solanaのトランザクションは、手数料支払者の分離、複数の署名者、複数のinstructionsにすでに対応しています。このガイドでは、ERC4337の各コンポーネントがSolanaでは何に当たるのかを対応づけて説明します。
+
+## ERC4337がEthereumに追加するもの [#what-erc4337-adds]
+
+Ethereumでは、トランザクションを開始してガスを支払えるのは外部所有アカウント(EOA)だけです。マルチシグ、リカバリー、支出ルールを備えたコントラクトウォレットであっても、実行のきっかけにはEOAが必要です。ERC4337は、並行するトランザクションパイプラインを追加することで、プロトコルを変更せずにこの制約を回避します。
+
+<Steps>
+<Step title="ユーザーがUserOperationに署名">
+
+スマートアカウントの所有者が、トランザクションに似たリクエストであるUserOperationに署名します。
+
+</Step>
+<Step title="バンドラーが収集">
+
+バンドラーは専用のmempoolを監視し、複数のUserOperationを1つのトランザクションにまとめます。
+
+</Step>
+<Step title="EntryPointが検証">
+
+シングルトンコントラクトが各スマートアカウントを呼び出し、署名とルールを確認します。
+
+</Step>
+<Step title="ペイマスターが支払い">
+
+オプションのペイマスターコントラクトがガスを負担し、その後で呼び出しが実行されます。
+
+</Step>
+</Steps>
+
+## Solanaにおける ERC4337 のコンポーネント [#solana-equivalents]
+
+Solanaでは並行パイプラインは不要です。ERC4337の各コンポーネントは、トランザクションのフィールド、または自分で書くプログラムに対応します。
+
+| ERC4337 | Solana | 対応のしかた |
+| --- | --- | --- |
+| UserOperation | トランザクション | 通常のトランザクションが、すでに複数のinstructionsと署名者を含められます。 |
+| バンドラーと代替mempool | 不要 | RPCノードが、現在および次のリーダーにトランザクションを転送します。 |
+| EntryPointコントラクト | ランタイム | ランタイムがすべての署名を検証し、トランザクションが呼び出すプログラムに署名者の権限を渡します。 |
+| ペイマスター | 手数料支払者 | System Programが所有する任意のアカウントが手数料支払者として署名できます。ユーザー自身である必要はありません。 |
+| スマートアカウント | PDAを使うウォレットプログラム | プログラムは、自身が導出したアドレスに資産を保持し、ルールを満たした場合にそのアドレスの代わりに署名します。 |
+| バッチ呼び出し | 複数のinstructions | 1つのトランザクションが、instructionsを順番に、かつアトミックに実行します。 |
+| セッションキー | ウォレットの状態に保存される権限限定キー | ウォレットプログラムが、制限付きの一時キーを保存し、各instructionで制限を確認します。 |
+| パスキー署名者 | 署名検証プログラム | ウォレットプログラムは、同じトランザクション内の署名検証instructionを確認することで、secp256r1署名を受け付けられます。 |
+
+## ペイマスターなしで手数料をスポンサーする [#sponsor-fees]
+
+Solanaのトランザクションには必ず手数料支払者が指定され、それは常に最初の署名者です。[トランザクションをスポンサーする](/developers/docs/core/fees/fee-sponsorship)には、サービス側が自分のアカウントを手数料支払者に設定します。ユーザーは手数料のためのSOLを持つ必要がなく、スポンサーはトランザクションで作成されるアカウントのrentデポジットも負担できます。
+
+<Steps>
+<Step title="アプリがトランザクションを構築">
+
+スポンサーを手数料支払者に設定し、ユーザーのinstructionsを追加します。
+
+</Step>
+<Step title="ユーザーが署名">
+
+ユーザーの署名が、資産の移動を承認します。
+
+</Step>
+<Step title="スポンサーが署名">
+
+スポンサーの署名が、手数料の支払いを承認します。
+
+</Step>
+<Step title="送信">
+
+ネットワークは、スポンサーのアカウントに手数料を課金します。
+
+</Step>
+</Steps>
+
+<Warning>
+
+**手数料支払者として署名する前に検証する**
+
+クライアントから送られたものを何でも署名するスポンサーは、資金を使い果たされるおそれがあります。トランザクションの内容を確認し、触れてよいプログラムと金額を制限し、ユーザーごとにレート制限をかけてください。[Kora](/developers/docs/tools/kora)は、こうしたチェックを行う手数料支払者サービスです。
+
+</Warning>
+
+## PDAでスマートウォレットを構築する [#smart-wallets]
+
+ERC4337のスマートアカウントに相当するSolanaの仕組みは、[Program Derived Addresses (PDAs)](/developers/docs/core/pda)を制御するプログラムです。PDAには秘密鍵がありません。PDAを導出したプログラムだけが、`invoke_signed`を使ったcross-program invocationを通じて、そのPDAの代わりに署名できます。
+
+```mermaid
+flowchart TD
+    P["Wallet program<br/>Checks the rules, then signs for its PDAs"]
+    P -->|owns| P0["Wallet state<br/>Owners, thresholds, limits"]
+    P -->|owns| P1["Vault PDA<br/>Holds SOL and token accounts"]
+    P -->|owns| P2["Session account<br/>A temporary key and its scope"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="b7ba00ced059">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/b7ba00ced059-light.svg" alt="One wallet program serves every user. Each wallet is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/b7ba00ced059.svg" alt="One wallet program serves every user. Each wallet is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/b7ba00ced059-sm-light.svg" alt="One wallet program serves every user. Each wallet is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/b7ba00ced059-sm.svg" alt="One wallet program serves every user. Each wallet is a set of accounts." />
+</div>
+
+<p className="sol-caption">1つのウォレットプログラムがすべてのユーザーに対応します。各ウォレットは、アカウントの集合です。</p>
+
+ERC4337のアカウントが`validateUserOp`で実装するルールは、ウォレットプログラムのinstructionsに記述します。
+
+- **マルチシグ:** プログラムがボールトの代わりに署名する前に、保存されている所有者のうち、しきい値以上の人数の署名を必須にします。
+- **支出制限:** ウォレットの状態で期間ごとの金額を追跡し、上限を超えるinstructionsを拒否します。
+- **リカバリー:** ガーディアンが、一定の遅延期間を経てから所有者キーを置き換えられるようにします。
+- **セッションキー:** 有効期限が切れるまで、限定されたinstructionsに対してのみ一時キーを受け付けます。
+
+<Note>
+
+**プログラムはトランザクションを開始できません**
+
+トランザクションの送信と支払いは、常に外部の署名者(ユーザー、リレイヤー、またはバックエンドサービス)が行います。ウォレットプログラムは、そのトランザクションから呼び出されたときに動作します。
+
+</Note>
+
+## 比較 [#comparison]
+
+| カテゴリ | ERC4337を使うEthereum | Solana |
+| --- | --- | --- |
+| 実現される場所 | プロトコルの上に載る標準: バンドラー、EntryPoint、ペイマスター | トランザクション形式とランタイム |
+| 手数料の支払者 | アカウント自身、またはペイマスターコントラクト | 手数料支払者として署名する任意のSystem Programアカウント |
+| バッチ処理 | スマートアカウントがバッチを実行 | 1つのトランザクションに複数のinstructions |
+| カスタム検証 | 各スマートアカウントの`validateUserOp` | PDAの代わりに署名する前に行う、ウォレットプログラム内のチェック |
+| コードと状態 | スマートアカウントのコントラクト内にまとまっている | 共有プログラムと、ウォレットごとのアカウント |
+| トランザクションの開始 | バンドラーがアカウントの代わりに送信 | 外部の署名者が送信 |
+
+## 次のステップ [#next-steps]
+
+<Columns cols={3}>
+<Card title="Complete Guideのアカウント" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#accounts">
+
+アカウントの所有権、PDA、アカウントアブストラクションを復習します。
+
+</Card>
+<Card title="手数料スポンサー" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+スポンサー付き送金のテスト済みの例を確認します。
+
+</Card>
+<Card title="SolanaにおけるEIP-2612" href="/developers/docs/migrate-to-solana/ethereum/standards/eip2612">
+
+permit署名を1つのトランザクションに置き換えます。
+
+</Card>
+</Columns>

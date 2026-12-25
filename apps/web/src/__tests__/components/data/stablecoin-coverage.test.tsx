@@ -12,10 +12,7 @@ import {
   shortenAddress,
   StablecoinCoverageTable,
 } from "@/app/[locale]/data/stablecoin-coverage";
-import type {
-  StablecoinCoverageProvider,
-  StablecoinCoverageRow,
-} from "@/app/[locale]/data/stablecoin-coverage-data";
+import type { StablecoinCoverageRow } from "@/app/[locale]/data/stablecoin-coverage-data";
 
 let messages: AbstractIntlMessages;
 
@@ -26,6 +23,15 @@ beforeAll(async () => {
 const tableName =
   "Stablecoins on Solana with a median circulating supply above $1M, and the data providers that cover each one";
 
+const providers = [
+  "Allium",
+  "Blockworks",
+  "DeFiLlama",
+  "Dune",
+  "Token Terminal",
+  "Top Ledger",
+];
+
 const rows: StablecoinCoverageRow[] = Array.from(
   { length: 25 },
   (_, index) => ({
@@ -34,6 +40,7 @@ const rows: StablecoinCoverageRow[] = Array.from(
       Blockworks: false,
       DeFiLlama: index < 5,
       Dune: index % 5 === 0,
+      "Token Terminal": false,
       "Top Ledger": false,
     },
     mintAddress: `Mint${String(index).padStart(2, "0")}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`,
@@ -46,12 +53,16 @@ function renderTable(
   props: {
     error?: Error;
     isLoading?: boolean;
-    providers?: StablecoinCoverageProvider[];
+    providers?: string[];
   } = {},
 ) {
   render(
     <NextIntlClientProvider locale="en" messages={messages}>
-      <StablecoinCoverageTable rows={tableRows} {...props} />
+      <StablecoinCoverageTable
+        providers={providers}
+        rows={tableRows}
+        {...props}
+      />
     </NextIntlClientProvider>,
   );
 }
@@ -134,7 +145,7 @@ describe("StablecoinCoverageTable", () => {
     const table = screen.getByRole("table", { name: tableName });
     const firstRow = within(table).getByRole("row", { name: /TOKEN0 / });
     expect(within(firstRow).getAllByText("Covered")).toHaveLength(3);
-    expect(within(firstRow).getAllByText("Not covered")).toHaveLength(2);
+    expect(within(firstRow).getAllByText("Not covered")).toHaveLength(3);
   });
 
   it("shows the shortened mint when a stablecoin has no token name", () => {
@@ -223,31 +234,50 @@ describe("stablecoin coverage helpers", () => {
       "Blockworks",
       "DeFiLlama",
       "Dune",
+      "Token Terminal",
       "Top Ledger",
     ];
     expect(
-      getVisibleCoverageProviders(new Set(["DeFiLlama", "Dune"]), available),
+      getVisibleCoverageProviders(
+        providers,
+        new Set(["DeFiLlama", "Dune"]),
+        available,
+      ),
     ).toEqual(["DeFiLlama", "Dune"]);
-    expect(getVisibleCoverageProviders(new Set(available), available)).toEqual([
-      "Allium",
+    expect(
+      getVisibleCoverageProviders(providers, new Set(available), available),
+    ).toEqual(providers);
+  });
+
+  it("keeps providers the selector doesn't list, e.g. before it loads", () => {
+    expect(getVisibleCoverageProviders(providers, new Set(), [])).toEqual(
+      providers,
+    );
+    expect(
+      getVisibleCoverageProviders(providers, new Set(["Dune"]), [
+        "Allium",
+        "Dune",
+      ]),
+    ).toEqual([
       "Blockworks",
       "DeFiLlama",
       "Dune",
+      "Token Terminal",
       "Top Ledger",
     ]);
   });
 
-  it("keeps providers the selector doesn't list, e.g. before it loads", () => {
-    expect(getVisibleCoverageProviders(new Set(), [])).toEqual([
-      "Allium",
-      "Blockworks",
-      "DeFiLlama",
-      "Dune",
-      "Top Ledger",
-    ]);
+  it("only shows providers the coverage response lists", () => {
     expect(
-      getVisibleCoverageProviders(new Set(["Dune"]), ["Allium", "Dune"]),
-    ).toEqual(["Blockworks", "DeFiLlama", "Dune", "Top Ledger"]);
+      getVisibleCoverageProviders(
+        ["Allium", "Dune"],
+        new Set(["Allium", "Artemis", "Dune"]),
+        ["Allium", "Artemis", "Dune"],
+      ),
+    ).toEqual(["Allium", "Dune"]);
+    expect(getVisibleCoverageProviders([], new Set(["Allium"]), [])).toEqual(
+      [],
+    );
   });
 
   it("shortens mint addresses", () => {

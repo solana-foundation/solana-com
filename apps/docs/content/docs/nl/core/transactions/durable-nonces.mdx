@@ -1,0 +1,104 @@
+---
+title: Durable Nonces
+sidebarTitle: "Durable nonces"
+description:
+  Hoe durable nonces werken op Solana voor offline ondertekenen en vertraagde indiening van transacties, inclusief de levenscyclus van nonces, detectie, validatie en gedrag bij fouten.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/builtin-programs
+---
+
+import DurableNonce from "/snippets/examples/cookbook/transactions/durable-nonce/durable-nonce.mdx";
+
+<Info>
+  **Samenvatting**
+
+  Durable nonce-transacties vervangen de recente blockhash door een opgeslagen nonce-waarde, waardoor het 150-slot-verloopvenster van een transactie vervalt. Hierdoor kun je offline ondertekenen en later indienen.
+</Info>
+
+<Warning>
+  Durable nonces worden mogelijk in een toekomstige release afgeschaft. Zie [de SIMD-discussie](https://github.com/solana-foundation/solana-improvement-documents/discussions/415)
+  voor details.
+</Warning>
+
+## Durable nonces
+
+Een durable nonce-transactie vervangt de recente blockhash door een opgeslagen nonce-waarde, waardoor het 150-slot-verloopvenster vervalt. Hierdoor kun je offline ondertekenen en later indienen.
+
+### Hoe nonce-transacties werken
+
+Een nonce-account is een account dat eigendom is van het System Program en een
+`State::Initialized`-waarde opslaat met drie velden: een **authority**-pubkey
+(wie de nonce mag voortzetten), een **durable nonce**-waarde (een hash afgeleid van een
+recente blockhash) en **lamports per signature** (het tarief dat gold toen de nonce
+voor het laatst werd voortgezet).
+
+Een durable nonce gebruiken:
+
+1. Maak een nonce-account aan en initialiseer het met `CreateAccount` +
+   `InitializeNonceAccount`
+2. Bouw de transactie met `AdvanceNonceAccount` als **eerste
+   instructie** en de nonce-waarde als `recent_blockhash`
+3. Onderteken de transactie (dit kan offline, omdat de nonce niet verloopt)
+4. Dien in wanneer je er klaar voor bent
+
+### Een nonce-account aanmaken en gebruiken
+
+Dit voorbeeld maakt een nonce-account aan, leest de opgeslagen nonce uit en gebruikt die
+nonce om een SOL-overboeking te versturen. Het gebruikt een lokale validator, zodat de betaler
+automatisch kan worden gefinancierd.
+
+<DurableNonce />
+
+`setTransactionMessageLifetimeUsingDurableNonce` stelt de opgeslagen nonce in als
+levensduur van de transactie en voegt de vereiste `AdvanceNonceAccount`-instructie
+vooraan toe. Voeg de overige instructies van de transactie toe nadat je de durable
+nonce-levensduur hebt toegepast, zodat de advance-instructie de eerste blijft.
+
+Nadat deze transactie is verwerkt, bevat het nonce-account een nieuwe waarde.
+Haal het account opnieuw op voordat je een volgende transactie bouwt; een transactie die is ondertekend
+met de vorige nonce kan niet opnieuw worden ingediend.
+
+### Nonce-detectie
+
+De runtime detecteert nonce-transacties door te controleren of de eerste instructie
+(index
+[`NONCED_TX_MARKER_IX_INDEX`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L20)
+= 0) een aanroep is naar het System Program met de `AdvanceNonceAccount`-instructie.
+Het nonce-account moet het eerste account van die instructie zijn en
+moet beschrijfbaar zijn. Zie
+[`get_durable_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L89-L121).
+
+### Nonce-validatieproces
+
+Wanneer de `recent_blockhash` van een transactie niet wordt gevonden in de `BlockhashQueue`,
+controleert de validator via
+[`check_transaction_age`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L152-L180) of het een geldige nonce-transactie is:
+
+1. De opgeslagen `durable_nonce` van de nonce moet verschillen van de volgende durable nonce
+   (afgeleid van de huidige blockhash). Zo wordt gegarandeerd dat de nonce nog niet
+   in dit blok is gebruikt
+2. Het nonce-account moet zijn geladen en moeten worden geparseerd als `State::Initialized`
+3. De opgeslagen `durable_nonce` moet overeenkomen met de `recent_blockhash` van de transactie
+
+De controle op de handtekening van de nonce-authority vindt later plaats
+([`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729)).
+
+Als alle controles slagen, wordt de nonce vóór het begin van de uitvoering voortgezet naar de volgende durable nonce-waarde.
+Bij een mislukte uitvoering worden de voortgezette nonce en de fee payer, na aftrek van de
+fee, nog steeds vastgelegd (zodat replay wordt voorkomen terwijl er toch fees worden geïnd).
+
+### Gedrag bij nonce-fouten
+
+Als een nonce-transactie **de validatie niet doorstaat** (nonce al gebruikt, authority niet
+ondertekend, account niet gevonden), wordt de hele transactie verworpen. Er worden geen fees
+geïnd en er zijn geen statuswijzigingen.
+
+Als een nonce-transactie **de validatie doorstaat maar de uitvoering mislukt** (een instructie
+geeft een fout terug), wordt de nonce toch voortgezet en worden er toch fees geïnd.
+Zo wordt voorkomen dat de transactie opnieuw wordt afgespeeld en krijgt de validator
+zijn vergoeding.

@@ -1,0 +1,178 @@
+---
+title: "ERC4337 su Solana: l'astrazione degli account nel protocollo"
+sidebarTitle: "ERC4337: astrazione degli account"
+description: "Associa bundler, paymaster e smart account ERC4337 ai fee payer di Solana, alle transazioni con più istruzioni e ai wallet basati su PDA."
+type: guide
+---
+
+ERC4337 aggiunge bundler, un contratto EntryPoint e paymaster in modo che gli smart
+account possano pagare le commissioni in modo flessibile ed eseguire chiamate in batch. Le transazioni di Solana
+supportano già un fee payer separato, più firmatari e più istruzioni. Questa
+guida associa ogni componente di ERC4337 a ciò che si usa su Solana.
+
+## Cosa aggiunge ERC4337 a Ethereum [#what-erc4337-adds]
+
+Su Ethereum, solo un externally owned account (EOA) può avviare una transazione e
+pagarne il gas. Un wallet basato su contratto con multisig, recupero o regole di spesa ha comunque
+bisogno di un EOA che lo attivi. ERC4337 aggira questo limite senza modificare il
+protocollo, aggiungendo una pipeline di transazioni parallela:
+
+<Steps>
+<Step title="L'utente firma una UserOperation">
+
+Il proprietario dello smart account firma una UserOperation, una richiesta simile a una transazione.
+
+</Step>
+<Step title="Il bundler la raccoglie">
+
+I bundler monitorano una mempool separata e raggruppano le UserOperation in un'unica transazione.
+
+</Step>
+<Step title="L'EntryPoint valida">
+
+Un contratto singleton chiama ogni smart account per verificare la firma e le regole.
+
+</Step>
+<Step title="Il paymaster paga">
+
+Un contratto paymaster opzionale copre il gas, quindi la chiamata viene eseguita.
+
+</Step>
+</Steps>
+
+## I componenti ERC4337 su Solana [#solana-equivalents]
+
+Solana non richiede una pipeline parallela. Ogni componente di ERC4337 corrisponde a un campo
+della transazione o a un programma che scrivi tu.
+
+| ERC4337 | Solana | Come si associa |
+| --- | --- | --- |
+| UserOperation | Una transazione | Una normale transazione contiene già più istruzioni e più firmatari. |
+| Bundler e mempool alternativa | Non necessari | Un nodo RPC inoltra la transazione ai leader attuali e a quelli successivi. |
+| Contratto EntryPoint | Il runtime | Il runtime verifica ogni firma e trasmette i privilegi di firmatario ai programmi chiamati dalla transazione. |
+| Paymaster | Fee payer | Qualsiasi account di proprietà della System Program può firmare come fee payer. Non deve necessariamente essere l'utente. |
+| Smart account | Un programma wallet con PDA | Un programma custodisce gli asset in indirizzi che deriva e firma per loro quando le sue regole sono soddisfatte. |
+| Chiamate in batch | Più istruzioni | Una transazione esegue le sue istruzioni in ordine e in modo atomico. |
+| Session key | Una chiave con ambito limitato nello stato del wallet | Il programma wallet memorizza una chiave temporanea con dei limiti e li verifica a ogni istruzione. |
+| Firmatari con passkey | Programmi di verifica delle firme | Un programma wallet può accettare firme secp256r1 controllando l'istruzione di verifica della firma nella stessa transazione. |
+
+## Sponsorizzare le commissioni senza un paymaster [#sponsor-fees]
+
+Ogni transazione Solana indica un fee payer, che è sempre il primo firmatario.
+Per [sponsorizzare una transazione](/developers/docs/core/fees/fee-sponsorship), il tuo
+servizio imposta il proprio account come fee payer. L'utente non ha bisogno di SOL per la
+commissione, e lo sponsor può anche finanziare il deposito di rent per qualsiasi account che la
+transazione crea.
+
+<Steps>
+<Step title="L'app costruisce la transazione">
+
+Imposta lo sponsor come fee payer e aggiunge le istruzioni dell'utente.
+
+</Step>
+<Step title="L'utente firma">
+
+La firma dell'utente autorizza il trasferimento dei suoi asset.
+
+</Step>
+<Step title="Lo sponsor firma">
+
+La firma dello sponsor autorizza il pagamento della commissione.
+
+</Step>
+<Step title="Invio">
+
+La rete addebita la commissione sull'account dello sponsor.
+
+</Step>
+</Steps>
+
+<Warning>
+
+**Valida prima di firmare come fee payer**
+
+Uno sponsor che firma qualsiasi cosa gli invii un client può essere svuotato. Controlla cosa fa la
+transazione, limita i programmi e gli importi che può toccare e applica un rate limit
+a ogni utente. [Kora](/developers/docs/tools/kora) è un servizio di fee payer che
+applica questi controlli.
+
+</Warning>
+
+## Creare uno smart wallet con le PDA [#smart-wallets]
+
+L'equivalente su Solana di uno smart account ERC4337 è un programma che controlla
+le [Program Derived Address (PDA)](/developers/docs/core/pda). Una PDA non ha
+chiave privata. Solo il programma che l'ha derivata può firmare per essa, tramite una
+Cross Program Invocation con `invoke_signed`.
+
+```mermaid
+flowchart TD
+    P["Wallet program<br/>Checks the rules, then signs for its PDAs"]
+    P -->|owns| P0["Wallet state<br/>Owners, thresholds, limits"]
+    P -->|owns| P1["Vault PDA<br/>Holds SOL and token accounts"]
+    P -->|owns| P2["Session account<br/>A temporary key and its scope"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="b7ba00ced059">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/b7ba00ced059-light.svg" alt="One wallet program serves every user. Each wallet is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/b7ba00ced059.svg" alt="One wallet program serves every user. Each wallet is a set of accounts." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/b7ba00ced059-sm-light.svg" alt="One wallet program serves every user. Each wallet is a set of accounts." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/b7ba00ced059-sm.svg" alt="One wallet program serves every user. Each wallet is a set of accounts." />
+</div>
+
+<p className="sol-caption">Un unico programma wallet serve tutti gli utenti. Ogni wallet è un insieme di account.</p>
+
+Le regole che gli account ERC4337 implementano in `validateUserOp` risiedono nelle istruzioni
+del programma wallet:
+
+- **Multisig:** richiedi che una soglia dei proprietari memorizzati firmi prima che il
+  programma firmi per il vault.
+- **Limiti di spesa:** traccia gli importi per periodo nello stato del wallet e rifiuta le
+  istruzioni che li superano.
+- **Recupero:** consenti ai guardian di sostituire le chiavi dei proprietari dopo un ritardo.
+- **Session key:** accetta una chiave temporanea per un insieme limitato di istruzioni
+  fino alla sua scadenza.
+
+<Note>
+
+**Un programma non può avviare una transazione**
+
+È sempre un firmatario esterno a inviare e pagare la transazione: l'utente, un
+relayer o un servizio backend. Il programma wallet agisce quando quella transazione
+lo chiama.
+
+</Note>
+
+## Confronto diretto [#comparison]
+
+| Categoria | Ethereum con ERC4337 | Solana |
+| --- | --- | --- |
+| Dove risiede | Uno standard sopra il protocollo: bundler, EntryPoint, paymaster | Formato della transazione e runtime |
+| Chi paga le commissioni | L'account o un contratto paymaster | Qualsiasi account della System Program che firma come fee payer |
+| Batching | Lo smart account esegue un batch | Più istruzioni in una sola transazione |
+| Validazione personalizzata | `validateUserOp` in ogni smart account | Controlli in un programma wallet prima che firmi per una PDA |
+| Codice e stato | Insieme nel contratto dello smart account | Un programma condiviso più account per ogni wallet |
+| Avvio di una transazione | Un bundler la invia per conto dell'account | La invia un firmatario esterno |
+
+## Passaggi successivi [#next-steps]
+
+<Columns cols={3}>
+<Card title="Gli account nella Guida completa" href="/developers/docs/migrate-to-solana/ethereum/complete-guide#accounts">
+
+Rivedi la proprietà degli account, le PDA e l'astrazione degli account.
+
+</Card>
+<Card title="Sponsorizzazione delle commissioni" href="/developers/docs/core/fees/fee-sponsorship" arrow>
+
+Guarda un esempio testato di trasferimento sponsorizzato.
+
+</Card>
+<Card title="EIP-2612 su Solana" href="/developers/docs/migrate-to-solana/ethereum/standards/eip2612">
+
+Sostituisci le firme permit con una sola transazione.
+
+</Card>
+</Columns>

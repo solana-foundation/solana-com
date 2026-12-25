@@ -31,6 +31,12 @@ export const upgradeDiagramOptions = [
       "The three routes out of a proposed block and the certificate each produces",
   },
   {
+    label: "fast leader handover",
+    value: "flh-handover",
+    description:
+      "How a leader switches parents mid-window, leaving two banks in one slot",
+  },
+  {
     label: "account data copies vs direct mapping",
     value: "dm-copy-paths",
     description:
@@ -54,6 +60,18 @@ export const upgradeDiagramOptions = [
     description: "Where the authorized instructions run in each implementation",
   },
   {
+    label: "RPC 2.0: data flow",
+    value: "rpc-data-flow",
+    description:
+      "How chain data reaches Cloudbreak and Superbank in an operator deployment",
+  },
+  {
+    label: "RPC 2.0: request routing",
+    value: "rpc-request-routing",
+    description:
+      "Which service answers each JSON-RPC method before and after Agave v5.0",
+  },
+  {
     label: "loaded account bytes running total",
     value: "tx-account-bytes",
     description:
@@ -69,6 +87,12 @@ export const upgradeDiagramOptions = [
     label: "transaction wire layout",
     value: "tx-wire-layout",
     description: "Byte layout of legacy, v0 and v1 transactions compared",
+  },
+  {
+    label: "v1 vs v2 transaction layout",
+    value: "pq-tx-v2-layout",
+    description:
+      "Where v2 differs from v1, and one ML-DSA-44 signer to scale against the size limit",
   },
 ] as const;
 

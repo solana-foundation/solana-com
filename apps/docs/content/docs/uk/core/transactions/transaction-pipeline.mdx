@@ -1,0 +1,306 @@
+---
+title: Конвеєр транзакцій
+sidebarTitle: "Конвеєр транзакцій"
+description:
+  "Як обробляються транзакції Solana від надсилання до коміту: повний 8-етапний конвеєр валідації, читання деталей транзакції з мережі та поширені помилки валідації."
+type: reference
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/durable-nonces
+  - /developers/docs/core/fees/fee-structure
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
+---
+
+<Info>
+  **Підсумок**
+
+  Транзакції проходять 8 етапів: отримання, sigverify, санітизація, перевірки
+  бюджету та віку, валідація платника комісії, завантаження акаунтів,
+  виконання інструкцій і коміт.
+</Info>
+
+## Конвеєр обробки транзакцій
+
+Коли транзакція надходить до validator, вона проходить низку етапів валідації
+та виконання. Нижче описано повний конвеєр від отримання до коміту з
+посиланнями на вихідні файли клієнта validator
+[agave](https://github.com/anza-xyz/agave/tree/v3.1.8).
+
+### 1. Отримання та десеріалізація
+
+Validator отримує байти транзакції через UDP/QUIC. Необроблені байти мають
+вміститися в один пакет (`PACKET_DATA_SIZE` = 1232 байти). Байти
+десеріалізуються у `VersionedTransaction`, що містить масив підписів і
+`VersionedMessage` (legacy або v0).
+
+[Формат v1](/developers/docs/core/transactions/versioned-transactions#v1-format) підвищує
+ліміт до 4096 байтів. QUIC не обмежує розмір потоку, тому транзакція v1, що
+перевищує MTU, під час прийому розбивається на кілька QUIC-фреймів, а не
+відхиляється.
+
+### 2. Перевірка підписів (sigverify)
+
+Підписи перевіряються на
+[етапі sigverify](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs)
+ще до того, як транзакція потрапляє на етап banking. Для кожного підпису з
+індексом `i` верифікатор перевіряє Ed25519(`signatures[i]`, `account_keys[i]`,
+`message_bytes`). Якщо будь-який підпис недійсний, пакет відкидається.
+
+Перевірка розпаралелена: validator розбиває пакети на частини по
+[`VERIFY_PACKET_CHUNK_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/perf/src/sigverify.rs#L27)
+(128) і обробляє їх паралельно.
+
+### 3. Санітизація
+
+Десеріалізована транзакція санітизується для створення
+`SanitizedTransaction` (або
+[`RuntimeTransaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/runtime_transaction.rs#L31)).
+Санітизація перевіряє структурні інваріанти:
+
+- Кількість підписів збігається з `num_required_signatures` у заголовку
+- Усі `program_id_index` та `account_indices` інструкцій перебувають у межах допустимого діапазону
+- Платник комісії (акаунт з індексом 0) є підписантом із правом запису
+
+Обгортка `RuntimeTransaction` кешує попередньо обчислені метадані з
+[`TransactionMeta`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime-transaction/src/transaction_meta.rs#L38-L44):
+хеш повідомлення, прапорець голосової транзакції, кількість підписів
+прекомпайлів (Ed25519/secp256k1/secp256r1), деталі інструкцій compute budget і
+загальну довжину instruction data.
+
+### 4. Перевірка compute budget, віку та кешу статусів
+
+Метод
+[`check_transactions`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L55-L69)
+виконує для кожної транзакції кілька перевірок:
+
+**Compute budget**: інструкції compute budget транзакції спочатку розбираються
+та валідуються. Деталі комісії обчислюються на основі лімітів бюджету та
+приоритетної комісії. Якщо compute budget недійсний або суперечливий,
+транзакція завершується помилками розбору compute budget, такими як
+`DuplicateInstruction`, `InstructionError(..., InvalidInstructionData)` або
+`InvalidLoadedAccountsDataSizeLimit`.
+
+Для [транзакцій v1](/developers/docs/core/transactions/versioned-transactions#v1-format)
+інструкцій compute budget для розбору немає: ліміти та пріоритетна комісія
+беруться з конфігурації повідомлення, а будь-які інструкції ComputeBudget у
+повідомленні ігноруються для конфігурації. Поля конфігурації, які не задано,
+мають значення за замовчуванням нуль, що проявляється пізніше, під час
+[завантаження акаунтів](#6-load-accounts).
+
+**Вік blockhash**: `recent_blockhash` транзакції шукається в
+[`BlockhashQueue`](https://github.com/anza-xyz/agave/blob/v3.1.8/accounts-db/src/blockhash_queue.rs#L33).
+Якщо хеш знайдено і його вік не перевищує `MAX_PROCESSING_AGE` (150 slots),
+транзакція продовжує обробку. Якщо не знайдено, validator перевіряє наявність
+дійсного [durable nonce](/developers/docs/core/transactions/durable-nonces).
+
+**Кеш статусів**: хеш повідомлення транзакції перевіряється за кешем статусів.
+Якщо його знайдено, транзакцію відхиляють із помилкою `AlreadyProcessed`.
+
+### 5. Валідація nonce та платника комісії
+
+Метод
+[`validate_transaction_nonce_and_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L580-L620)
+у SVM виконує дві валідації:
+
+**Валідація nonce** (за потреби): для транзакцій із nonce validator
+завантажує акаунт nonce і перевіряє:
+
+- Акаунт належить System Program
+- Він розбирається як `State::Initialized`
+- Збережений durable nonce збігається з `recent_blockhash` транзакції
+- Nonce можна просунути вперед (його поточний durable nonce відрізняється від
+  наступного durable nonce, тобто nonce ще не використовувався в поточному блоці)
+- Authority nonce підписала транзакцію
+
+Якщо перевірка пройдена, nonce просувається до наступного значення durable nonce.
+Див. [`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729).
+
+**Валідація платника комісії**: акаунт платника комісії (завжди з індексом 0)
+завантажується та перевіряється функцією
+[`validate_fee_payer`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L369-L417):
+
+- Акаунт має існувати (lamports > 0), інакше `AccountNotFound`
+- Акаунт має бути системним акаунтом або акаунтом nonce, інакше
+  `InvalidAccountForFee`
+- Lamports мають покривати `min_balance + total_fee`, де `min_balance` дорівнює 0
+  для системних акаунтів або `rent.minimum_balance(NonceState::size())` для
+  акаунтів nonce; інакше `InsufficientFundsForFee`
+- Після списання комісії акаунт не може перейти зі стану rent-exempt у стан
+  rent-paying: він має залишитися rent-exempt або бути виснаженим до 0 lamports;
+  інакше `InsufficientFundsForRent`
+
+Комісія списується з платника комісії на цьому етапі. Знімок платника комісії
+після списання комісії (і просунутого nonce, якщо застосовно) зберігається як
+`RollbackAccounts` — акаунти, які комітяться, навіть якщо виконання завершилося
+невдачею.
+
+### 6. Завантаження акаунтів
+
+[`load_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L419-L455)
+завантажує всі акаунти, на які посилається транзакція.
+[`AccountLoader`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L161-L165)
+обгортає зовнішнє сховище акаунтів і підтримує локальний для пакета кеш, щоб
+акаунти, змінені попередніми транзакціями в тому самому пакеті, були видимі для
+наступних.
+
+Для кожного акаунта, що не є платником комісії, завантажувач:
+
+1. Отримує акаунт із кешу або accounts-db
+2. За потреби оновлює статус rent-exempt
+3. Додає розмір даних акаунта до
+   [`loaded_accounts_data_size_limit`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+   (за замовчуванням 64 MiB). Кожен акаунт має базові накладні витрати
+   [`TRANSACTION_ACCOUNT_BASE_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L45)
+   (64 байти) плюс довжина його даних
+
+Для кожної програми, що викликається інструкціями транзакції, завантажувач
+перевіряє, що program account існує та належить дійсному завантажувачу
+(`NativeLoader` або одному з `PROGRAM_OWNERS`). Недійсні програми завершуються
+помилкою `ProgramAccountNotFound` або `InvalidProgramForExecution`.
+
+Програми LoaderV3 (з можливістю оновлення) неявно завантажують пов’язаний із
+ними programdata account, який також враховується в ліміті розміру завантажених
+даних.
+
+<Warning>
+  **Для транзакцій v1 цей ліміт за замовчуванням дорівнює нулю**
+
+  Значення 64 MiB за замовчуванням застосовується до транзакцій legacy і v0. У
+  [форматі v1](/developers/docs/core/transactions/versioned-transactions#v1-format) ліміт розміру даних завантажених
+  акаунтів зчитується з конфігурації повідомлення, а поле, яке не задано, має
+  значення **0 байтів**, а не щедре значення за замовчуванням. Тому транзакція v1
+  з порожньою конфігурацією завершується на цьому етапі помилкою
+`MaxLoadedAccountsDataSizeExceeded` — запитаний бюджет замалий для
+  першого завантаженого акаунта, тож збій стається до виконання будь-якої
+  інструкції, а в помилці немає згадки ні про v1, ні про конфігурацію. Під час
+  створення транзакцій v1 завжди явно задавайте ліміт compute unit і ліміт розміру
+  даних завантажених акаунтів.
+</Warning>
+
+Якщо завантаження акаунтів зазнало невдачі, але платника комісії було успішно
+валідовано, транзакція стає результатом
+[`FeesOnly`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/account_loader.rs#L147-L152):
+комісію все одно стягують, але жодні інструкції не виконуються.
+
+### 7. Виконання інструкцій
+
+[`execute_loaded_transaction`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L847)
+створює `TransactionContext` з усіма завантаженими акаунтами та викликає
+[`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs).
+Інструкції виконуються послідовно в порядку, в якому вони розташовані в
+повідомленні. Кожен виклик інструкції створює `InvokeContext` і викликає цільову
+програму.
+
+#### Деталі обробки інструкцій
+
+Функція
+[`process_message`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15)
+у runtime перебирає кожну інструкцію та викликає цільову програму:
+
+1. Для кожної інструкції runtime викликає
+   [`prepare_next_top_level_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436),
+   яка будує
+   [`InstructionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L519).
+   Цей контекст містить посилання на акаунти інструкції (розв’язані зі
+   скомпільованих індексів), instruction data та індекс program account.
+2. Runtime перевіряє, чи є програма
+   [прекомпайлом](/developers/docs/core/programs/precompiles) (Ed25519, Secp256k1,
+   Secp256r1). Прекомпайли верифікуються безпосередньо, без виклику BPF VM.
+3. Для всіх інших програм runtime викликає
+   [`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477),
+   яка завантажує програму з кешу та виконує її у віртуальній машині BPF.
+4. Після завершення інструкції runtime
+   [перевіряє](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398),
+   що загальний баланс lamport на всіх акаунтах інструкції не змінився
+   (перевірка `UnbalancedInstruction`).
+5. Якщо будь-яка інструкція завершується помилкою, уся транзакція відкочується.
+   Жодні проміжні зміни стану не комітяться.
+
+Кожна інструкція збільшує трасу інструкцій. Траса включає як інструкції
+верхнього рівня, так і будь-які [CPI](/developers/docs/core/cpi), які вони викликають. Загальна
+довжина траси (інструкції верхнього рівня плюс усі вкладені CPI) не може
+перевищувати 64 (`MAX_INSTRUCTION_TRACE_LENGTH`). Перевищення цього ліміту
+повертає `InstructionError::MaxInstructionTraceLengthExceeded`.
+
+Після виконання runtime перевіряє, що:
+
+- Сума lamports на всіх акаунтах не змінилася
+- Жоден акаунт не перейшов зі стану rent-exempt у стан rent-paying
+
+### 8. Коміт або відкат
+
+Якщо виконання успішне, змінені стани акаунтів із `TransactionContext`
+записуються назад у локальний для пакета кеш `AccountLoader`. Якщо виконання
+завершилося невдачею, назад записуються лише `RollbackAccounts` (платник комісії
+із списаною комісією та просунутий nonce). Комісію все одно стягують, але всі
+інші зміни акаунтів відкидаються.
+
+### Підсумок конвеєра
+
+```
+Receive packet (UDP/QUIC)
+  --> Deserialize into VersionedTransaction
+  --> Sigverify (parallel Ed25519 verification)
+  --> Sanitize (structural validation, metadata extraction)
+  --> Parse compute budget, calculate fees
+  --> Check blockhash age (or verify nonce account)
+  --> Check status cache (dedup)
+  --> Validate nonce authority and advanceability (if nonce transaction)
+  --> Validate fee payer (load, check balance, deduct fee)
+  --> Load all accounts (with data size limits)
+  --> Load programs (verify loaders)
+  --> Execute instructions sequentially
+  --> Verify post-conditions (lamport balance, rent state)
+  --> Commit account changes (or rollback on failure)
+```
+
+## Довідник помилок транзакцій
+
+У таблиці нижче наведено всі варіанти
+[`TransactionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L15)
+та етапи конвеєра, на яких вони виникають:
+
+| Помилка                                                                                                                                   | Етап                  | Причина                                                                                                                                     |
+| --------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| [`AccountInUse`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L18)                           | Планування             | Акаунт уже заблоковано іншою транзакцією в тому самому пакеті                                                                        |
+| [`AccountLoadedTwice`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L22)                     | Планування             | Pubkey зустрічається двічі в `account_keys` транзакції                                                                                |
+| [`AccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L25)                        | Валідація платника комісії   | Акаунт платника комісії не існує                                                                                                          |
+| [`ProgramAccountNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L28)                 | Завантаження акаунтів        | Викликана програма не існує                                                                                                         |
+| [`InsufficientFundsForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L31)                | Валідація платника комісії   | Платник комісії не може покрити комісію (для акаунта nonce — комісію плюс його мінімум для rent-exempt)                                                |
+| [`InvalidAccountForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L34)                   | Валідація платника комісії   | Платник комісії не є системним акаунтом або акаунтом nonce                                                                                                |
+| [`AlreadyProcessed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L39)                       | Кеш статусів           | Транзакцію вже було оброблено                                                                                                         |
+| [`BlockhashNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L43)                      | Перевірка віку              | Blockhash немає в черзі, і він не є дійсним nonce                                                                                              |
+| [`InstructionError`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L47)                       | Виконання              | Під час обробки інструкції сталася помилка (містить індекс інструкції та конкретну `InstructionError`)                            |
+| [`CallChainTooDeep`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L50)                       | Завантаження акаунтів        | Ланцюжок викликів завантажувача надто глибокий                                                                                                             |
+| [`MissingSignatureForFee`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L53)                 | Санітизація               | Транзакція потребує комісії, але підпис відсутній                                                                                   |
+| [`InvalidAccountIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L56)                    | Санітизація               | Транзакція містить недійсне посилання на акаунт                                                                                         |
+| [`SignatureFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L59)                       | Sigverify              | Підпис Ed25519 не проходить перевірку (пакет відкидається)                                                                                   |
+| [`InvalidProgramForExecution`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L62)             | Завантаження акаунтів        | Програма не належить дійсному завантажувачу                                                                                                    |
+| [`SanitizeFailure`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L67)                        | Санітизація               | Транзакції не вдалося коректно санітизувати зміщення акаунтів                                                                                 |
+| [`ClusterMaintenance`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L69)                     | Планування             | Транзакції наразі вимкнено через технічне обслуговування кластера                                                                            |
+| [`AccountBorrowOutstanding`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L72)               | Виконання              | Після обробки транзакції в акаунта залишилося непогашене запозичене посилання                                                             |
+| [`WouldExceedMaxBlockCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L75)           | Планування             | Транзакція перевищила б максимальний ліміт вартості блока                                                                                             |
+| [`UnsupportedVersion`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L78)                     | Санітизація               | Версія транзакції не підтримується                                                                                                        |
+| [`InvalidWritableAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L81)                 | Завантаження акаунтів        | Транзакція завантажує акаунт із правом запису, у який не можна записувати                                                                               |
+| [`WouldExceedMaxAccountCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L84)         | Планування             | Транзакція перевищила б максимальний ліміт вартості акаунта в межах блока                                                                          |
+| [`WouldExceedAccountDataBlockLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L87)       | Планування             | Транзакція перевищила б ліміт даних акаунтів у межах блока                                                                              |
+| [`TooManyAccountLocks`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L90)                    | Планування             | Транзакція заблокувала надто багато акаунтів                                                                                                      |
+| [`AddressLookupTableNotFound`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L93)             | Завантаження акаунтів        | Акаунт таблиці пошуку адрес не існує                                                                                               |
+| [`InvalidAddressLookupTableOwner`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L96)         | Завантаження акаунтів        | Таблиця пошуку адрес належить не тій програмі                                                                                        |
+| [`InvalidAddressLookupTableData`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L99)          | Завантаження акаунтів        | Таблиця пошуку адрес містить недійсні дані                                                                                                |
+| [`InvalidAddressLookupTableIndex`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L102)        | Завантаження акаунтів        | Пошук у таблиці адрес використовує недійсний індекс                                                                                                |
+| [`InvalidRentPayingAccount`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L105)              | Перевірка після виконання   | Акаунт перейшов зі стану rent-exempt у стан rent-paying                                                                                      |
+| [`WouldExceedMaxVoteCostLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L108)           | Планування             | Транзакція перевищила б максимальний ліміт вартості голосування                                                                                              |
+| [`WouldExceedAccountDataTotalLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L111)      | Планування             | Транзакція перевищила б загальний ліміт даних акаунтів                                                                                         |
+| [`DuplicateInstruction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L114)                  | Розбір compute budget | Дубльований варіант інструкції compute budget в одній транзакції                                                                      |
+| [`InsufficientFundsForRent`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L117)              | Перевірка після виконання   | Акаунт перейшов би в стан rent-paying (понад 0, але нижче свого мінімуму для rent-exempt) з 0 lamports або зі стану rent-exempt, наприклад новий акаунт, поповнений замалою кількістю lamports. Також перевіряється для платника комісії під час списання комісії |
+| [`MaxLoadedAccountsDataSizeExceeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L122)     | Завантаження акаунтів        | Загальний обсяг завантажених даних перевищує ліміт розміру даних завантажених акаунтів транзакції (64 MiB за замовчуванням; 0 у v1, якщо не задано в конфігурації повідомлення) |
+| [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L125)    | Розбір compute budget | `SetLoadedAccountsDataSizeLimit` встановлено в 0                                                                                                 |
+| [`ResanitizationNeeded`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L128)                  | Санітизація               | Транзакція відрізнялася до та після активації функції й потребує повторної санітизації                                                             |
+| [`ProgramExecutionTemporarilyRestricted`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L131) | Завантаження акаунтів        | Виконання програми тимчасово обмежене для зазначеного акаунта                                                                     |
+| [`UnbalancedTransaction`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L136)                 | Перевірка після виконання   | Загальний баланс lamport до транзакції не дорівнює балансу після неї                                                             |
+| [`ProgramCacheHitMaxLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L139)               | Завантаження акаунтів        | Кеш програм досяг максимального ліміту звернень                                                                                                               |
+| [`CommitCancelled`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/transaction-error/src/lib.rs#L142)                       | Коміт                 | Коміт скасовано внутрішньо                                                                                                               |

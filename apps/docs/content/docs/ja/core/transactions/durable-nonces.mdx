@@ -1,0 +1,97 @@
+---
+title: Durable Nonce
+sidebarTitle: "Durable Nonce"
+description:
+  オフライン署名とトランザクションの遅延送信を可能にする Solana の Durable Nonce の仕組みを、nonce のライフサイクル、検出、検証、失敗時の動作とあわせて解説します。
+type: conceptual
+prerequisites:
+  - /developers/docs/core/transactions
+  - /developers/docs/core/transactions/transaction-structure
+related:
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/programs/builtin-programs
+---
+
+import DurableNonce from "/snippets/examples/cookbook/transactions/durable-nonce/durable-nonce.mdx";
+
+<Info>
+  **概要**
+
+  Durable Nonce トランザクションは、最近のブロックハッシュを保存済みの nonce 値に置き換えることで、トランザクションの 150 slot の有効期限をなくします。これにより、オフライン署名と遅延送信が可能になります。
+</Info>
+
+<Warning>
+  Durable Nonce は将来のリリースで非推奨になる可能性があります。詳細は [SIMD
+  の議論](https://github.com/solana-foundation/solana-improvement-documents/discussions/415)
+  をご覧ください。
+</Warning>
+
+## Durable Nonce
+
+Durable Nonce トランザクションは、最近のブロックハッシュを保存済みの nonce 値に置き換え、150 slot の有効期限をなくします。これにより、オフライン署名と
+遅延送信が可能になります。
+
+### nonce トランザクションの仕組み
+
+nonce アカウントは System Program が所有するアカウントで、3 つのフィールドを持つ
+`State::Initialized` 値を保存します。具体的には、**authority** の pubkey
+(nonce を進められる主体)、**durable nonce** 値 (最近のブロックハッシュから導出されたハッシュ)、
+そして **lamports per signature** (nonce が最後に進められた時点の手数料レート) です。
+
+Durable Nonce を使用する手順は次のとおりです。
+
+1. `CreateAccount` と `InitializeNonceAccount` を使用して、nonce アカウントを作成・初期化します
+2. `AdvanceNonceAccount` を**最初の instruction** とし、nonce 値を `recent_blockhash` に設定してトランザクションを構築します
+3. トランザクションに署名します (nonce は期限切れにならないため、オフラインでも可能です)
+4. 準備ができたら送信します
+
+### nonce アカウントの作成と使用
+
+この例では、nonce アカウントを作成し、保存されている nonce を読み取り、その
+nonce を使って SOL の転送を送信します。ローカルの validator を使用するため、支払者に自動的に資金を供給できます。
+
+<DurableNonce />
+
+`setTransactionMessageLifetimeUsingDurableNonce` は、保存済みの nonce をトランザクションの
+有効期間として設定し、必須の `AdvanceNonceAccount`
+instruction を先頭に追加します。advance instruction が先頭であり続けるように、トランザクションのその他の instructions は、Durable Nonce
+の有効期間を適用した後に追加してください。
+
+このトランザクションが処理されると、nonce アカウントには新しい値が格納されます。
+別のトランザクションを構築する前にアカウントを再取得してください。以前の nonce で署名されたトランザクションは、再度送信できません。
+
+### nonce の検出
+
+ランタイムは、最初の instruction
+(インデックス
+[`NONCED_TX_MARKER_IX_INDEX`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L20)
+= 0) が System Program の `AdvanceNonceAccount`
+instruction の呼び出しであるかどうかを確認することで、nonce トランザクションを検出します。nonce アカウントは、その instruction の最初のアカウントであり、
+書き込み可能である必要があります。詳細は
+[`get_durable_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm-transaction/src/svm_message.rs#L89-L121) を参照してください。
+
+### nonce の検証フロー
+
+トランザクションの `recent_blockhash` が `BlockhashQueue` に見つからない場合、
+validator は [`check_transaction_age`](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank/check_transactions.rs#L152-L180) を通じて、それが有効な nonce トランザクションかどうかを確認します。
+
+1. nonce に保存されている `durable_nonce` は、次の durable nonce
+   (現在のブロックハッシュから導出されるもの) と異なっている必要があります。これにより、その nonce がこのブロックですでに使用されていないことが保証されます
+2. nonce アカウントがロードされ、`State::Initialized` として解析できる必要があります
+3. 保存されている `durable_nonce` が、トランザクションの `recent_blockhash` と一致している必要があります
+
+nonce authority の署名チェックは、後続の処理
+([`validate_transaction_nonce`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/transaction_processor.rs#L676-L729)) で実行されます。
+
+すべてのチェックに合格すると、実行が始まる前に nonce が次の durable nonce 値に進められます。実行が失敗した場合でも、進められた nonce と、手数料が差し引かれた
+手数料支払者の状態はコミットされます (手数料を徴収しつつ、リプレイを防止します)。
+
+### nonce 失敗時の動作
+
+nonce トランザクションが**検証に失敗した**場合 (nonce がすでに使用済み、authority が
+署名していない、アカウントが見つからないなど)、トランザクション全体が破棄されます。手数料は
+徴収されず、状態も変更されません。
+
+nonce トランザクションが**検証には合格したものの実行に失敗した**場合 (instruction が
+エラーを返した場合)、nonce は進められ、手数料も徴収されます。
+これにより、トランザクションのリプレイを防ぎつつ、validator が確実に報酬を受け取れるようにしています。

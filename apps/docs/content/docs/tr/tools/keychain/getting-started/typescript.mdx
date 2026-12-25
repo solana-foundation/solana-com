@@ -1,0 +1,567 @@
+---
+title: TypeScript
+description: "@solana/keychain'i TypeScript uygulamalarında kurun ve kullanın"
+---
+
+1.x sürümünden mi yükseltiyorsunuz? [2.0 geçiş kılavuzuna](https://github.com/solana-foundation/solana-keychain/blob/main/docs/MIGRATING_V2.md)
+bakın.
+
+## Kurulum
+
+Çatı paketi veya ihtiyaç duyduğunuz tekil imzalayıcıları kurun:
+
+```shell
+# Umbrella package (includes all signers)
+npm install @solana/keychain
+
+# Or install individual packages
+npm install @solana/keychain-core        # Core interfaces (required for custom signers)
+npm install @solana/keychain-memory      # Local keypair signer
+npm install @solana/keychain-vault       # HashiCorp Vault
+npm install @solana/keychain-aws-kms     # AWS KMS
+npm install @solana/keychain-gcp-kms     # GCP KMS
+npm install @solana/keychain-privy       # Privy
+npm install @solana/keychain-turnkey     # Turnkey
+npm install @solana/keychain-fireblocks  # Fireblocks
+npm install @solana/keychain-cdp         # Coinbase Developer Platform
+npm install @solana/keychain-crossmint   # Crossmint
+npm install @solana/keychain-dfns        # Dfns
+npm install @solana/keychain-openfort    # Openfort
+npm install @solana/keychain-para        # Para
+npm install @solana/keychain-utila       # Utila
+npm install @solana/keychain-fordefi     # Fordefi
+
+# Kit client plugins (keychainSigner / keychainPayer / keychainIdentity)
+npm install @solana/keychain-kit-plugin
+```
+
+`@solana/kit` 8.1 veya üzeri gerekir. v1 işlemleri
+(`createTransactionMessage({ version: 1 })`) desteklenir; yalnızca
+`useProgramCall: true` ile Fireblocks bu durumun dışındadır ve yalnızca legacy ile v0 kabul eder.
+
+## Temel Kullanım
+
+### Birleşik Factory (Birden fazla imzalayıcıyı desteklemek isteyen uygulamalar için önerilir)
+
+Herhangi bir backend oluşturmak için ayrımlı (discriminated) bir yapılandırmayla `createKeychainSigner` kullanın:
+
+```typescript
+import { createKeychainSigner } from "@solana/keychain";
+import { signTransactionWithSigners } from "@solana/signers"; // requires @solana/signers >= 8.1
+
+const signer = await createKeychainSigner({
+  backend: "privy",
+  appId: "your-app-id",
+  appSecret: "your-app-secret",
+  walletId: "your-wallet-id"
+});
+
+// Sign an already-compiled transaction
+const signedTx = await signTransactionWithSigners(
+  [signer],
+  compiledTransaction
+);
+```
+
+Ya da daha küçük bir bağımlılık boyutu için tekil bir imzalayıcı paketi kurun:
+
+```typescript
+import { createPrivySigner } from "@solana/keychain-privy";
+
+const signer = await createPrivySigner({
+  appId: "your-app-id",
+  appSecret: "your-app-secret",
+  walletId: "your-wallet-id"
+});
+```
+
+### İşlem Mesajlarıyla Kullanım
+
+Crossmint ve Fordefi native modu dışındaki her backend, bir Kit
+`TransactionPartialSigner` olan ve aşağıdaki `@solana/signers` kısmi imzalayıcı
+yardımcılarıyla çalışan bir `SolanaTransactionSigner` döndürür. Yönetilen yayın (managed-broadcast)
+yapan backend'ler [İmzalayıcı Yetenekleri](#signer-capabilities) bölümünde ele alınmıştır.
+
+```typescript
+import type { SolanaTransactionSigner } from "@solana/keychain-core";
+import { signTransactionMessageWithSigners } from "@solana/signers";
+import {
+  createTransactionMessage,
+  setTransactionMessageFeePayerSigner,
+  pipe
+} from "@solana/kit";
+
+async function signWithKeychain(signer: SolanaTransactionSigner) {
+  // Check availability (useful for remote signers)
+  if (!(await signer.isAvailable())) {
+    throw new Error("Signer offline");
+  }
+
+  // Use with @solana/kit transaction builder
+  const transaction = pipe(
+    createTransactionMessage({ version: 0 }),
+    (tx) => setTransactionMessageFeePayerSigner(signer, tx)
+    // ... set a lifetime and add instructions
+  );
+
+  // Sign with the standard signers API
+  const signedTx = await signTransactionMessageWithSigners(transaction);
+  return signedTx;
+}
+```
+
+### Herhangi Bir İmzalayıcıyla İmzalama ve Gönderme
+
+`@solana/keychain-core` içindeki `signAndSendTransaction`, imzalayıcının biçimi ne olursa olsun
+bir işlemi zincire ulaştırır. Gönderen (sending) imzalayıcılar işlemi kendi
+sağlayıcıları üzerinden yayınlar; diğer tüm biçimler sizin ilettiğiniz `sendTransaction` işlevini kullanır (core'un
+RPC bağımlılığı yoktur):
+
+```typescript
+import { signAndSendTransaction } from "@solana/keychain-core";
+
+const signature = await signAndSendTransaction(signer, transaction, {
+  sendTransaction: (tx) =>
+    sendAndConfirmTransaction(tx, { commitment: "confirmed" })
+});
+```
+
+### Kit İstemcisiyle Kullanım (keychainSigner eklentisi)
+
+`@solana/keychain-kit-plugin`, bir keychain imzalayıcısını doğrudan bir
+[Kit istemcisine](https://github.com/anza-xyz/kit) kurar ve `payer` ile
+`identity` olarak bağlar; böylece yukarıda gösterilen manuel `pipe` kurulumunu atlarsınız:
+
+```typescript
+import { createClient } from "@solana/kit";
+import { keychainSigner } from "@solana/keychain-kit-plugin";
+
+const client = await createClient().use(
+  keychainSigner({
+    backend: "privy",
+    appId: process.env.PRIVY_APP_ID!,
+    appSecret: process.env.PRIVY_APP_SECRET!,
+    walletId: process.env.PRIVY_WALLET_ID!
+  })
+);
+
+client.payer; // SolanaTransactionSigner, also a Kit TransactionPartialSigner
+client.identity; // same signer instance
+```
+
+Eklenti, Crossmint ve Fordefi native modu (`chain` ayarlı) dışında `createKeychainSigner` ile aynı
+backend etiketli yapılandırmayı kabul eder. Bu backend'ler
+işlemi sunucu tarafında yeniden yazar, bu nedenle bir istemci `payer` veya
+`identity` olarak görev yapamazlar; eklenti bunları derleme zamanında ve çalışma zamanında reddeder. Yalnızca
+yönlendirildiği backend pakete dahil edilir (backend paketleri dinamik
+`import()` ile yüklenir).
+
+Yalnızca tek bir rolü ayarlamak için `keychainPayer` veya `keychainIdentity` kullanın ve
+tek bir istemcide farklı backend'leri bir arada kullanın:
+
+```typescript
+import { createClient } from "@solana/kit";
+import { keychainIdentity, keychainPayer } from "@solana/keychain-kit-plugin";
+
+const client = await createClient()
+  .use(
+    keychainPayer({
+      backend: "memory",
+      privateKeyPath: `${process.env.HOME}/.config/solana/id.json`
+    })
+  )
+  .use(keychainIdentity({ backend: "turnkey", ...turnkeyConfig }));
+```
+
+Zaten bir `SolanaTransactionSigner`'ınız var mı? Bu, geçerli bir Kit
+`TransactionPartialSigner`'dır; dolayısıyla onu bunun yerine
+[`@solana/kit-plugin-signer`](https://github.com/anza-xyz/kit-plugins/tree/main/packages/kit-plugin-signer)
+ile kurabilirsiniz (`npm install @solana/kit-plugin-signer`):
+
+```typescript
+import { createClient } from "@solana/kit";
+import { signer } from "@solana/kit-plugin-signer";
+import { createKeychainSigner } from "@solana/keychain";
+
+const mySigner = await createKeychainSigner({
+  backend: "vault",
+  ...vaultConfig
+});
+const client = createClient().use(signer(mySigner));
+```
+
+### İptal ve Onaylanmamış Yayınlar
+
+`signTransactions`, `modifyAndSignTransactions`, `signAndSendTransactions` ve
+`signMessages` işlevlerinin tümü ikinci argüman olarak `{ abortSignal }` kabul eder. İptal etmek
+beklemeyi durdurur; sağlayıcının zaten kabul ettiği işi geri almaz.
+
+Crossmint ve Fordefi native auto modunda, bir hata hiçbir şeyin
+zincire ulaşmadığı anlamına gelmez. Sağlayıcı işlemi kabul etmiş olabilirse hata kodu
+`SignerErrorCode.BROADCAST_UNCONFIRMED` (`"SIGNER_BROADCAST_UNCONFIRMED"`) olur.
+Oluşturma isteği kabul edildiğinde `context.providerTransactionId` ayarlanır ve
+`context.idempotencyKey` mesajdan türetilen anahtarı taşır. Bayt düzeyinde aynı
+işlemi yeniden göndermek güvenlidir; yeniden oluşturulmuş bir işlem (örneğin yeni bir
+blockhash ile) yeni bir transfer sayılır. `@solana/keychain-core` içindeki `providerMayHaveAccepted(error)` ve
+`providerStatus(error)` hatayı sınıflandırmaya yardımcı olur.
+Yeniden denemeden önce sağlayıcıyla mutabakat sağlayın.
+
+## Backend Yapılandırması
+
+### Memory
+
+`keyPair`, `privateKey`, `privateKeyString` veya
+`privateKeyPath` seçeneklerinden tam olarak birini sağlayın:
+
+```typescript
+import { createMemorySigner } from "@solana/keychain-memory";
+
+const signer = await createMemorySigner({
+  privateKeyPath: "/path/to/id.json"
+});
+```
+
+### HashiCorp Vault
+
+```typescript
+import { createVaultSigner } from "@solana/keychain-vault";
+
+const signer = createVaultSigner({
+  vaultAddr: "https://vault.example.com:8200",
+  vaultToken: "hvs.xxxxx",
+  keyName: "my-solana-key",
+  publicKey: "base58_public_key"
+});
+```
+
+`vaultAddr` HTTPS kullanmalıdır: düz HTTP adresi, loopback üzerinde bile
+`SIGNER_CONFIG_ERROR` hatası verir; bu yüzden yerel bir `vault server -dev` çalışmaz. Yerel
+geliştirme için bunun yerine `vault server -dev-tls` çalıştırın. Bu komut,
+`127.0.0.1:8200` üzerinde kendinden imzalı bir sertifikayla HTTPS sunar ve CA dosya yolunu
+`VAULT_CACERT` olarak yazdırır. `vaultAddr` değerini `https://127.0.0.1:8200` olarak ayarlayın ve Node'u
+o CA'ya güvenecek şekilde başlatın:
+
+```shell
+NODE_EXTRA_CA_CERTS=/path/to/vault-ca.pem npx tsx app.ts
+```
+
+### AWS KMS
+
+```typescript
+import { createAwsKmsSigner } from "@solana/keychain-aws-kms";
+
+const signer = createAwsKmsSigner({
+  keyId: "alias/my-solana-key",
+  publicKey: "base58_public_key",
+  region: "us-east-1" // optional
+});
+```
+
+### GCP KMS
+
+```typescript
+import { createGcpKmsSigner } from "@solana/keychain-gcp-kms";
+
+const signer = createGcpKmsSigner({
+  keyName:
+    "projects/my-project/locations/us-east1/keyRings/my-ring/cryptoKeys/my-key/cryptoKeyVersions/1",
+  publicKey: "base58_public_key"
+});
+```
+
+### Privy
+
+```typescript
+import { createPrivySigner } from "@solana/keychain-privy";
+
+const signer = await createPrivySigner({
+  appId: "app_id",
+  appSecret: "app_secret",
+  walletId: "wallet_id"
+});
+```
+
+### Turnkey
+
+```typescript
+import { createTurnkeySigner } from "@solana/keychain-turnkey";
+
+const signer = createTurnkeySigner({
+  apiPublicKey: "api_public_key",
+  apiPrivateKey: "api_private_key",
+  organizationId: "org_id",
+  privateKeyId: "private_key_id",
+  publicKey: "base58_public_key"
+});
+```
+
+### Fireblocks
+
+```typescript
+import { createFireblocksSigner } from "@solana/keychain-fireblocks";
+
+const signer = await createFireblocksSigner({
+  apiKey: "api_key",
+  privateKeyPem: "-----BEGIN RSA PRIVATE KEY-----\n...",
+  vaultAccountId: "0",
+  assetId: "SOL" // or "SOL_TEST" for devnet
+});
+```
+
+### CDP (Coinbase Developer Platform)
+
+```typescript
+import { createCdpSigner } from "@solana/keychain-cdp";
+
+const signer = await createCdpSigner({
+  cdpApiKeyId: "api_key_id",
+  cdpApiKeySecret: "api_key_secret",
+  cdpWalletSecret: "wallet_secret",
+  address: "base58_address",
+  network: "solana" // or "solana-devnet"; required for address lookup tables
+});
+```
+
+### Crossmint
+
+```typescript
+import { createCrossmintSigner } from "@solana/keychain-crossmint";
+
+const signer = await createCrossmintSigner({
+  apiKey: "api_key",
+  walletLocator: "wallet_locator"
+});
+```
+
+Crossmint yalnızca gönderim yapar. API'si onaylanmış bir işlemi her zaman sunucu tarafında
+yürütür ve gas ücretini üstlenir; bu nedenle imzalayıcı yalnızca
+`signAndSendTransactions()` sunar: `signTransactions()` veya `signMessages()` yoktur
+ve `@solana/keychain-kit-plugin` ile kurulamaz. Dönen
+imza, Crossmint'in zincire ulaştırdığı işlemi tanımlar.
+
+```typescript
+const [signature] = await signer.signAndSendTransactions([transaction]);
+// or: await signAndSendTransactionMessageWithSigners(transactionMessage);
+```
+
+### Dfns
+
+```typescript
+import { createDfnsSigner } from "@solana/keychain-dfns";
+
+const signer = await createDfnsSigner({
+  authToken: "auth_token",
+  credId: "cred_id",
+  privateKeyPem: "-----BEGIN EC PRIVATE KEY-----\n...",
+  walletId: "wallet_id"
+});
+```
+
+### Openfort
+
+```typescript
+import { createOpenfortSigner } from "@solana/keychain-openfort";
+
+const signer = await createOpenfortSigner({
+  secretKey: "sk_...",
+  walletSecret: "wallet_secret",
+  accountId: "account_id"
+});
+```
+
+### Para
+
+```typescript
+import { createParaSigner } from "@solana/keychain-para";
+
+const signer = await createParaSigner({
+  apiKey: "api_key",
+  walletId: "wallet_id"
+});
+```
+
+### Utila
+
+Utila yalnızca işlemleri imzalar; `signMessages()` yoktur.
+
+```typescript
+import { createUtilaSigner } from "@solana/keychain-utila";
+
+const signer = await createUtilaSigner({
+  serviceAccountEmail: "sa@example.com",
+  serviceAccountPrivateKeyPem: "-----BEGIN PRIVATE KEY-----\n...",
+  vaultId: "vault_id",
+  walletId: "wallet_id",
+  network: "networks/solana-devnet"
+});
+```
+
+### Fordefi
+
+Fordefi'nin üç imzalama modu vardır; bunlar oluşturma sırasında `chain` ve
+`pushMode` ile belirlenir. Her mod tam olarak bir işlem metodu sunar ve üçü de
+mesajları imzalar:
+
+| Mod          | Yapılandırma                                      | Tür                        | Metot                        |
+| ------------- | ------------------------------------------- | --------------------------- | ----------------------------- |
+| Kara kutu     | `chain` ayarsız                               | `FordefiBlackBoxSigner`     | `signTransactions()`          |
+| Native auto   | `chain` ayarlı, `pushMode` belirtilmemiş veya `"auto"` | `FordefiNativeSigner`       | `signAndSendTransactions()`   |
+| Native manual | `chain` ayarlı, `pushMode: "manual"`           | `FordefiNativeManualSigner` | `modifyAndSignTransactions()` |
+
+API istekleri ECDSA P-256 istek imzasıyla doğrulanır: imzalama anahtarını
+`privateKeyPem` olarak verin veya bir `requestSigner` ileterek
+anahtarı bir KMS/HSM içinde tutun.
+
+**Native auto modu** (onchain kullanım için önerilir): `chain` ayarlayın; Fordefi
+işlemi kendisi imzalar ve yayınlar. Fordefi imzalamadan önce
+blockhash'i veya ücretleri değiştirebileceğinden, imzalayıcı bir Kit
+`TransactionSendingSigner`'dır: yukarıda gösterilen kısmi imzalayıcı akışını değil,
+`signAndSendTransactionMessageWithSigners` ile kullanın. Native auto modu yalnızca gerekli tek
+imzalayıcısı kasa (vault) olan imzasız bir işlemi kabul eder ve `@solana/keychain-kit-plugin` ile kullanılamaz.
+
+```typescript
+import { createFordefiSigner } from "@solana/keychain-fordefi";
+import { signAndSendTransactionMessageWithSigners } from "@solana/signers";
+import { readFileSync } from "node:fs";
+
+const signer = await createFordefiSigner({
+  accessToken: process.env.FORDEFI_ACCESS_TOKEN!,
+  vaultId: process.env.FORDEFI_VAULT_ID!,
+  publicKey: process.env.FORDEFI_PUBLIC_KEY!, // Solana vault address (base58)
+  privateKeyPem: readFileSync("./secret/private.pem", "utf8"),
+  chain: "solana_devnet", // or "solana_mainnet"
+  fee: { type: "custom", priority_fee: "1000" } // optional
+});
+
+const signature =
+  await signAndSendTransactionMessageWithSigners(transactionMessage);
+```
+
+**Native manual modu**: `chain` ve `pushMode: "manual"` ayarlayın. Fordefi
+mesajı yeniden yazar (recent blockhash, Compute Budget ücret talimatları) ve imzalar,
+ancak yayınlamaz. `modifyAndSignTransactions()`, Fordefi'nin imzaladığı işlemi döndürür;
+bu işlem sizin gönderdiğinizin yerini alır: her zaman
+dönen işlemle devam edin. Fordefi ücret ödeyen (fee payer) olmalı ve diğer tüm gerekli
+imzalayıcılardan önce imzalamalıdır. Yeniden yazım için fark (diff) üretilmez, bu nedenle sonucu
+yayınlamadan önce inceleyin.
+
+```typescript
+import { createFordefiSigner } from "@solana/keychain-fordefi";
+import { readFileSync } from "node:fs";
+
+const signer = await createFordefiSigner({
+  accessToken: process.env.FORDEFI_ACCESS_TOKEN!,
+  vaultId: process.env.FORDEFI_VAULT_ID!,
+  publicKey: process.env.FORDEFI_PUBLIC_KEY!,
+  privateKeyPem: readFileSync("./secret/private.pem", "utf8"),
+  chain: "solana_devnet",
+  pushMode: "manual"
+});
+
+const [signedTransaction] = await signer.modifyAndSignTransactions([
+  transaction
+]);
+```
+
+**Kara kutu modu**: `chain` değerini belirtmeyin. Fordefi ham baytları imzalar ve
+yayınlamaz; işlemi kendiniz birleştirip gön->dersiniz. Bunu bir
+Fordefi kara kutu kasasıyla kullanın.
+
+```typescript
+import { createFordefiSigner } from "@solana/keychain-fordefi";
+import { readFileSync } from "node:fs";
+
+const signer = await createFordefiSigner({
+  accessToken: process.env.FORDEFI_ACCESS_TOKEN!,
+  vaultId: process.env.FORDEFI_BB_VAULT_ID!,
+  publicKey: process.env.FORDEFI_BB_PUBLIC_KEY!,
+  privateKeyPem: readFileSync("./secret/private.pem", "utf8")
+});
+```
+
+## İmzalayıcı Yetenekleri
+
+`@solana/keychain-core`, her Kit imzalayıcı biçimi için bir arayüz tanımlar. Her biri, eşleşen `@solana/signers` arayüzüne
+`isAvailable(): Promise<boolean>` ekler:
+
+- `SolanaTransactionSigner` (Kit `TransactionPartialSigner`): sahip olduğunuz bir işlem için
+  imzalar döndürür.
+- `SolanaModifyingSigner` (Kit `TransactionModifyingSigner`): işlemi yeniden yazar,
+  imzalar ve yayınlamadan yeni işlemi döndürür.
+- `SolanaSendingSigner` (Kit `TransactionSendingSigner`): sağlayıcısı üzerinden
+  imzalar ve yayınlar.
+- `SolanaMessageSigner` (Kit `MessagePartialSigner`): offchain mesajları imzalar.
+  Bu, işlem biçimlerinden ayrıdır.
+
+`SolanaSigner`, üç işlem biçiminin birleşimidir (union). Her factory'nin
+dönüş türü, kendi backend'inin tam biçimini belirtir. Yapılandırma yalnızca çalışma zamanında
+bilindiğinde `isSolanaTransactionSigner`, `isSolanaModifyingSigner`,
+`isSolanaSendingSigner` veya `isSolanaMessageSigner` ile daraltın. `signerCapabilities(signer)`
+dört yeteneği birden raporlar.
+
+| Backend                                                                                                     | Biçim                                           |
+| ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| memory, vault, aws-kms, gcp-kms, privy, turnkey, fireblocks, cdp, dfns, para, openfort, fordefi (kara kutu) | `SolanaTransactionSigner & SolanaMessageSigner` |
+| utila                                                                                                       | `SolanaTransactionSigner` (mesaj imzalama yok)  |
+| fordefi (native manual)                                                                                     | `SolanaModifyingSigner & SolanaMessageSigner`   |
+| fordefi (native auto)                                                                                       | `SolanaSendingSigner & SolanaMessageSigner`     |
+| crossmint                                                                                                   | `SolanaSendingSigner` (mesaj imzalama yok)      |
+
+```typescript
+import {
+  isSolanaSendingSigner,
+  isSolanaTransactionSigner
+} from "@solana/keychain-core";
+
+if (isSolanaSendingSigner(signer)) {
+  await signer.signAndSendTransactions([transaction]);
+} else if (isSolanaTransactionSigner(signer)) {
+  await signer.signTransactions([transaction]);
+}
+```
+
+## Özel İmzalayıcılar Oluşturma
+
+Backend'inizin desteklediği yetenek arayüzlerini uygulayın:
+
+```typescript
+import type {
+  SolanaMessageSigner,
+  SolanaTransactionSigner
+} from "@solana/keychain-core";
+import type { Address } from "@solana/addresses";
+import type {
+  MessagePartialSignerConfig,
+  SignableMessage,
+  TransactionPartialSignerConfig
+} from "@solana/signers";
+import type { Transaction } from "@solana/transactions";
+
+class MyCustomSigner implements SolanaTransactionSigner, SolanaMessageSigner {
+  constructor(readonly address: Address) {}
+
+  async isAvailable(): Promise<boolean> {
+    return await myBackend.healthCheck();
+  }
+
+  async signMessages(
+    messages: readonly SignableMessage[],
+    config?: MessagePartialSignerConfig
+  ) {
+    return await myBackend.signMessages(messages, config?.abortSignal);
+  }
+
+  async signTransactions(
+    transactions: readonly Transaction[],
+    config?: TransactionPartialSignerConfig
+  ) {
+    return await myBackend.signTransactions(transactions, config?.abortSignal);
+  }
+}
+```
+
+Yalnızca backend'inizin desteklediklerini uygulayın. Kit, imzalayıcıları hangi
+metotlara sahip olduklarına göre sınıflandırır; bu yüzden asla yalnızca hata fırlatan bir metot eklemeyin.
+
+Ek anahtar yönetim hizmetlerini entegre etmek için
+[İmzalayıcı Ekleme kılavuzuna](/developers/docs/tools/keychain/adding-signers) bakın.

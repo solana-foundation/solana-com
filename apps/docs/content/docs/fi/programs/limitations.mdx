@@ -1,0 +1,121 @@
+---
+title: Rajoitukset
+description: "Mitä Solana-ohjelmat eivät voi tehdä: Rust-kirjaston, laskennan, kutsusyvyyden, liukulukujen, staattisen datan ja etumerkillisen jakolaskun rajoitukset."
+---
+
+Ohjelmien kehittämiseen Solana-lohkoketjussa liittyy joitakin luontaisia
+rajoituksia. Alla on luettelo yleisistä rajoituksista, joihin saatat törmätä.
+
+## Rust-kirjastot
+
+Koska Rust-pohjaisten onchain-ohjelmien on oltava deterministisiä ja ne suoritetaan
+resurssirajoitetussa, yksisäikeisessä ympäristössä, niiden kirjastojen käyttöön
+liittyy joitakin rajoituksia.
+
+Onchain-Rust-ohjelmat tukevat suurinta osaa Rustin libstd-, libcore- ja liballoc-kirjastoista
+sekä monia kolmannen osapuolen crate-paketteja.
+
+Rajoituksia on, koska nämä ohjelmat suoritetaan resurssirajoitetussa,
+yksisäikeisessä ympäristössä ja niiden on oltava deterministisiä:
+
+- Ei pääsyä seuraaviin:
+  - `rand`
+  - `std::fs`
+  - `std::net`
+  - `std::future`
+  - `std::process`
+  - `std::sync`
+  - `std::task`
+  - `std::thread`
+  - `std::time`
+- Rajoitettu pääsy seuraaviin:
+  - `std::hash`
+  - `std::os`
+- Bincode on erittäin raskas laskennallisesti sekä sykleiltään että kutsusyvyydeltään,
+  joten sitä tulee välttää
+- Merkkijonojen muotoilua tulee välttää, koska se on myös laskennallisesti
+  raskasta.
+- `println!` ja `print!` eivät ole tuettuja, käytä sen sijaan
+  [`msg!`](https://github.com/solana-labs/solana/blob/d9b0fc0e3eec67dfe4a97d9298b15969b2804fab/sdk/program/src/log.rs#L33)
+  -makroa.
+- Suoritusympäristö asettaa rajan sille, kuinka monta käskyä ohjelma voi
+  suorittaa yhden käskyn käsittelyn aikana. Katso lisätietoja kohdasta
+  [laskentabudjetti](/developers/docs/core/fees/compute-budget).
+
+## Laskentabudjetti
+
+Lohkoketjun laskentaresurssien väärinkäytön estämiseksi jokaiselle transaktiolle
+myönnetään [laskentabudjetti](/developers/docs/references/terminology#compute-budget).
+Laskentabudjetin ylittäminen johtaa transaktion epäonnistumiseen.
+
+Katso tarkemmat tiedot [laskennallisia rajoituksia](/developers/docs/core/fees/compute-budget)
+koskevasta dokumentaatiosta.
+
+## Kutsupinon syvyys – `CallDepthExceeded`-virhe
+
+Solana-ohjelmien on tarkoitus toimia nopeasti, ja tämän mahdollistamiseksi
+ohjelman kutsupinon enimmäissyvyys on rajoitettu **64 kehykseen**.
+
+Kun ohjelma ylittää sallitun kutsupinon syvyysrajan, transaktio epäonnistuu
+virheeseen `InstructionError(_, ProgramFailedToComplete)` ja ohjelmalokiin kirjataan
+`failed: exceeded max BPF to BPF call depth`. (Virtuaalikoneen sisäinen virhe on nimeltään
+`CallDepthExceeded`, mutta asiakkaat eivät koskaan näe tätä nimeä.)
+
+## CPI-kutsusyvyys – `CallDepth`-virhe
+
+Cross-program invocation -kutsut (CPI) mahdollistavat sen, että ohjelmat voivat kutsua muita ohjelmia suoraan, mutta
+syvyys on tällä hetkellä rajoitettu arvoon `4`.
+
+<Info>
+  [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth) nostaa CPI-kutsujen
+  enimmäissyvyyden arvosta `4` arvoon `8`, kun sen ominaisuuskytkin aktivoituu.
+</Info>
+
+Kun ohjelma ylittää sallitun
+[cross-program invocation -kutsusyvyyden](/developers/docs/core/cpi), se saa
+`CallDepth`-virheen
+
+## Liukulukutyyppien tuki Rustissa
+
+Ohjelmat tukevat vain rajattua osajoukkoa Rustin liukulukuoperaatioista. Jos ohjelma
+yrittää käyttää liukulukuoperaatiota, jota ei tueta, suoritusympäristö ilmoittaa
+ratkaisemattomasta symbolista johtuvan virheen.
+
+Liukulukuoperaatiot suoritetaan ohjelmistokirjastojen, tarkemmin LLVM:n liukulukujen
+sisäisten funktioiden, avulla. Ohjelmistoemuloinnin vuoksi ne kuluttavat enemmän laskentayksiköitä kuin
+kokonaislukuoperaatiot. Yleisesti kiintopisteoperaatioita suositellaan
+silloin, kun se on mahdollista.
+
+[Solana Program Libraryn matematiikkatestit](https://github.com/solana-labs/solana-program-library/tree/master/libraries/math)
+raportoivat joidenkin matemaattisten operaatioiden suorituskyvyn. Voit ajaa testin
+synkronoimalla repon ja suorittamalla:
+
+```shell
+cargo test-sbf -- --nocapture --test-threads=1
+```
+
+Viimeaikaiset tulokset osoittavat, että liukulukuoperaatiot vaativat enemmän käskyjä kuin
+vastaavat kokonaislukuoperaatiot. Kiintopistetoteutukset voivat vaihdella, mutta ne vaativat myös
+vähemmän kuin liukulukuvastineensa:
+
+```text
+          u64   f32
+Multiply    8   176
+Divide      9   219
+```
+
+## Staattinen kirjoitettava data
+
+Ohjelmien jaetut objektit eivät tue kirjoitettavaa jaettua dataa. Ohjelmat jaetaan
+usean rinnakkaisen suorituksen kesken käyttämällä samaa jaettua vain luku -koodia ja
+-dataa. Tämä tarkoittaa, ettei kehittäjien tule sisällyttää ohjelmiin staattisia kirjoitettavia tai
+globaaleja muuttujia. Tulevaisuudessa voidaan
+lisätä copy-on-write-mekanismi kirjoitettavan datan tukemiseksi.
+
+## Etumerkillinen jakolasku
+
+SBF-käskykanta ei tue etumerkillistä jakolaskua.
+
+Etumerkillinen jakolasku toimii Rustissa edelleen: kääntäjä muuntaa sen ohjelmistopohjaisiksi
+apurutiineiksi (`compiler_builtins`), jotka kuluttavat ylimääräisiä laskentayksiköitä verrattuna
+etumerkittömään jakolaskuun.

@@ -1,0 +1,210 @@
+---
+title: コンピュートバジェット
+sidebarTitle: "コンピュートバジェット"
+description:
+  Solana におけるコンピュートユニットの上限、ComputeBudgetInstruction のバリアント、スケジューラのコストモデル、ブロック上限、実行バジェット定数について説明します。
+type: reference
+prerequisites:
+  - /developers/docs/core/fees
+  - /developers/docs/core/fees/fee-structure
+related:
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/cpi/cpi-cost-model
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: Compute unit limit, Compute budget instructions, Scheduler cost model, Block limits, Execution budget constants */}
+
+<Info>
+  **概要**
+
+デフォルトは instruction あたり 200K CU、トランザクションあたり最大 1.4M CU です。
+`SetComputeUnitLimit` と `SetComputeUnitPrice` の instruction を使用して最適化します。
+優先手数料は、実際の使用量ではなく、リクエストした CU に基づきます。
+
+</Info>
+
+<Warning>
+  **ComputeBudget の instructions は v1 トランザクションには適用されません**
+
+このページでは、レガシートランザクションと v0 トランザクションについて説明します。[v1 フォーマット](/developers/docs/core/transactions/versioned-transactions#v1-format)では、
+ComputeBudget の instructions は設定としては無視されます(150 CU と instruction のスロットを消費する
+no-op として実行されます)。上限と優先手数料はメッセージの config に直接設定され、
+未設定の上限は以下の値ではなく**ゼロ**がデフォルトになります。
+
+</Warning>
+
+## コンピュートユニット上限
+
+各 instruction には[デフォルトで 200,000 CU](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L44)が割り当てられ、
+各トランザクションは[1,400,000 CU](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L39)が上限です。
+明示的な `SetComputeUnitLimit` instruction がない場合は、
+instruction の種類に基づいて[デフォルト値が算出されます](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L196-L219):
+
+```text title="Default CU limit calculation"
+default_cu_limit = (num_non_migratable_builtin_instructions * 3,000)
+                 + (num_not_migrated_builtin_instructions * 3,000)
+                 + (num_non_builtin_instructions * 200,000)
+                 + (num_migrated_builtin_instructions * 200,000)
+```
+
+- **ビルトイン instructions**(System Program、Vote、Compute Budget、および SBF に移行されていないその他の
+  ビルトイン): それぞれ
+  [`MAX_BUILTIN_ALLOCATION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L47)
+  = 3,000 CU が割り当てられます([SIMD-0170](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0170-builtin-instruction-cost-and-budget.md) に基づく)。
+- **非ビルトイン instructions**(ユーザーがデプロイした SBF プログラム): それぞれ
+  [`DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L44)
+  = 200,000 CU が割り当てられます。
+- **移行中のビルトイン**(フィーチャーゲート): SBF への移行が完了したものは
+  非ビルトインとして扱われます(それぞれ 200,000 CU)。Stake、Config、Address Lookup
+  Table は現在 loader-v3 が所有する Core BPF プログラムであるため、それらの instructions には
+  デフォルトの 200,000 CU が適用されます。
+
+結果は `MAX_COMPUTE_UNIT_LIMIT`(1,400,000)に制限されます。
+
+トランザクションに [`SetComputeUnitLimit`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/compute-budget-interface/src/lib.rs#L32)
+instruction を含めることで、このデフォルト値を上書きできます。
+
+適切な CU 上限を決定するには:
+
+1. トランザクションをシミュレートして、CU 消費量を測定します。
+2. シミュレートした値に 10% の安全マージンを加えます。
+
+<Warning>
+  優先手数料は、実際に使用されたコンピュートユニット数*ではなく*、トランザクションでリクエストされた
+  コンピュートユニット上限によって決まります。上限を高く設定しすぎたり、デフォルト値のまま使用したりすると、
+  未使用のコンピュートユニット分も支払うことになります。
+</Warning>
+
+## Compute budget instructions
+
+[Compute Budget Program](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L155-L189)
+(`ComputeBudget111111111111111111111111111111`)には 4 つの instructions があります。
+
+| バリアント                          | ディスクリミネーター | パラメータ        | 型  | 説明                                                      |
+| -------------------------------- | ------------- | ---------------- | ----- | ---------------------------------------------------------------- |
+| `RequestHeapFrame`               | `1`           | `bytes`          | `u32` | トランザクション内の各プログラムに対してリクエストするヒープサイズ(バイト単位) |
+| `SetComputeUnitLimit`            | `2`           | `units`          | `u32` | トランザクションが消費できる最大 CU                              |
+| `SetComputeUnitPrice`            | `3`           | `micro_lamports` | `u64` | micro-lamports 単位の CU 価格                                       |
+| `SetLoadedAccountsDataSizeLimit` | `4`           | `bytes`          | `u32` | トランザクションがロードできるアカウントデータの合計最大バイト数         |
+
+[ソース: `ComputeBudgetInstruction` enum](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/compute-budget-interface/src/lib.rs#L24)
+
+### 制約とエラー条件
+
+[compute budget instructions の処理](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L101-L153)時には、
+次のルールが適用されます:
+
+- **種類ごとに 1 つ**: 各 instruction バリアントは、1 つのトランザクションにつき 1 つのみ許可されます。
+  重複して含めると `DuplicateInstruction` エラーが発生します
+  (トランザクション全体が失敗します)。
+- **`RequestHeapFrame`**: 値は
+  [`MIN_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L49)
+  (32 KiB)以上
+  [`MAX_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L48)
+  (256 KiB)以下で、かつ
+  [1,024 の倍数](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L192-L194)である必要があります。
+  それ以外の場合、トランザクションは `InvalidInstructionData` で失敗します。ヒープサイズは、
+  トランザクション内で呼び出されるすべてのプログラム(CPI を含む)に適用されます。
+- **`SetComputeUnitLimit`**: 任意の `u32` 値が受け付けられます。実効上限は
+  [`MAX_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L39)
+  (1,400,000)に制限されます。
+- **`SetComputeUnitPrice`**: 任意の `u64` 値(0 から `u64::MAX`)が受け付けられます。
+- **`SetLoadedAccountsDataSizeLimit`**: 値は 0 より大きい必要があります
+  (`NonZeroU32`)。値が 0 の場合は
+  [`InvalidLoadedAccountsDataSizeLimit`](https://github.com/anza-xyz/agave/blob/v3.1.8/compute-budget-instruction/src/compute_budget_instruction_details.rs#L141) となります。
+  実効上限は
+  [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)
+  (64 MiB)に制限されます。
+- **認識されないデータ**: Compute Budget Program に送信された instruction のうち、
+  既知のバリアントにデシリアライズできないものは
+  `InvalidInstructionData` で失敗します。
+
+<Note>
+  以下のスケジューラのコストモデルは、validator 内部での実行前のコスト見積もりについて説明するものです。
+  ほとんどの開発者は、上記の compute budget instructions だけ把握していれば十分です。
+</Note>
+
+## スケジューラのコストモデル
+
+validator の[スケジューラ](https://github.com/anza-xyz/agave/blob/v3.1.8/core/src/banking_stage/transaction_scheduler/receive_and_buffer.rs)は、
+[コストモデル](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs)を使用して、**実行前に**トランザクションのリソース使用量を見積もります。
+この実行前のコスト見積もりによって、トランザクションがブロックの残り容量に収まるかどうかが判断されます。
+これは、実行中に行われる CU メータリングとは別のものです。
+
+スケジューラの合計コストは、次の 5 つの要素の合計です
+([`UsageCostDetails::sum`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/transaction_cost.rs#L168-L174)):
+
+```text title="Scheduler cost formula"
+total_cost = signature_cost
+           + write_lock_cost
+           + data_bytes_cost
+           + programs_execution_cost
+           + loaded_accounts_data_size_cost
+```
+
+### コストの構成要素
+
+| 要素                                                                                                             | 説明                                |
+| --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| [**署名コスト**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L144-L179)            | 署名タイプごとの、1 署名あたりのコスト |
+| [**書き込みロックコスト**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L182-L184)           | 書き込み可能なアカウントごと                       |
+| [**instruction data のコスト**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L211-L213)     | instruction data の合計バイト数に基づく      |
+| [**プログラム実行コスト**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L187-L208)   | compute budget の CU 上限、またはデフォルト値    |
+| [**ロードされたアカウントデータのコスト**](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/cost_model.rs#L215-L219) | ロードされたアカウントデータの合計サイズに基づく    |
+
+すべての値の単位はコンピュートユニットです。
+
+### スケジューラのコスト定数
+
+| 定数                                                                                                               | 値     |
+| ---------------------------------------------------------------------------------------------------------------------- | --------- |
+| [`COMPUTE_UNIT_TO_US_RATIO`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L8)     | 30        |
+| [`SIGNATURE_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L10)              | 720 CU   |
+| [`SECP256K1_VERIFY_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L12)       | 6,690 CU |
+| [`ED25519_VERIFY_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L14)         | 2,280 CU |
+| [`ED25519_VERIFY_STRICT_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L16)  | 2,400 CU |
+| [`SECP256R1_VERIFY_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L18)       | 4,800 CU |
+| [`WRITE_LOCK_UNITS`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L20)            | 300 CU   |
+| [`INSTRUCTION_DATA_BYTES_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/cost-model/src/block_cost_limits.rs#L22) | 4         |
+
+### ブロック上限
+
+スケジューラはブロックごとの上限を適用します。トランザクションを追加するといずれかの上限を超える場合、
+そのトランザクションはブロックに含まれません。
+
+ブロック上限は slot time に応じてスケールします
+([SIMD-0525](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0525-reduce-slot-times.md))。
+Mainnet は [SIMD-0286](https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0286-raise-block-limits-to-100M.md)
+が有効な状態で 200ms の slot で稼働しており、上限は次のとおりです:
+
+| 上限                                                                                                                            | 値      |
+| -------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| [ブロックあたりのコンピュートユニット](https://github.com/anza-xyz/agave/blob/f48350bb93/runtime/src/slot_params.rs#L171)                     | 50,000,000 |
+| [ブロックあたりの書き込み可能アカウント 1 つ当たりのコンピュートユニット](https://github.com/anza-xyz/agave/blob/f48350bb93/runtime/src/slot_params.rs#L94) | 20,000,000 |
+| [ブロックあたりのアカウントデータサイズの増加量](https://github.com/anza-xyz/agave/blob/f48350bb93/runtime/src/slot_params.rs#L171)         | 50 MB      |
+
+SIMD-0286 が元の 400ms の slot time だった場合、同じ上限は
+100,000,000、40,000,000、100 MB でした。
+
+## 実行バジェット定数
+
+[`execution_budget.rs`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs)
+の以下の定数は、トランザクション実行中のランタイム上限を定義します:
+
+| 定数                                                                                                                                 | 値       | 説明                                                                                                        |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------ |
+| [`MAX_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L39)                    | 1,400,000   | トランザクションあたりの最大 CU 上限                                                                                   |
+| [`DEFAULT_INSTRUCTION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L44)    | 200,000     | 非ビルトイン instruction あたりのデフォルト CU                                                                            |
+| [`MAX_BUILTIN_ALLOCATION_COMPUTE_UNIT_LIMIT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L47) | 3,000       | ビルトイン instruction あたりのデフォルト CU(SIMD-0170)                                                                    |
+| [`DEFAULT_HEAP_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L43)                         | 8 CU       | 32 KiB のヒープページあたりのコスト                                                                                          |
+| [`INVOKE_UNITS_COST_SIMD_0339`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L23)               | 946 CU     | CPI 呼び出し 1 回あたりのコスト(SIMD-0339 は Mainnet、Devnet、Testnet で有効)                                  |
+| [`DEFAULT_INVOCATION_COST`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L21)                   | 1,000 CU   | SIMD-0339 以前の CPI 呼び出しコスト                                                                               |
+| [`MIN_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L49)                      | 32,768      | 最小ヒープサイズ(32 KiB)                                                                                         |
+| [`MAX_HEAP_FRAME_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L48)                      | 262,144     | 最大ヒープサイズ(256 KiB)                                                                                        |
+| [`MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L53)       | 67,108,864  | トランザクションあたりのロード可能な最大アカウントデータ量(64 MiB)                                                               |
+| [`MAX_INSTRUCTION_STACK_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L8)                | 5           | instruction スタックの最大深度(トップレベル + CPI)                                                                 |
+| [`MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L10)     | 9           | [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth) 適用時の instruction スタックの最大深度(トップレベル + CPI) |
+| [`MAX_CALL_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L34)                            | 64          | プログラム内での SBF 間呼び出しの最大深度                                                                     |
+| [`STACK_FRAME_SIZE`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L37)                          | 4,096 バイト | SBF スタックフレーム 1 つあたりのサイズ                                                                                        |

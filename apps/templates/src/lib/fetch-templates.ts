@@ -31,10 +31,10 @@ type TemplatesJsonGroup = {
   }[];
 };
 
-/**
- * Fetch templates from GitHub PR branch
- */
-export async function fetchTemplatesFromGitHub(): Promise<Template[]> {
+/** Load the catalog, with READMEs for all templates or a single detail page. */
+export async function fetchTemplatesFromGitHub({
+  readme = true,
+}: { readme?: boolean | string } = {}): Promise<Template[]> {
   try {
     const response = await fetch(GITHUB_TEMPLATES_JSON, {
       next: { revalidate: 60 }, // Revalidate every minute (ISR)
@@ -51,21 +51,21 @@ export async function fetchTemplatesFromGitHub(): Promise<Template[]> {
 
     for (const group of data) {
       for (const template of group.templates) {
-        // Fetch readme from GitHub
-        const readmePath = `${GITHUB_RAW_BASE}/${template.path}/README.md`;
-        let readme = "";
-
-        try {
-          const readmeResponse = await fetch(readmePath, {
-            next: { revalidate: 60 }, // Revalidate every minute (ISR)
-          });
-          if (readmeResponse.ok) {
-            const readmeText = await readmeResponse.text();
-            // Convert markdown to HTML with syntax highlighting
-            readme = await markdownToHtml(readmeText);
+        let readmeHtml = "";
+        if (readme === true || readme === template.name) {
+          try {
+            const readmeResponse = await fetch(
+              `${GITHUB_RAW_BASE}/${template.path}/README.md`,
+              { next: { revalidate: 60 } },
+            );
+            if (readmeResponse.ok) {
+              readmeHtml = await markdownToHtml(await readmeResponse.text(), {
+                embedded: true,
+              });
+            }
+          } catch (error) {
+            console.warn(`Failed to fetch readme for ${template.name}`, error);
           }
-        } catch (e) {
-          console.warn(`Failed to fetch readme for ${template.name}`, e);
         }
 
         templates.push({
@@ -77,7 +77,7 @@ export async function fetchTemplatesFromGitHub(): Promise<Template[]> {
           keywords: template.keywords,
           name: template.name,
           path: template.path,
-          readme,
+          readme: readmeHtml,
           repoUrl: `https://github.com/solana-foundation/templates/tree/main/${template.path}`,
           usecase: template.usecase,
         });

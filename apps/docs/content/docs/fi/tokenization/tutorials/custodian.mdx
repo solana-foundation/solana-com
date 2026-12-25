@@ -1,0 +1,251 @@
+---
+title: Pääsyrajoitetun tokenin säilyttäminen säilyttäjänä
+sidebarTitle: "Säilytä säilyttäjänä"
+description:
+  "Toimi pääsyrajoitetun tokenin säilyttäjän puolella: johda säilytysosoite, lisää se sallittujen listalle, vastaanota omaisuuserä, havaitse jäädytys ja täsmäytä ilmoitetulla vahvistustasolla."
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+related:
+  - /developers/docs/tokenization/custody/custody-integration
+  - /developers/docs/tokenization/tutorials/issuing/operate-the-token
+  - /developers/docs/defi/exchange
+"og:title": Custodian Integration Tutorial for Gated Tokens on Solana
+"twitter:title": Custodian Integration Tutorial for Gated Tokens on Solana
+---
+
+import DeriveAta from "/snippets/examples/paths/assets/gated-token/derive-ata.mdx";
+import DisplayThawed from "/snippets/examples/paths/assets/gated-token/display-thawed.mdx";
+import ReadThawed from "/snippets/examples/paths/assets/gated-token/read-thawed.mdx";
+import DisplayFrozen from "/snippets/examples/paths/assets/gated-token/display-frozen.mdx";
+import ReadFrozen from "/snippets/examples/paths/assets/gated-token/read-frozen.mdx";
+import FinalizedConfig from "/snippets/examples/paths/assets/gated-token/finalized-config.mdx";
+import DisplayFinalized from "/snippets/examples/paths/assets/gated-token/display-finalized.mdx";
+import ReadFinalized from "/snippets/examples/paths/assets/gated-token/read-finalized.mdx";
+import SolanaAccount from "/snippets/examples/paths/assets/gated-token/solana-account.mdx";
+import PositionListing from "/snippets/examples/paths/assets/gated-token/position-listing.mdx";
+
+[Liikkeeseenlaskuopas](/developers/docs/tokenization/tutorials/issuing) rakentaa
+pääsyrajoitetun tokenin liikkeeseenlaskijan näkökulmasta. Tämä opas käsittelee säilyttäjän puolta, jossa
+säilytysjärjestelmä pitää omaisuuserää asiakkaan puolesta ja sen on osattava käsitellä se, mitä liikkeeseenlaskija
+tekee hallintatoiminnoillaan. Opas jatkaa mintillä oppaasta
+[rajaa haltijat](/developers/docs/tokenization/tutorials/issuing/gate-the-holders),
+joten `$MINT` ja `$LIST` pitäisi jo olla viety ympäristömuuttujiksi samassa verkossa.
+
+<Info>
+**Säilyttäjän ja liikkeeseenlaskijan vaiheet**
+
+Säilyttäjän vaiheissa luetaan säilytystili komennolla `spl-token`, joka sisältyy
+Solana CLI -asennukseen. Jos haluat lukea sen myös koodista, käytä
+liikkeeseenlaskuoppaan Kit-, Web3.js v3- tai Rust-projektin skriptejä `derive-ata` ja `read-account`.
+`spl-token`-komennot käyttävät arvoa `$RPC_URL`, kun se on asetettu, ja muuten devnetiä.
+Liikkeeseenlaskijan vaiheissa ajetaan liikkeeseenlaskuoppaan
+skriptit, ja ne on merkitty niiden kohdalle: oikeassa integraatiossa niitä ajaa toinen osapuoli.
+</Info>
+
+<Steps titleSize="h2">
+
+<Step title="Luo säilytysosoite">
+
+Säilyttäjä pitää omaisuuserää osoitteessa, jota se hallitsee. Tässä avaintiedosto
+korvaa sen, mitä avainhallintajärjestelmäsi tuottaa; katso tuotantokäytöstä
+[taustajärjestelmän valinta](/developers/docs/tools/keychain/choosing-a-backend). Säilyttäjä ei allekirjoita tässä oppaassa mitään, joten se
+ei tarvitse SOL-tokeneita.
+
+```bash Terminal
+solana-keygen new --no-bip39-passphrase --silent \
+  --outfile ~/.config/solana/demo-custodian.json
+export CUSTODIAN=$(solana-keygen pubkey ~/.config/solana/demo-custodian.json)
+```
+
+</Step>
+
+<Step title="Johda token account -osoite ennen kuin se on olemassa">
+
+Omaisuuserä ei sijaitse lompakkosi osoitteessa. Se sijaitsee lompakosta ja mintistä
+johdetulla associated token account -tilillä. Mukana on kaksi osoitetta:
+
+- **Lompakko** on se, jonka liikkeeseenlaskija lisää sallittujen listalle. Se on
+  käyttöönottopäätös.
+- **Associated token account** pitää sisällään saldon, liikkeeseenlaskija jäädyttää sen,
+  ja täsmäytyksesi lukee sen.
+
+Associated token account -tilin osoite on deterministinen, joten voit laskea sen ennen kuin
+tili on olemassa ja ottaa valvonnan ja täsmäytyksen käyttöön ennen ensimmäistä
+siirtoa. Tallenna skripti nimellä `derive-ata.ts` (Rustissa `src/bin/derive-ata.rs`)
+ja aja se arvolla `$CUSTODIAN`.
+
+<DeriveAta />
+
+Vie sen tulostama `Associated token address` muuttujaksi `CUSTODY_ATA`; alla olevat lukukomennot
+käyttävät sitä:
+
+```bash Terminal
+export CUSTODY_ATA=<the associated token address>
+```
+
+Jos alustasi kierrättää lompakoita asiakaskohtaisesti tai talletuskohtaisesti, jokainen lompakko on lisättävä sallittujen listalle, ennen kuin
+se voi vastaanottaa (katso
+[säilytysintegraatio](/developers/docs/tokenization/custody/custody-integration)).
+
+</Step>
+
+<Step title="Lisää osoite sallittujen listalle">
+
+Liikkeeseenlaskijan puoli. Annat lompakon osoitteen, et token accountia, ja
+liikkeeseenlaskija kirjaa käyttöönottopäätöksen komennolla `allowlist-add`:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx allowlist-add.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin allowlist-add -- $CUSTODIAN
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Vastaanota omaisuuserä">
+
+Taas liikkeeseenlaskijan puoli: 500 yksikön mintaus säilytysosoitteeseen. Token account on
+luotu ja vapautettu jäädytyksestä samassa transaktiossa, koska lompakko on listalla.
+
+<CodeGroup>
+```bash TypeScript
+npx tsx mint.ts $CUSTODIAN 500
+```
+
+```bash Rust
+cargo run --release --bin mint -- $CUSTODIAN 500
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Vahvista, mitä hallussasi on">
+
+Takaisin säilyttäjän puolelle. Lue token account suoraan komennolla `spl-token`:
+
+<DisplayThawed />
+
+Jos haluat lukea sen koodista, käytä skriptiä `read-account` oppaasta
+[operoi tokenia](/developers/docs/tokenization/tutorials/issuing/operate-the-token#offboard-a-holder),
+ajettuna arvolla `$CUSTODY_ATA`:
+
+<ReadThawed />
+
+Lue kaksi kenttää. **Balance** on positio. `spl-token` soveltaa mintin
+kuutta desimaalia ja näyttää `Balance: 500`; skriptit tulostavat raakamäärän perusyksiköissä,
+`500000000`. **State** on kenttä, jota säilytysjärjestelmän on osattava käsitellä:
+`Initialized` tarkoittaa, että tili on sulatettu ja käytettävissä, ja `Frozen` tarkoittaa, että
+se ei ole. Jos säilytysjärjestelmä ei näytä tätä kenttää, epäonnistunutta nostoa ei voi
+selittää tilin tilalla.
+
+Tuloste `spl-token display` varoittaa myös, että mintillä on pysyvä
+valtuutettu (permanent delegate), joka voi siirtää saldon pois tililtä milloin tahansa. Säilyttäjän
+täytyy saada liikkeeseenlaskijalta tieto tästä sekä luokka tällaisille siirroille
+täsmäytyksessään.
+
+</Step>
+
+<Step title="Havaitse jäädytys">
+
+Liikkeeseenlaskija voi jäädyttää hallussasi olevan tilin ilman, että osallistut siihen, joten
+havaitsemisen on perustuttava tilin valvontaan eikä epäonnistuneeseen
+nostoon. Liikkeeseenlaskijan puoli:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx freeze.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin freeze -- $CUSTODIAN
+```
+</CodeGroup>
+
+Lue tili nyt uudelleen:
+
+<DisplayFrozen />
+
+Aja koodista `read-account` uudelleen arvolla `$CUSTODY_ATA`:
+
+<ReadFrozen />
+
+**State** on nyt `Frozen`. Saldo ei ole muuttunut: omaisuus on edelleen
+tilillä, mutta sitä ei voi siirtää. Ilmoita jäädytetty positio ei-käytettävissä olevaksi, älä nollaksi.
+
+Pyydä liikkeeseenlaskijaa palauttamaan se ennen kuin jatkat:
+
+<CodeGroup>
+```bash TypeScript
+npx tsx thaw.ts $CUSTODIAN
+```
+
+```bash Rust
+cargo run --release --bin thaw -- $CUSTODIAN
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Täsmäytä ilmoitetulla vahvistustasolla">
+
+Täsmäytys kirjanpitojärjestelmää vasten tarvitsee määritellyn ajankohdan, ei
+"nyt"-hetkeä. Komennolla `spl-token` ei ole `--commitment`-lippua: se lukee Solana CLI:n
+asetuksiin määritetyllä vahvistustasolla, oletuksena `confirmed`. Jos haluat `finalized`-luvun, pidä
+erillistä asetustiedostoa ja anna se valinnalla `-C`.
+
+Asetustiedosto korvaa asetuksesi sen sijaan, että lisäisi niihin, joten siinä
+on oltava klusterin nimi vahvistustason lisäksi. Ilman `json_rpc_url`-asetusta luku
+menee mainnetiin, jossa `$CUSTODY_ATA` ei ole olemassa. Alla oleva komento
+kirjoittaa siihen arvon `$RPC_URL`, kun se on asetettu, ja muuten devnetin.
+
+<FinalizedConfig />
+
+Lue sitten tili tällä asetustiedostolla:
+
+<DisplayFinalized />
+
+Skriptit ottavat vahvistustason toisena argumenttinaan, joten aja koodista
+`read-account` arvoilla `$CUSTODY_ATA finalized`:
+
+<ReadFinalized />
+
+Käytä täsmäytystehtävässä erillistä asetustiedostoa, älä komentoa `solana config set --commitment finalized`,
+jotta muut komennot säilyttävät oman vahvistustasonsa.
+
+`solana account` palauttaa raakatilin: sen lamport-määrän, omistajaohjelman ja
+datatavut base64-koodattuina, ja saldo on datan sisällä:
+
+<SolanaAccount />
+
+Luettelo asiakkaan omistusten positioista:
+
+<PositionListing />
+
+Käytä tasoa `finalized` kaikkeen, mikä syöttää kirjanpitojärjestelmää; katso
+[selvitys ja finaliteetti](/developers/docs/defi/finality), miksi muut
+tasot eivät sovellu siihen.
+
+</Step>
+
+</Steps>
+
+## Tuotantointegraation vaatimukset
+
+Kaikki yllä oleva on lukuoperaatio tai yksittäinen transaktio. Tuotantointegraatio
+tarvitsee myös jatkuvaa havaitsemista: tilaa hallussasi olevat tilit ja mint,
+johon keskeytys kirjataan, jotta jäädytys, keskeytys tai pysyvän valtuutetun
+siirto laukaisee hälytyksen ennen kuin asiakkaan ohje epäonnistuu sen vuoksi.
+[Säilytysintegraatio](/developers/docs/tokenization/custody/custody-integration)
+luettelee, mitä säilyttäjän järjestelmien on tuettava.
+
+## Seuraavat vaiheet
+
+- [Valmistele holvi pääsyrajoitetulle tokenille](/developers/docs/tokenization/tutorials/vault):
+  omaisuudenhoitajan puoli samasta tokenista
+- [Säilytysintegraatio](/developers/docs/tokenization/custody/custody-integration):
+  mitä säilyttäjän on tuettava pääsyrajoitetun omaisuuserän säilyttämiseksi

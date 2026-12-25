@@ -1,0 +1,427 @@
+---
+title: طلبات المعاملات
+description:
+  أنشئ تدفقات دفع تفاعلية مع إنشاء المعاملات من جانب الخادم
+---
+
+تتيح طلبات المعاملات تدفقات دفع تفاعلية من خلال السماح للمحافظ
+بالتواصل مع خادمك لإنشاء أي معاملة على سولانا. وهذا يتيح
+حالات استخدام متقدمة مثل سك رموز NFT، والتسعير الديناميكي، ومعاملات DeFi
+متعددة الخطوات، ومنطق الأعمال المخصص.
+
+## نظرة عامة
+
+تتبع طلبات المعاملات تنسيق عنوان URL التالي:
+
+```
+solana:<server-endpoint-url>
+```
+
+تُرسل المحفظة طلبَي HTTP إلى نقطة النهاية الخاصة بك:
+
+1. **طلب GET** - استرداد معلومات الدفع (التسمية، الأيقونة)
+2. **طلب POST** - الحصول على المعاملة المطلوب توقيعها
+
+يجب تشغيل الأمثلة في هذه الصفحة التي تستخدم `await` على المستوى الأعلى
+كوحدات ES. راجع [استخدام وحدات ES](/developers/docs/tools/solana-pay/quickstart/installation#use-es-modules).
+
+## الإعداد الأساسي
+
+### 1. تثبيت الحزم المطلوبة
+
+```bash
+npm install @solana/pay@beta @solana/kit@^6.5.0 @solana-program/system@^0.12 \
+  @solana-program/token@^0.12 @solana/kit-plugin-rpc@^0.8 @solana/kit-plugin-payer@^0.8 @solana/kit-plugin-instruction-plan@^0.8
+```
+
+### 2. إنشاء نقطة نهاية API
+
+أعدّ نقطة نهاية API تعالج كلًا من طلبات GET وPOST:
+
+```typescript
+// pages/api/pay.ts (Next.js) or similar endpoint
+import { address, createNoopSigner, lamports } from "@solana/kit";
+import { getTransferSolInstruction } from "@solana-program/system";
+import { createMerchantClient } from "@solana/pay";
+
+const MERCHANT_WALLET = address(process.env.MERCHANT_WALLET);
+
+export default async function handler(req, res) {
+  if (req.method === "GET") {
+    return handleGet(req, res);
+  }
+
+  if (req.method === "POST") {
+    return handlePost(req, res);
+  }
+
+  return res.status(405).json({ error: "Method not allowed" });
+}
+
+// GET request handler
+async function handleGet(req, res) {
+  const label = "My Store";
+  const icon = "https://mystore.com/icon.png";
+
+  res.status(200).json({
+    label,
+    icon
+  });
+}
+
+// POST request handler
+async function handlePost(req, res) {
+  try {
+    const { account } = req.body;
+
+    if (!account) {
+      return res.status(400).json({ error: "Missing account parameter" });
+    }
+
+    const buyerAddress = address(account);
+
+    // Create the merchant client for building the transaction
+    const merchant = createMerchantClient({
+      rpcUrl: process.env.SOLANA_RPC_URL
+    });
+
+    // Build transfer instruction (createNoopSigner because the wallet signs later)
+    const instruction = getTransferSolInstruction({
+      source: createNoopSigner(buyerAddress),
+      destination: MERCHANT_WALLET,
+      amount: lamports(100_000_000n) // 0.1 SOL
+    });
+
+    // Build a base64-encoded transaction
+    const transaction = merchant.pay.buildTransaction(buyerAddress, [
+      instruction
+    ]);
+
+    res.status(200).json({
+      transaction,
+      message: "Thanks for your purchase!"
+    });
+  } catch (error) {
+    console.error("Transaction creation error:", error);
+    res.status(500).json({ error: "Failed to create transaction" });
+  }
+}
+```
+
+### 3. إنشاء عنوان URL للدفع
+
+أنشئ عنوان URL لطلب المعاملة:
+
+```typescript
+import { encodeURL } from "@solana/pay";
+
+// Your API endpoint
+const apiUrl = "https://yoursite.com/api/pay";
+
+// Create transaction request URL
+const url = encodeURL({
+  link: new URL(apiUrl)
+});
+
+console.log(url.toString());
+// Output: solana:https://yoursite.com/api/pay
+```
+
+## من جانب المحفظة: جلب طلبات المعاملات
+
+من جانب المحفظة، استخدم `fetchTransaction` لاسترداد معاملة وتوقيعها
+من عنوان URL لطلب المعاملة:
+
+```typescript
+import { createWalletClient } from "@solana/pay";
+
+const wallet = createWalletClient({
+  rpcUrl: "https://api.mainnet.solana.com",
+  payer: myWalletSigner
+});
+
+// Parse the Solana Pay URL
+const parsed = wallet.pay.parseURL(url);
+
+if ("link" in parsed) {
+  // This is a transaction request — fetch the transaction from the server
+  const transaction = await wallet.pay.fetchTransaction(
+    myWalletSigner.address,
+    parsed.link
+  );
+  // Sign and send the transaction...
+}
+```
+
+## أمثلة متقدمة
+
+### الدفع بواسطة رمز SPL
+
+أنشئ معاملة للدفع بعملة USDC:
+
+```typescript
+import { address } from "@solana/kit";
+import {
+  fetchMint,
+  findAssociatedTokenPda,
+  getTransferCheckedInstruction,
+  TOKEN_PROGRAM_ADDRESS
+} from "@solana-program/token";
+
+async function createTokenPaymentInstruction(rpc, buyer, amount) {
+  const USDC_MINT = address("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+
+  // Get mint info for decimals
+  const mint = await fetchMint(rpc, USDC_MINT);
+
+  // Derive associated token accounts
+  const [buyerATA] = await findAssociatedTokenPda({
+    owner: buyer,
+    tokenProgram: TOKEN_PROGRAM_ADDRESS,
+    mint: USDC_MINT
+  });
+  const [merchantATA] = await findAssociatedTokenPda({
+    owner: MERCHANT_WALLET,
+    tokenProgram: TOKEN_PROGRAM_ADDRESS,
+    mint: USDC_MINT
+  });
+
+  // Calculate token amount with decimals
+  const tokenAmount = BigInt(Math.round(amount * 10 ** mint.data.decimals));
+
+  return getTransferCheckedInstruction({
+    source: buyerATA,
+    mint: USDC_MINT,
+    destination: merchantATA,
+    authority: buyer,
+    amount: tokenAmount,
+    decimals: mint.data.decimals
+  });
+}
+```
+
+يجب أن يكون token account الخاص بعملة USDC للتاجر (`merchantATA`) موجودًا مسبقًا، وإلا
+فستفشل عملية التحويل مع الخطأ `Invalid account data for instruction`. أنشئه مرة واحدة
+قبل البدء بقبول المدفوعات (راجع
+[إنشاء token account](/developers/docs/tokens/basics/create-token-account)).
+ولإنشائه عند الطلب بدلًا من ذلك، ضع تعليمة الإنشاء قبل عملية التحويل.
+عندها يدفع المشتري rent الحساب في المرة الأولى:
+
+```typescript
+import { createNoopSigner } from "@solana/kit";
+import { getCreateAssociatedTokenIdempotentInstructionAsync } from "@solana-program/token";
+
+const createMerchantATA = await getCreateAssociatedTokenIdempotentInstructionAsync({
+  payer: createNoopSigner(buyer),
+  owner: MERCHANT_WALLET,
+  mint: USDC_MINT
+});
+// buildTransaction(buyer, [createMerchantATA, transferInstruction])
+```
+
+### التسعير الديناميكي مع الخصومات
+
+نفّذ التسعير الديناميكي استنادًا إلى بيانات العميل:
+
+```typescript
+async function handlePost(req, res) {
+  const { account } = req.body;
+  const buyer = address(account);
+
+  // Check if customer holds discount NFT
+  const hasDiscountNFT = await checkForDiscountNFT(buyer);
+
+  // Calculate dynamic price
+  let price = 10; // $10 base price
+  if (hasDiscountNFT) {
+    price = price * 0.8; // 20% discount
+  }
+
+  const merchant = createMerchantClient({
+    rpcUrl: process.env.SOLANA_RPC_URL
+  });
+  const instruction = await createTokenPaymentInstruction(
+    merchant.rpc,
+    buyer,
+    price
+  );
+  const transaction = merchant.pay.buildTransaction(buyer, [instruction]);
+
+  const message = hasDiscountNFT
+    ? `20% discount applied! Total: $${price.toFixed(2)}`
+    : `Total: $${price.toFixed(2)}`;
+
+  res.status(200).json({ transaction, message });
+}
+```
+
+### التكامل مع إدارة الطلبات
+
+قم بالتكامل مع نظام الطلبات الحالي لديك:
+
+```typescript
+import { address, AccountRole, createNoopSigner, lamports } from "@solana/kit";
+
+// Enhanced POST handler with order management
+async function handlePost(req, res) {
+  const { account } = req.body;
+  const { orderId } = req.query;
+
+  if (!orderId) {
+    return res.status(400).json({ error: "Missing order ID" });
+  }
+
+  // Get order details
+  const order = await db.orders.findById(orderId);
+  if (!order || order.status !== "pending") {
+    return res.status(400).json({ error: "Invalid order" });
+  }
+
+  const buyer = address(account);
+
+  // Create payment instruction (createNoopSigner because the wallet signs later)
+  const instruction = getTransferSolInstruction({
+    source: createNoopSigner(buyer),
+    destination: MERCHANT_WALLET,
+    amount: lamports(BigInt(Math.round(order.total * 1e9)))
+  });
+
+  // Add reference for tracking (accounts is readonly, so spread into a new instruction)
+  const withRef = {
+    ...instruction,
+    accounts: [
+      ...(instruction.accounts ?? []),
+      {
+        address: address(order.referenceKey),
+        role: AccountRole.READONLY
+      }
+    ]
+  };
+
+  const merchant = createMerchantClient({ rpcUrl: process.env.SOLANA_RPC_URL });
+  const transaction = merchant.pay.buildTransaction(buyer, [withRef]);
+
+  // Update order status
+  await db.orders.update(orderId, {
+    status: "processing",
+    walletAddress: account
+  });
+
+  res.status(200).json({
+    transaction,
+    message: `Order ${order.id} - ${order.items.length} items`
+  });
+}
+```
+
+## التحقق من الدفع
+
+تحقق من المعاملات المكتملة:
+
+```typescript
+import { address } from "@solana/kit";
+import { createMerchantClient } from "@solana/pay";
+
+const merchant = createMerchantClient({
+  rpcUrl: "https://api.mainnet.solana.com"
+});
+
+async function validatePayment(reference, recipient, amount) {
+  try {
+    const found = await merchant.pay.findReference(reference);
+
+    // findReference only locates a signature mentioning the reference address.
+    // validateTransfer checks recipient, amount, and token match.
+    await merchant.pay.validateTransfer(found.signature, {
+      recipient,
+      amount,
+      reference
+    });
+
+    return {
+      success: true,
+      signature: found.signature
+    };
+  } catch (error) {
+    console.error("Payment validation error:", error);
+  }
+
+  return { success: false };
+}
+```
+
+## معالجة الأخطاء
+
+نفّذ معالجة قوية للأخطاء:
+
+```typescript
+async function handlePost(req, res) {
+  try {
+    const { account } = req.body;
+
+    if (!account) {
+      return res.status(400).json({
+        error: "Missing account parameter",
+        code: "MISSING_ACCOUNT"
+      });
+    }
+
+    let buyer;
+    try {
+      buyer = address(account);
+    } catch {
+      return res.status(400).json({
+        error: "Invalid account address",
+        code: "INVALID_ACCOUNT"
+      });
+    }
+
+    const instruction = getTransferSolInstruction({
+      source: createNoopSigner(buyer),
+      destination: MERCHANT_WALLET,
+      amount: lamports(100_000_000n)
+    });
+
+    const merchant = createMerchantClient({
+      rpcUrl: process.env.SOLANA_RPC_URL
+    });
+    const transaction = merchant.pay.buildTransaction(buyer, [instruction]);
+
+    res.status(200).json({
+      transaction,
+      message: "Payment ready"
+    });
+  } catch (error) {
+    console.error("Transaction request error:", error);
+
+    res.status(500).json({
+      error: "Internal server error",
+      code: "INTERNAL_ERROR"
+    });
+  }
+}
+```
+
+## أفضل الممارسات
+
+### الأمان
+
+- تحقق من صحة جميع معلمات الإدخال
+- احسب المبالغ من جانب الخادم فقط
+- استخدم HTTPS لجميع نقاط النهاية
+- طبّق تحديد معدل الطلبات
+- خزّن البيانات الحساسة بشكل آمن
+
+### الأداء
+
+- خزّن البيانات كثيرة الوصول مؤقتًا
+- استخدم تجميع الاتصالات
+- طبّق مهلات زمنية للطلبات
+- فكّر في استخدام webhooks لتأكيد الدفع
+
+### تجربة المستخدم
+
+- قدّم رسائل خطأ واضحة
+- اعرض تقدم المعاملة
+- تعامل مع مشكلات الشبكة بسلاسة
+- ادعم إعادة محاولة المعاملات

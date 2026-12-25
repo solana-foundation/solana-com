@@ -1,0 +1,314 @@
+---
+title: "Conecta con un puente IBC una app chain que sigue en funcionamiento"
+sidebarTitle: "Puente IBC"
+description: "Mantén en funcionamiento una cadena de Cosmos SDK y conecta su token con Solana mediante un programa de cliente ligero de Tendermint, un módulo de escrow y acuñaciones verificadas con pruebas. Cubre la arquitectura, los operadores, las autoridades, los límites y el diseño de referencia de Akash."
+type: guide
+---
+
+Usa esta guía cuando la cadena de Cosmos siga en funcionamiento y quieras tener su token
+en Solana. Cubre los [programas](/developers/docs/core/programs), el módulo de
+Cosmos, los operadores y las autoridades que necesita un puente basado en cliente ligero, tomando
+el diseño publicado de Akash como referencia.
+
+**Mantén la cadena. Demuestra cada acuñación.** Los tokens se bloquean en Cosmos y se acuñan
+en Solana únicamente contra una prueba que los propios programas de Solana verifican, a través de un
+cliente ligero de tu cadena.
+
+<Columns cols={3}>
+<Card title="Verificado, no certificado">
+
+Un programa de cliente ligero comprueba las firmas de los validadores en los encabezados de Cosmos, y el
+programa de tokens comprueba una prueba de almacenamiento de cada depósito.
+
+</Card>
+<Card title="El suministro permanece en Cosmos">
+
+Cada token en Solana está respaldado por un escrow en Cosmos. Supervisa esa invariante
+de forma continua.
+
+</Card>
+<Card title="Una operación continua">
+
+Los relayers, los reporters, los guardianes de pausa y las autoridades de actualización necesitan responsables mientras
+el puente esté en funcionamiento.
+
+</Card>
+</Columns>
+
+## Cuándo conectar con un puente en lugar de detener la cadena [#when-to-use]
+
+Usa un puente cuando la cadena de Cosmos siga en funcionamiento pero quieras su token en Solana: para
+la liquidez, las wallets y las aplicaciones de Solana, mientras los validadores, la gobernanza y
+el resto del producto permanecen donde están.
+
+En este diseño, el suministro canónico permanece en Cosmos. Cada token en Solana está
+respaldado por un token bloqueado en escrow en Cosmos, y el lado de Solana acuña únicamente
+después de verificar ese bloqueo onchain, a través de un cliente ligero de la cadena de Cosmos.
+No hay ningún multisig ni oráculo que certifique los depósitos.
+
+Si planeas retirar la cadena, usa en su lugar [detener y
+reclamar](/developers/docs/migrate-to-solana/cosmos/app-chain/halt-and-claim),
+o conecta primero con el puente y ejecuta una reclamación final más adelante. La
+[visión general](/developers/docs/migrate-to-solana/cosmos/app-chain) compara las
+opciones.
+
+Esta guía sigue el diseño que
+[Akash](https://github.com/akash-network/node/tree/main/contracts/solana)
+publicó para conectar AKT, que es el ejemplo de código abierto más completo. No
+se había ejecutado en mainnet cuando se escribió esta guía.
+
+## Qué versión de IBC usar [#ibc-version]
+
+Solana puede comunicarse con Cosmos mediante IBC v2 (IBC Eureka) o mediante IBC clásico, y la
+elección determina qué se conserva de tu cadena existente.
+
+|  | IBC v2 | IBC clásico |
+| --- | --- | --- |
+| Programas de Solana | Código abierto en [ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana): un cliente ligero de Tendermint, un router, ICS-27 General Message Passing (GMP) e Interchain Fungible Token (IFT). | Cuando se escribió esta guía no se había publicado ninguna implementación de código abierto para Solana, así que tienes que crear la tuya. |
+| Canales existentes, tokens ICS-20 y aplicaciones IBC | No se conservan. Los tokens se mueven mediante IFT, que quema en la cadena emisora y acuña en la cadena receptora. | Siguen siendo compatibles: los clientes, las conexiones, los canales e ICS-20 funcionan igual que entre cadenas de Cosmos. |
+| Llamadas entre cadenas | GMP: quien llama desde Cosmos indica el programa de destino, todas las cuentas que toca y el instruction data, y una PDA de cuenta GMP lo ejecuta. | Una aplicación IBC en Solana que recibe paquetes en un formato que tú defines. |
+| Lado de Cosmos | Requiere una versión de ibc-go que admita IBC v2. | Funciona con la pila de IBC que la cadena ya ejecuta. |
+
+Para un puente de tokens unidireccional como el de Akash, solo necesitas el cliente ligero y el
+access manager de ibc-solana, además de tu propio módulo de escrow y tu propio programa de tokens.
+El resto de esta guía sigue ese diseño.
+
+Si tus contratos de Cosmos van a controlar programas de Solana, evalúa cuántos detalles de Solana traslada cada opción al lado de Cosmos. Con GMP puedes apuntar a un programa que te pertenezca y mantener el instruction data a nivel de negocio, pero quien llama sigue indicando de antemano todas las cuentas, por lo que los cambios en la disposición de cuentas en Solana llegan a tus contratos. El patrón [mantener los contratos en
+Cosmos](/developers/docs/migrate-to-solana/cosmos/app-chain#keep-logic-on-cosmos)
+cubre este compromiso.
+
+## Arquitectura [#architecture]
+
+Tres programas de Solana y un módulo de Cosmos hacen el trabajo, conectados por relayers
+off-chain que cualquiera puede ejecutar. Una transferencia pasa por seis pasos:
+
+| Paso | Dónde | Qué ocurre |
+| --- | --- | --- |
+| 1 | Cosmos | El titular envía un mensaje de depósito que indica un destinatario en Solana y una cantidad. |
+| 2 | Cosmos | El módulo de escrow bloquea los tokens y almacena un registro de la transferencia en el estado de la cadena. |
+| 3 | Relayer a Solana | El relayer envía encabezados más recientes de Cosmos. El programa de cliente ligero verifica las firmas de los validadores y almacena la raíz de consenso. |
+| 4 | Relayer a Solana | El relayer sube una prueba de pertenencia del registro de la transferencia a una cuenta de búfer de pruebas. |
+| 5 | Relayer a Solana | El relayer llama a mint. El programa de tokens comprueba la prueba contra la raíz almacenada. Si el destinatario no es válido, registra una anulación permanente; en caso contrario, comprueba los límites de acuñación y acuña tokens SPL. |
+| 6 | Reporters a Cosmos | Los reporters leen el resultado finalizado en Solana y lo comunican de vuelta. El módulo de escrow liquida la transferencia o la reembolsa. |
+
+- **El módulo de escrow en Cosmos** bloquea los depósitos y mantiene un registro de cada
+  transferencia, identificada por un ID único, en el estado de la cadena.
+- **El programa de cliente ligero en Solana** sigue la cadena de Cosmos. Solo acepta un
+  nuevo encabezado si está firmado por una parte suficiente del conjunto de validadores en el que ya
+  confía, y entonces almacena la raíz de estado de ese bloque.
+- **El programa de tokens en Solana** es el propietario del mint. Solo acuña cuando recibe una
+  prueba de almacenamiento de que el registro de la transferencia existe bajo una raíz que el cliente ligero
+  ha verificado.
+- **Un gestor de acceso** controla quién puede enviar actualizaciones de encabezados al cliente
+  ligero.
+
+Los relayers mueven encabezados y pruebas, pero no pueden falsificar ninguno de ellos, así que un
+relayer malicioso puede retrasar transferencias, pero no crear tokens.
+
+## Los programas de Solana [#solana-programs]
+
+### Cliente ligero
+
+No necesitas escribir el cliente ligero. El proyecto IBC contracts publica
+programas de Solana, incluidos un cliente ligero Tendermint ICS-07 y un gestor de
+acceso, en
+[ibc-contracts/ibc-solana](https://github.com/lfdt-ibc/ibc-contracts/tree/main/ibc-solana).
+Akash despliega un fork de estos programas fijado a un commit específico.
+
+Las pruebas de almacenamiento son más grandes de lo que permite una sola transacción de Solana, así que el relayer
+las sube por fragmentos a una cuenta de búfer de pruebas antes de llamar a mint. El coste de
+verificar los encabezados crece con el tamaño del conjunto de validadores, así que mídelo
+con el número real de validadores de tu cadena antes de dimensionar las comisiones del relayer.
+
+### Programa de tokens
+
+El programa de tokens mantiene la autoridad de acuñación como una PDA, de modo que ninguna clave puede acuñar fuera
+de las comprobaciones del programa. Su instrucción mint tiene este aspecto:
+
+```rust
+// Sketch of the mint instruction, modeled on Akash's AKT program. Account
+// types and helpers such as trusted_root and verify_membership are yours.
+pub fn mint_transfer(
+    ctx: Context<MintTransfer>,
+    transfer_id: TransferId,
+    recipient: Pubkey,
+    amount: u64,
+) -> Result<()> {
+    let bridge = &mut ctx.accounts.bridge;
+    require!(bridge.enabled && !bridge.paused, BridgeError::Disabled);
+
+    // Pinned client for the expected chain ID, not frozen, and its consensus
+    // state at the proof height still inside the trusting period.
+    let root = ctx.accounts.light_client.trusted_root(
+        &bridge.chain_id,
+        ctx.accounts.proof_buffer.height,
+    )?;
+
+    // Prove the escrow module stored this exact transfer record.
+    verify_membership(&ctx.accounts.proof_buffer, &transfer_id, &recipient, amount, &root)?;
+
+    // The status account is created with init from the transfer ID, so a second mint
+    // or void for the same transfer fails before this handler runs.
+    let status = &mut ctx.accounts.status;
+    if !is_valid_recipient(&recipient) {
+        status.outcome = Outcome::Voided; // the Cosmos side can refund it
+        return Ok(());
+    }
+
+    // Apply mint limits only to transfers that mint, so voids never use up the
+    // daily allowance.
+    require!(amount <= bridge.per_transfer_max, BridgeError::OverTransferLimit);
+    bridge.add_to_daily_minted(amount, Clock::get()?.unix_timestamp)?; // errors above daily_mint_cap
+
+    token::mint_to(
+        CpiContext::new_with_signer(
+            ctx.accounts.token_program.to_account_info(),
+            token::MintTo {
+                mint: ctx.accounts.mint.to_account_info(),
+                to: ctx.accounts.recipient_token_account.to_account_info(),
+                authority: ctx.accounts.mint_authority.to_account_info(),
+            },
+            &[&[b"mint_authority", &[ctx.bumps.mint_authority]]],
+        ),
+        amount,
+    )?;
+    status.outcome = Outcome::Minted;
+    Ok(())
+}
+```
+
+- **Una cuenta de estado por transferencia** evita los replays. Mint y void crean la
+  misma cuenta, así que, una vez que una de las dos se ejecuta correctamente, la otra no puede hacerlo.
+- **Los destinatarios no válidos se convierten en anulaciones** en lugar de errores. Una anulación permanente es un
+  resultado demostrable que el lado de Cosmos puede usar para reembolsar el depósito.
+- **Los límites de acuñación** por transferencia y por día acotan el daño de un fallo o de un
+  verificador comprometido.
+- **Solo llamadas de nivel superior.** Akash acepta llamadas a mint únicamente como instrucciones
+  de nivel superior, precedidas solo por instrucciones de presupuesto de cómputo, lo que
+  limita lo que un atacante puede componer.
+- **Sin autoridad de congelación.** Akash crea el mint con el Token Program clásico, seis decimales, suministro inicial cero y metadatos de Metaplex.
+
+## El módulo de escrow de Cosmos [#cosmos-module]
+
+El lado de Cosmos necesita un módulo que haga algo más que bloquear tokens. En el módulo
+`x/sink` de Akash, cada transferencia pasa por estados explícitos:
+
+| Estado | Significado |
+| --- | --- |
+| Pending | Bloqueada en Cosmos, aún no acuñada ni anulada en Solana |
+| Minted | Acuñada en Solana; el escrow sigue respaldándola |
+| Voided | Anulación demostrada en Solana; apta para reembolso |
+| Refund pending | Reembolso solicitado y a la espera de que termine una ventana de impugnación |
+| Refunded | Devuelta al depositante en Cosmos |
+
+El saldo de escrow del módulo debe ser siempre igual a la suma de los importes pendientes, acuñados,
+anulados y con reembolso pendiente, y el escrow que respalda las acuñaciones debe ser igual al
+suministro en Solana. Supervisa ambas invariantes de forma continua.
+
+En este diseño, Cosmos no puede verificar directamente el estado de Solana. En su lugar, un conjunto de
+reporters independientes lee los resultados finalizados en Solana y los comunica de vuelta, y
+el módulo solo actúa cuando hay un quórum de más de dos tercios de ellos, tras una
+ventana de impugnación. La gobernanza también puede confirmar o anular transferencias. Este es el
+supuesto de confianza que debes explicar a los titulares: los reembolsos dependen de los reporters y de la
+gobernanza, mientras que las acuñaciones dependen únicamente de la verificación onchain.
+
+Otros detalles que Akash gestiona en el módulo: la dirección de escrow tiene bloqueada la
+recepción de transferencias bancarias ordinarias, un mensaje de depósito debe ser el único mensaje de
+su transacción, y los depósitos, los reembolsos y las cuentas tienen sus propios límites de frecuencia.
+
+## Operadores off-chain [#operators]
+
+- **Los relayers** vigilan Cosmos en busca de depósitos, mantienen actualizado el cliente ligero, suben
+  pruebas y llaman a mint. Las llamadas a mint y void no requieren permisos. Las actualizaciones de encabezados
+  requieren un rol de relayer del gestor de acceso, a menos que abras el relevo a
+  todo el mundo.
+- **Los reporters** ejecutan cada uno sus propios nodos de Cosmos y Solana, de modo que un mal proveedor
+  de RPC no pueda engañar al quórum. Firman informes en Cosmos y no poseen
+  claves de Solana. Akash prevé siete reporters con un quórum de cinco.
+
+### Qué ocurre cuando se detienen
+
+Los relayers afectan a la disponibilidad, no a la seguridad. Si nadie actualiza el cliente ligero durante
+más tiempo que su periodo de confianza, el cliente caduca, las acuñaciones se detienen y la recuperación
+requiere reasignar (re-pin) por gobernanza a un nuevo cliente. Pausa los depósitos en Cosmos antes de que eso
+ocurra, para que los titulares no bloqueen tokens que no se pueden acuñar. Los reporters que dejan
+de responder nunca activan por sí solos un reembolso ni un veto.
+
+Dota de fondos a los pagadores de comisiones del relayer para varios días de actualizaciones de encabezados, búferes de pruebas y
+rent de token account, y configura alertas por saldos bajos.
+
+## Autoridades y límites [#authorities]
+
+Quien pueda actualizar el programa de tokens, el cliente ligero o el gestor de acceso
+puede acuñar sin límite, reemplazando el programa o el verificador en el que este confía.
+Trata las tres autoridades de actualización como un único nivel de seguridad.
+
+| Poder | Titular recomendado |
+| --- | --- |
+| Autoridad de actualización de los tres programas y de las instrucciones de administración del programa de tokens | Un multisig con bloqueo temporal, como [Squads](https://squads.xyz), con miembros que usen wallets de hardware |
+| Guardián de pausa en Solana | Una clave de guardia que solo puede pausar la acuñación; solo el multisig puede reanudarla |
+| Guardián de pausa en Cosmos | Una clave o grupo definido por la gobernanza que puede desactivar los depósitos o los reembolsos; solo la gobernanza los reactiva |
+| Rol de relayer | Una hot key por relayer, capaz de actualizar encabezados pero no de falsificarlos |
+| Parámetros del módulo de escrow | Gobernanza de Cosmos |
+
+Empieza con límites bajos de acuñación por transferencia y diarios, y auméntalos solo después de que el
+puente haya funcionado bajo carga real. Akash fija límites más altos para una transferencia
+inicial planificada y los reduce después.
+
+## Límites del diseño [#design-limits]
+
+- **Una sola dirección.** El diseño de Akash acuña en Solana, pero no tiene una vía de
+  quema y liberación de vuelta a Cosmos; la única vía de retorno es el reembolso de un depósito que
+  nunca se acuñó. Una vía de retorno requiere que Cosmos verifique el estado de Solana, mediante un
+  cliente ligero de Solana en Cosmos u otra certificación en la que estés dispuesto a confiar.
+- **Suministro en dos cadenas.** Los sitios de datos de mercado, los exploradores y los exchanges necesitan
+  saber que el suministro en Solana está respaldado por el escrow de Cosmos y no es una
+  emisión adicional. Publica juntas la dirección del mint y la dirección del escrow.
+- **Elección del programa de tokens.** El programa de Akash solo admite el Token Program
+  clásico. Si necesitas Token Extensions, diseña desde el principio la vía de acuñación y los límites para ellas.
+- **Operaciones continuas.** A diferencia de un programa de reclamación, el puente nunca termina.
+  Planifica el personal para los relayers, los reporters, la supervisión y la respuesta a incidentes mientras
+  esté en funcionamiento.
+
+## Caso práctico: Akash [#case-study-akash]
+
+Akash, una cadena de Cosmos SDK para cómputo descentralizado, publicó su puente de AKT en
+[akash-network/node/contracts/solana](https://github.com/akash-network/node/tree/main/contracts/solana),
+junto con el módulo `x/sink` en el mismo repositorio. Incluye el programa de
+AKT, la compilación del cliente ligero y del gestor de acceso, un relayer y un
+reporter en TypeScript con compilaciones de lanzamiento, runbooks de despliegue y un alcance de auditoría.
+
+Su propia documentación indica que no se ha ejecutado en mainnet y que aún se requieren auditorías de
+los programas, del módulo y de los servicios antes del lanzamiento.
+Léelo como un diseño de referencia y consulta el repositorio para conocer el estado actual.
+
+### Decisiones de diseño que merece la pena copiar
+
+- **Pruebas verificadas en el programa de tokens.** El programa de AKT comprueba por sí mismo la prueba de almacenamiento
+  contra la raíz almacenada del cliente ligero, en lugar de confiar en un programa de
+  certificación aparte.
+- **Mint y void comparten una cuenta de estado,** lo que hace que cada transferencia se resuelva
+  exactamente una vez.
+- **Pausar es independiente de reanudar.** Las claves de guardia pueden detener la acuñación o los depósitos
+  de inmediato, pero solo el multisig o la gobernanza pueden reactivarlos.
+- **Invariantes por escrito.** El runbook de despliegue nombra las ecuaciones de suministro que los
+  operadores deben supervisar, de modo que una discrepancia sea una alerta y no un ejercicio forense.
+
+## Lista de verificación de lanzamiento [#launch-checklist]
+
+- Audita el programa de tokens, la compilación del cliente ligero que despliegues, el módulo de Cosmos
+  y los servicios de relayer y reporter.
+- Genera compilaciones verificables y registra juntos los hashes de los programas, los commits y los IDL.
+- Traslada las tres autoridades de actualización al multisig con bloqueo temporal y verifícalas
+  onchain.
+- Inicializa el cliente ligero desde un checkpoint que verifiques de forma independiente.
+- Establece límites de acuñación bajos, asigna guardianes de pausa en ambas cadenas y ensaya una pausa
+  y una reanudación.
+- Ejecuta al menos dos relayers y el conjunto completo de reporters en infraestructura
+  independiente.
+- Supervisa con alertas las invariantes de escrow y de suministro, la actualización del cliente ligero y los saldos de
+  los pagadores de comisiones.
+- Publica la dirección del mint, la dirección del escrow y los metadatos del token en wallets,
+  exploradores, exchanges y sitios de datos de mercado antes del primer depósito.
+- Ensaya el flujo completo en devnet o testnet con una copia de tu cadena,
+  incluidas una anulación y un reembolso.

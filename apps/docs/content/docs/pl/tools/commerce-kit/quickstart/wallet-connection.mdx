@@ -1,0 +1,478 @@
+---
+title: Połączenie z portfelem
+description: Łączenie portfeli Solana za pomocą Wallet Standard
+---
+
+<Warning>
+  **Commerce Kit nie jest już rozwijany**
+
+  Pakiety Commerce Kit nie otrzymują już aktualizacji ani poprawek. W przypadku nowych integracji
+  płatności użyj [Solana Pay](/developers/docs/tools/solana-pay).
+</Warning>
+
+Pakiet `@solana-commerce/connector` zapewnia bezinterfejsowe (headless) połączenie z portfelem,
+oparte na
+[Wallet Standard](https://github.com/wallet-standard/wallet-standard). Obsługuje
+wykrywanie portfeli, stan połączenia, zarządzanie kontami oraz automatyczne
+ponowne łączenie. Pakiet jest niezależny od frameworka i zawiera powiązania dla Reacta.
+Został stworzony dla Solana Commerce Kit i jest
+zgodny z [@solana/kit](https://github.com/anza-xyz/kit).
+
+<Frame caption="Połączenie z portfelem">
+  ![Połączenie z portfelem](/docs-assets/assets/docs/tools/commerce-kit/connector.png)
+</Frame>
+
+## Instalacja
+
+```bash
+npm install @solana-commerce/connector
+```
+
+## Konfiguracja providera
+
+### `ConnectorProvider`
+
+Komponent `ConnectorProvider` opakowuje Twoją aplikację i udostępnia stan połączenia
+z portfelem wszystkim komponentom podrzędnym. Zarządza pojedynczą instancją
+`ConnectorClient`, która jest zachowywana przez cykle montowania i odmontowywania komponentów.
+
+#### Właściwości
+
+Cała konfiguracja jest przekazywana za pomocą właściwości `config`:
+
+- **`config`** (`ConnectorConfig`, opcjonalna) - Obiekt konfiguracji
+  konektora. Wszystkie pola są opcjonalne.
+
+#### `ConnectorConfig`
+
+Obiekt konfiguracji zachowania połączenia z portfelem.
+
+##### Pola opcjonalne
+
+- **`autoConnect`** (`boolean`) - Gdy `true`, po zamontowaniu automatycznie łączy się ponownie z
+  ostatnio używanym portfelem. Preferencja portfela jest zapisywana w skonfigurowanym
+  magazynie (domyślnie `localStorage`). Domyślnie: `false`.
+
+- **`debug`** (`boolean`) - Włącza szczegółowe logowanie w konsoli na potrzeby debugowania
+  przepływów połączenia, zmian kont i błędów. Logi zawierają prefiksy, takie jak
+  `[Connector]` i `[ConnectorProvider]`. Domyślnie: `false`.
+
+- **`accountPollingIntervalMs`** (`number`) - Interwał odpytywania w milisekundach
+  przy sprawdzaniu zmian kont, gdy portfel nie obsługuje funkcji
+  `standard:events`. Większość nowoczesnych portfeli obsługuje zdarzenia, więc odpytywanie jest
+  rozwiązaniem zapasowym. Domyślnie: `1500` (1,5 sekundy).
+
+- **`storage`** (`Storage`) - Niestandardowy adapter magazynu do zapisywania preferencji
+  portfela. Musi implementować:
+  - `getItem(key: string): string | null`
+  - `setItem(key: string, value: string): void`
+  - `removeItem(key: string): void`
+
+  Domyślnie: `window.localStorage`, gdy jest dostępny (tylko w przeglądarce). Użyj tej opcji dla
+  React Native (`AsyncStorage`) lub niestandardowego magazynu bezpiecznego dla SSR.
+
+#### Architektura providera
+
+Provider korzysta ze **wzorca singleton** z zliczaniem referencji:
+
+- Wiele instancji `ConnectorProvider` współdzieli ten sam `ConnectorClient`
+- Klient jest tworzony przy pierwszym zamontowaniu i zachowywany po odmontowaniu
+- Gdy wszystkie providery zostaną odmontowane, czyszczenie jest opóźniane o 5 sekund, aby obsłużyć szybkie
+  ponowne montowanie
+- Podczas czyszczenia portfel jest rozłączany, a wszystkie nasłuchiwacze zdarzeń są usuwane
+
+Takie rozwiązanie zapobiega rozłączaniu portfela podczas zmian tras lub aktualizacji
+komponentów.
+
+---
+
+## Hooki
+
+### `useConnector()`
+
+Główny hook do uzyskiwania dostępu do stanu połączenia z portfelem i akcji. Musi być używany
+wewnątrz `ConnectorProvider`.
+
+Zwraca obiekt `ConnectorSnapshot` zawierający:
+
+#### Właściwości stanu
+
+- **`wallets`** (`WalletInfo[]`) - Tablica wszystkich wykrytych portfeli zgodnych z Wallet Standard.
+  Aktualizowana automatycznie po zainstalowaniu lub odinstalowaniu portfeli.
+  Każdy portfel zawiera metadane, takie jak nazwa, ikona i możliwości.
+  Zobacz [WalletInfo](#walletinfo).
+
+- **`selectedWallet`** (`Wallet | null`) - Aktualnie połączony obiekt portfela
+  Wallet Standard. `null`, gdy portfel jest rozłączony. Jest to surowa instancja portfela
+  z API Wallet Standard.
+
+- **`connected`** (`boolean`) - Stan połączenia. `true`, gdy portfel jest
+  połączony i konta są dostępne. Używaj tego do warunkowego renderowania interfejsu.
+
+- **`connecting`** (`boolean`) - Stan ładowania podczas łączenia z portfelem. `true`
+  od wywołania `select()` do otrzymania wyniku połączenia. Używaj tego do
+  wyświetlania wskaźników ładowania lub wyłączania przycisków.
+
+- **`accounts`** (`AccountInfo[]`) - Tablica kont z połączonego
+  portfela. Większość portfeli udostępnia jedno konto, ale niektóre obsługują wiele. Aktualizowana
+  automatycznie przez zdarzenia portfela lub odpytywanie. Zobacz [AccountInfo](#accountinfo).
+
+- **`selectedAccount`** (`string | null`) - Adres aktualnie
+  wybranego konta (klucz publiczny zakodowany w base58). Gdy portfel łączy się z
+  nowym kontem, to konto jest wybierane automatycznie. W przeciwnym razie zachowywane jest wcześniej
+  wybrane konto.
+
+#### Metody akcji
+
+- **`select`** (`(walletName: string) => Promise<void>`) - Łączy z portfelem
+  według nazwy (np. `"Phantom"`, `"Solflare"`). Nazwa portfela musi dokładnie odpowiadać polu `name`
+  wykrytego portfela.
+
+  **Przebieg:**
+  1. Ustawia `connecting: true`
+  2. Wywołuje funkcję portfela `standard:connect`
+  3. Pobiera konta z portfela
+  4. Subskrybuje zdarzenia portfela (lub uruchamia odpytywanie, jeśli zdarzenia są niedostępne)
+  5. Zapisuje preferencję portfela w skonfigurowanym magazynie
+  6. Aktualizuje stan o konta i wybrane konto
+
+  **Zgłasza:** Błąd, jeśli portfel nie zostanie znaleziony, portfel nie obsługuje łączenia lub
+  użytkownik odrzuci połączenie.
+
+- **`disconnect`** (`() => Promise<void>`) - Rozłącza bieżący portfel i
+  czyści cały stan.
+
+  **Przebieg:**
+  1. Anuluje subskrypcję zdarzeń portfela
+  2. Zatrzymuje odpytywanie kont
+  3. Wywołuje funkcję portfela `standard:disconnect`, jeśli jest dostępna
+  4. Czyści wybrany portfel, konta i wybrane konto
+  5. Usuwa preferencję portfela z magazynu
+
+  Nigdy nie zgłasza błędu (błędy są logowane, jeśli debugowanie jest włączone).
+
+- **`selectAccount`** (`(address: string) => Promise<void>`) - Przełącza
+  wybrane konto na inny adres z połączonego portfela. Jeśli
+  adresu nie ma w bieżącej tablicy kont, wywołuje ponowne połączenie w celu pobrania
+  zaktualizowanych kont.
+
+  **Zgłasza:** Błąd, jeśli żaden portfel nie jest połączony lub żądane konto nie zostanie znalezione po
+  ponownym połączeniu.
+
+### `useConnectorClient()`
+
+Zapewnia bezpośredni dostęp do bazowej instancji `ConnectorClient` w zaawansowanych
+przypadkach użycia.
+
+**Zwraca:** `ConnectorClient | null` - Instancję singleton klienta lub `null`,
+gdy hook jest używany poza `ConnectorProvider`.
+
+**Przypadki użycia:**
+
+- Bezpośredni dostęp do `getConnectorState()` do imperatywnego odczytu stanu
+- Ręczna subskrypcja za pomocą `subscribe(listener)` dla niestandardowych nasłuchiwaczy stanu
+- Wywołanie `destroy()` w celu wymuszonego czyszczenia (niezalecane w normalnym użyciu)
+
+**Przykład:**
+
+```tsx
+const client = useConnectorClient();
+
+// Get current state without triggering re-render
+const state = client?.getConnectorState();
+
+// Subscribe to state changes manually
+useEffect(() => {
+  if (!client) return;
+  const unsubscribe = client.subscribe((state) => {
+    console.log("Wallet state changed:", state);
+  });
+  return unsubscribe;
+}, [client]);
+```
+
+---
+
+## Definicje typów
+
+### `WalletInfo`
+
+Metadane wykrytego portfela.
+
+```typescript
+interface WalletInfo {
+  wallet: Wallet; // Raw Wallet Standard wallet object
+  name: string; // Display name (e.g., "Phantom", "Solflare")
+  icon?: string; // Data URL for wallet icon (base64 encoded)
+  installed: boolean; // Always true (only installed wallets are discovered)
+  connectable?: boolean; // Whether wallet supports required features
+}
+```
+
+**Wymagania `connectable`:** Portfel można połączyć, gdy obsługuje:
+
+- funkcję `standard:connect`
+- funkcję `standard:disconnect`
+- łańcuchy Solana (wykrywane na podstawie `wallet.chains` zawierającego `"solana"`)
+
+Portfele, których nie można połączyć, pojawiają się w tablicy `wallets`, ale nie można ich wybrać.
+
+### `AccountInfo`
+
+Informacje o koncie portfela.
+
+```typescript
+interface AccountInfo {
+  address: string; // Base58-encoded public key
+  icon?: string; // Account-specific icon (data URL)
+  raw: WalletAccount; // Raw WalletAccount object from Wallet Standard
+}
+```
+
+Pole `raw` zapewnia dostęp do dodatkowych właściwości konta:
+
+- `address: string` - Klucz publiczny zakodowany w base58
+- `publicKey: Uint8Array` - Surowe bajty klucza publicznego
+- `label?: string` - Etykieta konta (jeśli portfel ją udostępnia)
+- `icon?: string` - Ikona specyficzna dla konta (data URL)
+- `chains: string[]` - Obsługiwane łańcuchy dla tego konta
+- `features: string[]` - Obsługiwane funkcje dla tego konta
+
+### `ConnectorSnapshot`
+
+Typ zwracany przez `useConnector()`, łączący stan i akcje.
+
+```typescript
+type ConnectorSnapshot = ConnectorState & {
+  select: (walletName: string) => Promise<void>;
+  disconnect: () => Promise<void>;
+  selectAccount: (address: string) => Promise<void>;
+};
+
+interface ConnectorState {
+  wallets: WalletInfo[];
+  selectedWallet: Wallet | null;
+  connected: boolean;
+  connecting: boolean;
+  accounts: AccountInfo[];
+  selectedAccount: string | null;
+}
+```
+
+---
+
+## Wykrywanie zmian kont
+
+Konektor automatycznie wykrywa zmiany kont portfela (użytkownik
+dodaje/usuwa konta, przełącza konta w portfelu). Stosowane są dwie
+strategie:
+
+### Oparta na zdarzeniach (preferowana)
+
+Gdy portfel obsługuje `standard:events`, konektor subskrybuje zdarzenia `change`:
+
+- Otrzymuje powiadomienia w czasie rzeczywistym o zmianach kont
+- Wydajniejsza (bez odpytywania)
+- Agreguje konta zarówno ze zdarzenia, jak i z `wallet.accounts`, aby obsłużyć
+  portfele, które w zdarzeniach uwzględniają tylko wybrane konto
+
+### Odpytywanie jako rozwiązanie zapasowe
+
+Gdy zdarzenia nie są obsługiwane, konektor odpytuje `wallet.accounts`:
+
+- Sprawdza co `accountPollingIntervalMs` (domyślnie: 1500 ms)
+- Porównuje adresy kont, aby wykryć zmiany
+- Wywołuje ponowne renderowanie tylko wtedy, gdy konta faktycznie się zmienią
+
+**Logika wyboru konta:**
+
+- Gdy konta się zmieniają, zachowywane jest wybrane konto, jeśli nadal istnieje
+- Jeśli wybrane konto zostało usunięte, wybierane jest pierwsze dostępne konto
+- Przy łączeniu z nowym kontem (którego nie było wśród poprzednich kont) preferowane jest nowe
+  konto
+
+---
+
+## Magazyn i automatyczne łączenie
+
+### Trwałe przechowywanie
+
+Konektor zapisuje w skonfigurowanym magazynie jeden klucz:
+
+- **Klucz:** `arc-connector:lastWallet`
+- **Wartość:** Nazwa portfela (np. `"Phantom"`)
+
+Operacje na magazynie są opakowane w try-catch, aby obsłużyć:
+
+- Iframe w trybie sandbox, w których `localStorage` zgłasza wyjątek
+- Środowiska SSR, w których `window` jest niezdefiniowane
+- React Native, gdzie `localStorage` nie istnieje
+
+Jeśli magazyn zawiedzie, konektor działa dalej bez trwałego zapisu (bez zgłaszania
+błędów).
+
+### Zachowanie automatycznego łączenia
+
+Gdy `autoConnect: true`:
+
+1. Po zamontowaniu odczytuje z magazynu nazwę ostatniego portfela
+2. Czeka 100 ms (aby portfele mogły się zarejestrować)
+3. Wywołuje `select(walletName)`, jeśli portfel został wykryty
+4. Jeśli automatyczne łączenie się nie powiedzie, usuwa nieprawidłową preferencję z magazynu
+
+**Uwaga dotycząca bezpieczeństwa:** Zapisana preferencja to tylko nazwa portfela (ciąg znaków), a nie
+dane wrażliwe. Portfel obsługuje uwierzytelnianie i autoryzację za pomocą własnego
+interfejsu.
+
+---
+
+## Przykłady użycia
+
+### Podstawowy przycisk portfela
+
+```tsx
+import { ConnectorProvider, useConnector } from "@solana-commerce/connector";
+
+function App() {
+  return (
+    <ConnectorProvider config={{ autoConnect: true }}>
+      <WalletButton />
+    </ConnectorProvider>
+  );
+}
+
+function WalletButton() {
+  const { wallets, select, disconnect, connected, accounts, connecting } =
+    useConnector();
+
+  if (!connected) {
+    return (
+      <div>
+        <h3>Connect Wallet</h3>
+        {wallets.map((wallet) => (
+          <button
+            key={wallet.name}
+            onClick={() => select(wallet.name)}
+            disabled={!wallet.connectable || connecting}
+          >
+            {wallet.icon && (
+              <img src={wallet.icon} alt={wallet.name} width={24} />
+            )}
+            {wallet.name}
+            {!wallet.connectable && " (Unsupported)"}
+          </button>
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <p>Connected: {accounts[0]?.address.slice(0, 8)}...</p>
+      <button onClick={disconnect}>Disconnect</button>
+    </div>
+  );
+}
+```
+
+### Selektor wielu kont
+
+```tsx
+function AccountSelector() {
+  const { accounts, selectedAccount, selectAccount } = useConnector();
+
+  if (accounts.length <= 1) return null;
+
+  return (
+    <select
+      value={selectedAccount || ""}
+      onChange={(e) => selectAccount(e.target.value)}
+    >
+      {accounts.map((account) => (
+        <option key={account.address} value={account.address}>
+          {account.raw.label || `${account.address.slice(0, 8)}...`}
+        </option>
+      ))}
+    </select>
+  );
+}
+```
+
+### Monitorowanie połączenia
+
+```tsx
+function ConnectionMonitor() {
+  const { connected, selectedWallet, accounts } = useConnector();
+
+  useEffect(() => {
+    if (connected) {
+      console.log("Wallet connected:", selectedWallet?.name);
+      console.log(
+        "Accounts:",
+        accounts.map((a) => a.address)
+      );
+    }
+  }, [connected, selectedWallet, accounts]);
+
+  return null;
+}
+```
+
+---
+
+## Obsługiwane portfele
+
+Konektor obsługuje wszystkie portfele, które implementują
+[Wallet Standard](https://github.com/wallet-standard/wallet-standard),
+w tym:
+
+- **Phantom**
+- **Solflare**
+- **Backpack**
+- **Glow**
+- **Brave Wallet**
+- **Coinbase Wallet**
+- Dowolny inny portfel zgodny z Wallet Standard
+
+Portfele są wykrywane automatycznie, gdy rejestrują się w API Wallet Standard
+(konfiguracja nie jest potrzebna).
+
+---
+
+## Użycie bez interfejsu (bez Reacta)
+
+W aplikacjach niekorzystających z Reacta lub przy użyciu po stronie serwera używaj bezpośrednio `ConnectorClient`:
+
+```typescript
+import { ConnectorClient } from "@solana-commerce/connector";
+
+const connector = new ConnectorClient({
+  autoConnect: true,
+  debug: true
+});
+
+// Get current state
+const state = connector.getConnectorState();
+console.log("Available wallets:", state.wallets);
+
+// Connect to a wallet
+await connector.select("Phantom");
+
+// Subscribe to state changes
+const unsubscribe = connector.subscribe((state) => {
+  console.log("Connected:", state.connected);
+  console.log("Accounts:", state.accounts);
+});
+
+// Switch account
+await connector.selectAccount("account-address-here");
+
+// Disconnect
+await connector.disconnect();
+
+// Cleanup (removes all listeners and timers)
+connector.destroy();
+```
+
+**Uwaga:** `ConnectorClient` zarządza własnym stanem i nigdy nie wywołuje
+ponownego renderowania w Reakcie. Musisz ręcznie subskrybować zmiany stanu.

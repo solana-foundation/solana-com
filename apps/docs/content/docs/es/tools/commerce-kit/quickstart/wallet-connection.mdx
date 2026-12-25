@@ -1,0 +1,475 @@
+---
+title: Conexión de billetera
+description: Conecta billeteras de Solana mediante Wallet Standard
+---
+
+<Warning>
+  **Commerce Kit ya no recibe mantenimiento**
+
+  Los paquetes de Commerce Kit ya no reciben actualizaciones ni correcciones. Para nuevas integraciones de pago, usa [Solana Pay](/developers/docs/tools/solana-pay).
+</Warning>
+
+El paquete `@solana-commerce/connector` ofrece una conexión de billetera headless
+basada en el
+[Wallet Standard](https://github.com/wallet-standard/wallet-standard). Gestiona el descubrimiento de billeteras, el estado de la conexión, la administración de cuentas y la reconexión
+automática. El paquete está diseñado para ser independiente del framework e incluye
+bindings para React. Está creado para Solana Commerce Kit y es
+compatible con [@solana/kit](https://github.com/anza-xyz/kit).
+
+<Frame caption="Conexión de billetera">
+  ![Conexión de billetera](/docs-assets/assets/docs/tools/commerce-kit/connector.png)
+</Frame>
+
+## Instalación
+
+```bash
+npm install @solana-commerce/connector
+```
+
+## Configuración del provider
+
+### `ConnectorProvider`
+
+El componente `ConnectorProvider` envuelve tu aplicación y proporciona el estado de la conexión de la billetera a todos los componentes hijos. Gestiona una instancia singleton de
+`ConnectorClient` que persiste a través de los ciclos de montaje y desmontaje de componentes.
+
+#### Props
+
+Toda la configuración se pasa mediante la prop `config`:
+
+- **`config`** (`ConnectorConfig`, opcional) - Objeto de configuración del
+  conector. Todos los campos son opcionales.
+
+#### `ConnectorConfig`
+
+Objeto de configuración del comportamiento de la conexión de la billetera.
+
+##### Campos opcionales
+
+- **`autoConnect`** (`boolean`) - Cuando es `true`, se reconecta automáticamente a la
+  última billetera utilizada al montarse. La preferencia de billetera se guarda en el almacenamiento
+  configurado (por defecto, `localStorage`). Valor por defecto: `false`.
+
+- **`debug`** (`boolean`) - Activa el registro detallado en la consola para depurar
+  los flujos de conexión, los cambios de cuenta y los errores. Los registros incluyen prefijos como
+  `[Connector]` y `[ConnectorProvider]`. Valor por defecto: `false`.
+
+- **`accountPollingIntervalMs`** (`number`) - Intervalo de sondeo en milisegundos
+  para comprobar cambios de cuenta cuando la billetera no admite la función
+  `standard:events`. La mayoría de las billeteras modernas admiten eventos, por lo que el sondeo es una
+  alternativa de respaldo. Valor por defecto: `1500` (1,5 segundos).
+
+- **`storage`** (`Storage`) - Adaptador de almacenamiento personalizado para guardar las preferencias
+  de la billetera. Debe implementar:
+  - `getItem(key: string): string | null`
+  - `setItem(key: string, value: string): void`
+  - `removeItem(key: string): void`
+
+  Valor por defecto: `window.localStorage` cuando está disponible (solo en navegador). Úsalo para
+  React Native (`AsyncStorage`) o para un almacenamiento personalizado compatible con SSR.
+
+#### Arquitectura del provider
+
+El provider utiliza un **patrón singleton** con conteo de referencias:
+
+- Varias instancias de `ConnectorProvider` comparten el mismo `ConnectorClient`
+- El cliente se crea en el primer montaje y persiste tras los desmontajes
+- Cuando todos los providers se desmontan, la limpieza se retrasa 5 segundos para gestionar
+  remontajes rápidos
+- Durante la limpieza, la billetera se desconecta y se eliminan todos los listeners de eventos
+
+Este diseño evita que la billetera se desconecte durante los cambios de ruta o las
+actualizaciones de componentes.
+
+---
+
+## Hooks
+
+### `useConnector()`
+
+El hook principal para acceder al estado y a las acciones de la conexión de la billetera. Debe usarse
+dentro de un `ConnectorProvider`.
+
+Devuelve un objeto `ConnectorSnapshot` que contiene:
+
+#### Propiedades de estado
+
+- **`wallets`** (`WalletInfo[]`) - Array con todas las billeteras compatibles con Wallet Standard
+  descubiertas. Se actualiza automáticamente cuando se instalan o
+  desinstalan billeteras. Cada billetera incluye metadatos como el nombre, el icono y las capacidades.
+  Consulta [WalletInfo](#walletinfo).
+
+- **`selectedWallet`** (`Wallet | null`) - El objeto de la billetera Wallet
+  Standard conectada actualmente. `null` cuando está desconectada. Es la instancia
+  sin procesar de la billetera de la API de Wallet Standard.
+
+- **`connected`** (`boolean`) - Estado de la conexión. `true` cuando una billetera está
+  conectada y hay cuentas disponibles. Úsalo para el renderizado condicional de la interfaz.
+
+- **`connecting`** (`boolean`) - Estado de carga durante la conexión de la billetera. `true`
+  entre la llamada a `select()` y la recepción del resultado de la conexión. Úsalo para
+  mostrar indicadores de carga o deshabilitar botones.
+
+- **`accounts`** (`AccountInfo[]`) - Array de cuentas de la billetera
+  conectada. La mayoría de las billeteras ofrecen una cuenta, pero algunas admiten varias. Se actualiza
+  automáticamente mediante eventos de la billetera o sondeo. Consulta [AccountInfo](#accountinfo).
+
+- **`selectedAccount`** (`string | null`) - La dirección de la cuenta
+  seleccionada actualmente (clave pública codificada en base58). Cuando una billetera se conecta con una
+  cuenta nueva, esa cuenta se selecciona automáticamente. En caso contrario, se conserva la cuenta
+  seleccionada anteriormente.
+
+#### Métodos de acción
+
+- **`select`** (`(walletName: string) => Promise<void>`) - Se conecta a una billetera
+  por su nombre (p. ej., `"Phantom"`, `"Solflare"`). El nombre de la billetera debe coincidir exactamente con el campo `name` de una
+  billetera descubierta.
+
+  **Proceso:**
+  1. Establece `connecting: true`
+  2. Llama a la función `standard:connect` de la billetera
+  3. Obtiene las cuentas de la billetera
+  4. Se suscribe a los eventos de la billetera (o inicia el sondeo si no hay eventos disponibles)
+  5. Guarda la preferencia de billetera en el almacenamiento configurado
+  6. Actualiza el estado con las cuentas y la cuenta seleccionada
+
+  **Lanza:** un error si no se encuentra la billetera, si la billetera no admite connect o si
+  el usuario rechaza la conexión.
+
+- **`disconnect`** (`() => Promise<void>`) - Desconecta la billetera actual y
+  limpia todo el estado.
+
+  **Proceso:**
+  1. Cancela la suscripción a los eventos de la billetera
+  2. Detiene el sondeo de cuentas
+  3. Llama a la función `standard:disconnect` de la billetera si está disponible
+  4. Borra la billetera seleccionada, las cuentas y la cuenta seleccionada
+  5. Elimina la preferencia de billetera del almacenamiento
+
+  Nunca lanza errores (los errores se registran si debug está habilitado).
+
+- **`selectAccount`** (`(address: string) => Promise<void>`) - Cambia la
+  cuenta seleccionada a otra dirección de la billetera conectada. Si la
+  dirección no está en el array de cuentas actual, activa una reconexión para obtener
+  las cuentas actualizadas.
+
+  **Lanza:** un error si no hay ninguna billetera conectada o si no se encuentra la cuenta solicitada tras
+  la reconexión.
+
+### `useConnectorClient()`
+
+Proporciona acceso directo a la instancia subyacente de `ConnectorClient` para casos de uso
+avanzados.
+
+**Devuelve:** `ConnectorClient | null` - La instancia singleton del cliente, o `null`
+cuando se usa fuera de `ConnectorProvider`.
+
+**Casos de uso:**
+
+- Acceso directo a `getConnectorState()` para lecturas imperativas del estado
+- Suscripción manual con `subscribe(listener)` para listeners de estado personalizados
+- Llamada a `destroy()` para forzar la limpieza (no se recomienda en el uso normal)
+
+**Ejemplo:**
+
+```tsx
+const client = useConnectorClient();
+
+// Get current state without triggering re-render
+const state = client?.getConnectorState();
+
+// Subscribe to state changes manually
+useEffect(() => {
+  if (!client) return;
+  const unsubscribe = client.subscribe((state) => {
+    console.log("Wallet state changed:", state);
+  });
+  return unsubscribe;
+}, [client]);
+```
+
+---
+
+## Definiciones de tipos
+
+### `WalletInfo`
+
+Metadatos sobre una billetera descubierta.
+
+```typescript
+interface WalletInfo {
+  wallet: Wallet; // Raw Wallet Standard wallet object
+  name: string; // Display name (e.g., "Phantom", "Solflare")
+  icon?: string; // Data URL for wallet icon (base64 encoded)
+  installed: boolean; // Always true (only installed wallets are discovered)
+  connectable?: boolean; // Whether wallet supports required features
+}
+```
+
+**Requisitos de `connectable`:** Una billetera es conectable cuando admite:
+
+- La función `standard:connect`
+- La función `standard:disconnect`
+- Cadenas de Solana (detectadas mediante `wallet.chains`, que contiene `"solana"`)
+
+Las billeteras no conectables aparecen en el array `wallets`, pero no se pueden seleccionar.
+
+### `AccountInfo`
+
+Información sobre una cuenta de billetera.
+
+```typescript
+interface AccountInfo {
+  address: string; // Base58-encoded public key
+  icon?: string; // Account-specific icon (data URL)
+  raw: WalletAccount; // Raw WalletAccount object from Wallet Standard
+}
+```
+
+El campo `raw` da acceso a propiedades adicionales de la cuenta:
+
+- `address: string` - Clave pública codificada en base58
+- `publicKey: Uint8Array` - Bytes sin procesar de la clave pública
+- `label?: string` - Etiqueta de la cuenta (si la billetera la proporciona)
+- `icon?: string` - Icono específico de la cuenta (URL de datos)
+- `chains: string[]` - Cadenas compatibles con esta cuenta
+- `features: string[]` - Funciones compatibles con esta cuenta
+
+### `ConnectorSnapshot`
+
+El tipo de retorno de `useConnector()`, que combina estado y acciones.
+
+```typescript
+type ConnectorSnapshot = ConnectorState & {
+  select: (walletName: string) => Promise<void>;
+  disconnect: () => Promise<void>;
+  selectAccount: (address: string) => Promise<void>;
+};
+
+interface ConnectorState {
+  wallets: WalletInfo[];
+  selectedWallet: Wallet | null;
+  connected: boolean;
+  connecting: boolean;
+  accounts: AccountInfo[];
+  selectedAccount: string | null;
+}
+```
+
+---
+
+## Detección de cambios de cuenta
+
+El conector detecta automáticamente cuándo cambian las cuentas de la billetera (el usuario
+agrega o elimina cuentas, o cambia de cuenta en la billetera). Se utilizan dos estrategias:
+
+### Basada en eventos (preferida)
+
+Cuando la billetera admite `standard:events`, el conector se suscribe a los eventos
+`change`:
+
+- Recibe notificaciones en tiempo real cuando cambian las cuentas
+- Más eficiente (sin sondeo)
+- Agrega las cuentas del evento y de `wallet.accounts` para gestionar
+  billeteras que solo incluyen la cuenta seleccionada en los eventos
+
+### Sondeo de respaldo
+
+Cuando no se admiten eventos, el conector sondea `wallet.accounts`:
+
+- Comprueba cada `accountPollingIntervalMs` (por defecto: 1500 ms)
+- Compara las direcciones de las cuentas para detectar cambios
+- Solo activa un nuevo renderizado cuando las cuentas realmente cambian
+
+**Lógica de selección de cuenta:**
+
+- Cuando las cuentas cambian, se conserva la cuenta seleccionada si todavía existe
+- Si la cuenta seleccionada se eliminó, se selecciona la primera cuenta disponible
+- Al conectar con una cuenta nueva (que no estaba en las cuentas anteriores), se prefiere la cuenta
+  nueva
+
+---
+
+## Almacenamiento y conexión automática
+
+### Persistencia del almacenamiento
+
+El conector guarda una clave en el almacenamiento configurado:
+
+- **Clave:** `arc-connector:lastWallet`
+- **Valor:** Nombre de la billetera (p. ej., `"Phantom"`)
+
+Las operaciones de almacenamiento se envuelven en try-catch para gestionar:
+
+- Iframes en sandbox donde `localStorage` lanza un error
+- Entornos SSR donde `window` no está definido
+- React Native, donde `localStorage` no existe
+
+Si el almacenamiento falla, el conector continúa sin persistencia (sin lanzar
+errores).
+
+### Comportamiento de la conexión automática
+
+Cuando `autoConnect: true`:
+
+1. Al montarse, lee del almacenamiento el nombre de la última billetera
+2. Espera 100 ms (para que las billeteras puedan registrarse)
+3. Llama a `select(walletName)` si la billetera ha sido descubierta
+4. Si la conexión automática falla, elimina del almacenamiento la preferencia no válida
+
+**Nota de seguridad:** La preferencia guardada es solo el nombre de una billetera (cadena de texto), no
+datos sensibles. La billetera gestiona la autenticación y la autorización a través de su propia
+interfaz.
+
+---
+
+## Ejemplos de uso
+
+### Botón básico de billetera
+
+```tsx
+import { ConnectorProvider, useConnector } from "@solana-commerce/connector";
+
+function App() {
+  return (
+    <ConnectorProvider config={{ autoConnect: true }}>
+      <WalletButton />
+    </ConnectorProvider>
+  );
+}
+
+function WalletButton() {
+  const { wallets, select, disconnect, connected, accounts, connecting } =
+    useConnector();
+
+  if (!connected) {
+    return (
+      <div>
+        <h3>Connect Wallet</h3>
+        {wallets.map((wallet) => (
+          <button
+            key={wallet.name}
+            onClick={() => select(wallet.name)}
+            disabled={!wallet.connectable || connecting}
+          >
+            {wallet.icon && (
+              <img src={wallet.icon} alt={wallet.name} width={24} />
+            )}
+            {wallet.name}
+            {!wallet.connectable && " (Unsupported)"}
+          </button>
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <p>Connected: {accounts[0]?.address.slice(0, 8)}...</p>
+      <button onClick={disconnect}>Disconnect</button>
+    </div>
+  );
+}
+```
+
+### Selector de varias cuentas
+
+```tsx
+function AccountSelector() {
+  const { accounts, selectedAccount, selectAccount } = useConnector();
+
+  if (accounts.length <= 1) return null;
+
+  return (
+    <select
+      value={selectedAccount || ""}
+      onChange={(e) => selectAccount(e.target.value)}
+    >
+      {accounts.map((account) => (
+        <option key={account.address} value={account.address}>
+          {account.raw.label || `${account.address.slice(0, 8)}...`}
+        </option>
+      ))}
+    </select>
+  );
+}
+```
+
+### Monitorización de la conexión
+
+```tsx
+function ConnectionMonitor() {
+  const { connected, selectedWallet, accounts } = useConnector();
+
+  useEffect(() => {
+    if (connected) {
+      console.log("Wallet connected:", selectedWallet?.name);
+      console.log(
+        "Accounts:",
+        accounts.map((a) => a.address)
+      );
+    }
+  }, [connected, selectedWallet, accounts]);
+
+  return null;
+}
+```
+
+---
+
+## Billeteras compatibles
+
+El conector es compatible con todas las billeteras que implementan el
+[Wallet Standard](https://github.com/wallet-standard/wallet-standard),
+incluidas:
+
+- **Phantom**
+- **Solflare**
+- **Backpack**
+- **Glow**
+- **Brave Wallet**
+- **Coinbase Wallet**
+- Cualquier otra billetera compatible con Wallet Standard
+
+Las billeteras se descubren automáticamente cuando se registran en la API de Wallet Standard
+(no requiere configuración).
+
+---
+
+## Uso headless (sin React)
+
+Para aplicaciones que no usan React o para uso en el servidor, utiliza `ConnectorClient` directamente:
+
+```typescript
+import { ConnectorClient } from "@solana-commerce/connector";
+
+const connector = new ConnectorClient({
+  autoConnect: true,
+  debug: true
+});
+
+// Get current state
+const state = connector.getConnectorState();
+console.log("Available wallets:", state.wallets);
+
+// Connect to a wallet
+await connector.select("Phantom");
+
+// Subscribe to state changes
+const unsubscribe = connector.subscribe((state) => {
+  console.log("Connected:", state.connected);
+  console.log("Accounts:", state.accounts);
+});
+
+// Switch account
+await connector.selectAccount("account-address-here");
+
+// Disconnect
+await connector.disconnect();
+
+// Cleanup (removes all listeners and timers)
+connector.destroy();
+```
+
+**Nota:** `ConnectorClient` gestiona su propio estado y nunca activa nuevos renderizados de React.
+Debes suscribirte manualmente a los cambios de estado.

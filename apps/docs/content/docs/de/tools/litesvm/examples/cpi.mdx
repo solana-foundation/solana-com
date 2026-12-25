@@ -1,0 +1,206 @@
+---
+title: Cross-Program Invocation
+description: So testest du Programme, die andere Programme aufrufen
+---
+
+## Zu testende Programme
+
+Der folgende Test lädt zwei Programme: ein Callee-Programm, das eine Nachricht loggt, und ein Caller-Programm,
+das das Callee-Programm aufruft und dessen Programm-ID in den Konten erhält. Lege beide
+in einen Cargo-Workspace, damit `cargo build-sbf` `caller.so` und
+`callee.so` in den gemeinsamen Ordner `target/deploy/` schreibt:
+
+```
+cpi-example/
+├── Cargo.toml
+├── callee/
+│   ├── Cargo.toml
+│   └── src/lib.rs
+└── caller/
+    ├── Cargo.toml
+    ├── src/lib.rs
+    └── tests/cpi_test.rs
+```
+
+Die `Cargo.toml` des Workspace setzt `resolver = "2"`. Ohne diese Einstellung wendet Cargo die Features der
+Test-Abhängigkeiten auf den Programm-Build an, und `cargo build-sbf` schlägt fehl,
+sobald LiteSVM eine Dev-Dependency ist:
+
+```toml Cargo.toml
+[workspace]
+members = ["callee", "caller"]
+resolver = "2"
+```
+
+Beide Programme haben bis auf den Paketnamen dieselbe `Cargo.toml`:
+
+```toml caller/Cargo.toml
+[package]
+name = "caller"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "2.2.0"
+```
+
+```rust callee/src/lib.rs
+use solana_program::{
+    account_info::AccountInfo, entrypoint, entrypoint::ProgramResult, msg, pubkey::Pubkey,
+};
+
+entrypoint!(process_instruction);
+
+pub fn process_instruction(
+    _program_id: &Pubkey,
+    _accounts: &[AccountInfo],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    msg!("Callee invoked");
+    Ok(())
+}
+```
+
+```rust caller/src/lib.rs
+use solana_program::{
+    account_info::{next_account_info, AccountInfo},
+    entrypoint,
+    entrypoint::ProgramResult,
+    instruction::Instruction,
+    msg,
+    program::invoke,
+    pubkey::Pubkey,
+};
+
+entrypoint!(process_instruction);
+
+pub fn process_instruction(
+    _program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    _instruction_data: &[u8],
+) -> ProgramResult {
+    let accounts_iter = &mut accounts.iter();
+    let _payer = next_account_info(accounts_iter)?;
+    let callee_program = next_account_info(accounts_iter)?;
+
+    msg!("Caller invoking callee");
+    // Invoke the callee program, whose ID arrives as the second account
+    invoke(
+        &Instruction::new_with_bytes(*callee_program.key, &[], vec![]),
+        &[callee_program.clone()],
+    )?;
+    Ok(())
+}
+```
+
+Füge die Test-Abhängigkeiten zum Caller hinzu und baue anschließend beide Programme vom
+Wurzelverzeichnis des Workspace aus. Wenn du sie vor dem ersten Build hinzufügst, kann Cargo die
+Programm- und Test-Abhängigkeiten gemeinsam auflösen:
+
+```bash
+cd caller
+cargo add --dev litesvm solana-sdk@4
+cargo add --dev solana-system-interface --features bincode
+cd ..
+cargo build-sbf
+```
+
+## Vollständiger Test
+
+```rust caller/tests/cpi_test.rs
+use litesvm::LiteSVM;
+use solana_sdk::{
+    instruction::{AccountMeta, Instruction},
+    pubkey::Pubkey,
+    signature::{Keypair, Signer},
+    transaction::Transaction,
+};
+use solana_system_interface::program as system_program;
+
+#[test]
+fn test_cross_program_invocation() {
+    let mut svm = LiteSVM::new();
+
+    // Deploy both programs
+    let caller_program = Pubkey::new_unique();
+    let callee_program = Pubkey::new_unique();
+
+    svm.add_program(
+        caller_program,
+        include_bytes!("../../target/deploy/caller.so")
+    ).unwrap();
+
+    svm.add_program(
+        callee_program,
+        include_bytes!("../../target/deploy/callee.so")
+    ).unwrap();
+
+    // Setup accounts
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+
+    // Create instruction that will trigger CPI
+    let instruction = Instruction {
+        program_id: caller_program,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new_readonly(callee_program, false),
+            AccountMeta::new_readonly(system_program::id(), false),
+        ],
+        data: vec![], // The caller ignores instruction data
+    };
+
+    let tx = Transaction::new_signed_with_payer(
+        &[instruction],
+        Some(&payer.pubkey()),
+        &[&payer],
+        svm.latest_blockhash(),
+    );
+
+    let result = svm.send_transaction(tx).unwrap();
+
+    // Verify both programs were invoked
+    assert!(result.logs.iter().any(|log|
+        log.contains(&format!("Program {} invoke", caller_program))
+    ));
+    assert!(result.logs.iter().any(|log|
+        log.contains(&format!("Program {} invoke", callee_program))
+    ));
+
+    println!("CPI successful!");
+    println!("Logs showing both programs:");
+    for log in &result.logs {
+        if log.contains("invoke") {
+            println!("   {}", log);
+        }
+    }
+}
+```
+
+## Wichtige Punkte
+
+1. **Mehrere Programme**: Deploye alle Programme, die an der CPI-Kette beteiligt sind
+2. **Programm-IDs**: Übergib die Programm-ID des Callee in den Konten der Anweisung
+3. **System Program**: Wird für CPI-Operationen oft benötigt (Überweisungen, Erstellen von Konten
+   usw.)
+4. **Log-Überprüfung**: Prüfe anhand der Logs, ob alle Programme in der Aufrufkette
+   ausgeführt wurden
+
+Weitere Details zum Deployment findest du in
+[diesem Abschnitt](/developers/docs/tools/litesvm/testing-your-program/deploy).
+
+## CPI-Logs verstehen
+
+Wenn ein CPI auftritt, siehst du Logs wie:
+
+```
+Program A invoke [1]
+Program B invoke [2]
+Program B success
+Program A success
+```
+
+Die Zahlen in eckigen Klammern geben die Aufruftiefe an.

@@ -1,0 +1,97 @@
+---
+title: Giải ngân quỹ
+description:
+  Giải phóng token từ escrow về ví của người dùng sau khi xác minh bằng chứng loại trừ SMT
+---
+
+Được gọi bởi một operator đã được cấp phép để giải phóng token đang ký quỹ về ví Mainnet
+của người dùng, với điều kiện có bằng chứng loại trừ Sparse Merkle Tree hợp lệ cho
+nonce rút tiền.
+
+<Info>
+  Trang này mô tả thiết kế Sparse Merkle Tree tại commit `c9e2240` của solana-private-channels,
+  là mã nguồn của chương trình được triển khai trên devnet (xem
+  [Cài đặt](/developers/docs/tools/private-channels/quickstart/installation)).
+  Kể từ commit `46a8e24` (2026-09-09), nhánh `main` upstream sử dụng bitmap rút tiền
+  onchain thay thế, và các client được tạo từ `main` không bao gồm
+  các tham số SMT hay `ResetSmtRoot`.
+</Info>
+
+## Tài khoản
+
+| Tài khoản                          | Có thể ghi | Người ký | Mô tả                                                        |
+| -------------------------------- | -------- | ------ | ------------------------------------------------------------------ |
+| `payer`                          | ✓        | ✓      | Người trả phí                                                          |
+| `operator`                       |          | ✓      | Người ký là operator                                                    |
+| `instance`                       | ✓        |        | PDA của instance escrow (root được cập nhật onchain)                        |
+| `operator_pda`                   |          |        | PDA của operator chứng minh người ký đã được cấp phép                     |
+| `mint`                           |          |        | Mint của token SPL                                                     |
+| `allowed_mint`                   |          |        | PDA AllowedMint - xác thực mint được phép sử dụng trên instance này |
+| `user_ata`                       | ✓        |        | associated token account của người nhận (đích)                 |
+| `instance_ata`                   | ✓        |        | associated token account của escrow (nguồn)                         |
+| `token_program`                  |          |        | SPL Token Program                                                  |
+| `associated_token_program`       |          |        | Associated Token Program                                           |
+| `event_authority`                |          |        | PDA event authority cho CPI `EmitEvent`                            |
+| `private_channel_escrow_program` |          |        | Escrow Program (tự tham chiếu cho CPI)                            |
+
+## Tham số
+
+| Tham số             | Kiểu        | Mô tả                                                   |
+| --------------------- | ----------- | ------------------------------------------------------------- |
+| `amount`              | `u64`       | Số lượng token cần giải phóng                                   |
+| `user`                | `Pubkey`    | Ví người nhận trên Mainnet                                   |
+| `new_withdrawal_root` | `[u8; 32]`  | Root SMT đã cập nhật sau khi bao gồm nonce của lần rút tiền này      |
+| `transaction_nonce`   | `u64`       | Nonce duy nhất xác định lá của lần rút tiền này trong SMT      |
+| `sibling_proofs`      | `[u8; 512]` | 16 hash anh em (mỗi hash 32 byte) cho bằng chứng loại trừ SMT |
+
+## Giá trị trả về
+
+Trả về một `TransactionBuilder` có thể dùng để xây dựng và gửi
+giao dịch.
+
+## Ví dụ
+
+```typescript
+import { getReleaseFundsInstruction } from "../private-channel-escrow-program/clients/typescript/src/generated/instructions/releaseFunds";
+
+const releaseIx = getReleaseFundsInstruction({
+  payer: operatorPayerSigner,
+  operator: operatorSigner,
+  instance: instancePda,
+  operatorPda: operatorPdaAddress,
+  mint: mintAddress,
+  allowedMint: allowedMintPda,
+  userAta: userAtaAddress,
+  instanceAta: instanceAtaAddress,
+  tokenProgram: TOKEN_PROGRAM_ID,
+  associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+  eventAuthority: eventAuthorityPda,
+  privateChannelEscrowProgram: ESCROW_PROGRAM_ID,
+  amount: 1_000_000n,
+  user: recipientPublicKey,
+  newWithdrawalRoot: Array.from(newSmtRoot), // 32 bytes as number[]
+  transactionNonce: withdrawalNonce, // u64
+  siblingProofs: Array.from(proofBytes) // 512 bytes (16 × 32-byte hashes) as number[]
+});
+```
+
+## Lưu ý quan trọng
+
+- Người gọi phải là operator đã được cấp phép: `operator_pda` phải tồn tại (được tạo bởi
+  `AddOperator`); PDA không hợp lệ sẽ gây ra lỗi `InvalidOperatorPda`
+- `sibling_proofs` dài chính xác 512 byte (16 × hash 32 byte, khớp với chiều cao cây
+  SMT là 16). Client được tạo ra định kiểu `siblingProofs` và
+  `newWithdrawalRoot` là `number[]`, vì vậy hãy chuyển đổi `Uint8Array` bằng
+  `Array.from(...)`
+- `new_withdrawal_root` là root SMT đã cập nhật sau khi bao gồm nonce của
+  lần rút tiền này. Hãy tính toán offchain trước khi gọi
+- `transaction_nonce` phải hợp lệ với `Instance.current_tree_index`; nonce
+  không hợp lệ sẽ gây ra lỗi `InvalidTransactionNonceForCurrentTreeIndex`
+- Trước tiên chương trình chạy `verify_smt_exclusion_proof`, chứng minh nonce
+  CHƯA tồn tại so với root hiện tại, sau đó chạy riêng
+  `verify_smt_inclusion_proof` để chứng minh nonce ĐÃ tồn tại trong
+  `new_withdrawal_root` do người gọi cung cấp. Nếu một trong hai bước kiểm tra thất bại sẽ gây ra lỗi
+  `InvalidSmtProof`
+- Chỉ sau khi cả hai bước kiểm tra đều thành công, `Instance.withdrawal_transactions_root` mới được cập nhật
+  một cách nguyên tử; nonce không thể được dùng lại
+- Phát ra một sự kiện thông qua CPI `EmitEvent`

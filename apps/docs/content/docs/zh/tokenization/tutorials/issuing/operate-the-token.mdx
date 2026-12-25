@@ -1,0 +1,142 @@
+---
+title: 操作代币
+sidebarTitle: "3. 操作代币"
+description:
+  "运行发行方日常对门控代币执行的各项控制：冻结一个账户、暂停代币、强制转账、在持有人参与和不参与的情况下销毁，以及移除一个钱包。"
+type: tutorial
+prerequisites:
+  - /developers/docs/tokenization/tutorials/issuing/gate-the-holders
+related:
+  - /developers/docs/tokenization/design
+  - /developers/docs/defi/finality
+  - /developers/docs/tokens/extensions/permanent-delegate
+"og:title": Operating a Regulated Token on Solana
+"twitter:title": Operating a Regulated Token on Solana
+---
+
+import Freeze from "/snippets/examples/paths/assets/gated-token/freeze.mdx";
+import TransferFrozen from "/snippets/examples/paths/assets/gated-token/transfer-frozen.mdx";
+import Thaw from "/snippets/examples/paths/assets/gated-token/thaw.mdx";
+import Pause from "/snippets/examples/paths/assets/gated-token/pause.mdx";
+import TransferPaused from "/snippets/examples/paths/assets/gated-token/transfer-paused.mdx";
+import Resume from "/snippets/examples/paths/assets/gated-token/resume.mdx";
+import ForceTransfer from "/snippets/examples/paths/assets/gated-token/force-transfer.mdx";
+import Burn from "/snippets/examples/paths/assets/gated-token/burn.mdx";
+import ForceBurn from "/snippets/examples/paths/assets/gated-token/force-burn.mdx";
+import AllowlistRemove from "/snippets/examples/paths/assets/gated-token/allowlist-remove.mdx";
+import AddressOutsider from "/snippets/examples/paths/assets/gated-token/address-outsider.mdx";
+import ReadOffboarded from "/snippets/examples/paths/assets/gated-token/read-offboarded.mdx";
+
+你已经有一个铸币和一个允许列表。本步骤会针对前两个步骤中的代币，逐一运行发行方日常操作的各项权限。
+
+注意每项操作由哪个密钥签名：暂停、强制转账和销毁使用第一步中的专用权限，而 Token ACL 操作（冻结、解冻和列表变更）使用费用支付方，也就是 Token ACL 的配置权限。
+
+<Steps titleSize="h2">
+
+<Step title="冻结一个账户">
+
+冻结针对的是单个持有人。当需要让某个账户停止活动，而代币的其余部分应继续运行时使用它：例如疑似遭到入侵、正在接受调查的客户，或正在等待新文件的账户。Token ACL 持有冻结权限，因此冻结会通过它执行，并由配置权限签名。将其保存为 `freeze.ts`（Rust 中为 `src/bin/freeze.rs`），并使用 `$HOLDER` 运行。
+
+<Freeze />
+
+确认持有人无法转账。再次使用 `$OUTSIDER 1` 运行 `transfer.ts`。即使接收方在列表中且账户已解冻，转账也会因*源*账户被冻结而失败。自定义程序错误 `0x11`（17）是 Token-2022 的 `AccountFrozen`：
+
+<TransferFrozen />
+
+然后将其解冻。这是权限解冻，不会询问门控。将其保存为 `thaw.ts`（Rust 中为 `src/bin/thaw.rs`），并使用 `$HOLDER` 运行。
+
+<Thaw />
+
+单独冻结会让钱包仍留在列表中，因此其账户仍可通过门控解冻。将钱包从列表中移除才是移除操作，也就是本页的最后一步。
+
+</Step>
+
+<Step title="暂停整个代币">
+
+暂停会一次性停止所有持有人的铸造、销毁和转账活动。这是事件响应控制，因此其权限需要能够在事件所要求的时间尺度内触达。将其保存为 `pause.ts`（Rust 中为 `src/bin/pause.rs`），并运行它。
+
+<Pause />
+
+当代币处于暂停状态时，转账会失败并返回自定义程序错误 `0x43`（67），即 Token-2022 的 `MintPaused`：
+
+<TransferPaused />
+
+然后恢复。将其保存为 `resume.ts`（Rust 中为 `src/bin/resume.rs`），并运行它。
+
+<Resume />
+
+</Step>
+
+<Step title="强制转账">
+
+永久委托人可以在无需持有人签名的情况下移动任何持有人的余额。该权限用于遵守法院命令、从密钥丢失中恢复，以及在欺诈性转账后移动余额。它会将代币继续转出；原始转账仍会保留在账本上。将其保存为 `force-transfer.ts`（Rust 中为 `src/bin/force-transfer.rs`），并使用 `$HOLDER $OUTSIDER 10` 运行。
+
+<ForceTransfer />
+
+目标地址仍然必须能够持有该代币。脚本会通过门控打开新的或被冻结的目标账户；如果钱包不在列表中，门控会拒绝该解冻，因此向未列入列表的钱包进行强制转账会失败，并返回与被阻止的转账相同的 `0x1002`。请将余额移动到列入列表的恢复钱包。
+
+这里之所以可行，是因为没有持有人启用 Confidential Balances。在某个铸币上，如果持有人已将余额移入其 confidential balance，委托人只能触达公开余额；参见[隐私和转账控制](/developers/docs/tokenization/compliance/privacy-and-transfer-controls#which-controls-still-work)。
+
+在本教程中，永久委托人使用自己的密钥。在生产环境中，将其离线保存并置于法定人数审批之后，可以降低日常操作密钥遭到入侵时波及它的可能性。
+
+</Step>
+
+<Step title="由持有人参与赎回">
+
+该铸币带有 permissioned burn，因此持有人不能单独销毁自己的余额：销毁权限必须共同签名。在该铸币上，这就是赎回路径：持有人发出指令，发行方确认链下环节已结算，两方签名共同消除该头寸。当扩展具有销毁权限时，Token-2022 会在该铸币上拒绝普通的 `Burn` 或 `BurnChecked`，并返回 `InvalidInstruction`；销毁必须使用该扩展自己的销毁指令，并由销毁权限签名。将其保存为 `burn.ts`（Rust 中为 `src/bin/burn.rs`），并使用 `1` 运行。
+
+<Burn />
+
+</Step>
+
+<Step title="在无持有人参与的情况下销毁">
+
+永久委托人可以在没有持有人签名的情况下销毁余额，用于没有配合持有人的赎回场景：密钥丢失、账户无响应，或根据法院命令消除头寸。由于该铸币在单独的密钥上带有 permissioned burn，销毁权限也会为这一路径共同签名。将其保存为 `force-burn.ts`（Rust 中为 `src/bin/force-burn.rs`），并使用 `$OUTSIDER 1` 运行。
+
+<ForceBurn />
+
+Token-2022 不会从被冻结的账户中销毁。脚本会先通过门控解冻被冻结的源账户；这只有在钱包仍在列表中时才有效。对于已移除的钱包，请在销毁期间将其重新添加。
+
+<Warning>
+permissioned burn 只能在创建时添加，且该扩展会保留在铸币上。其权限可以签署一个 `SetAuthority` 来清除它，这样持有人便可再次单独销毁，且此操作无法撤销。在创建时将 permissioned burn 权限指向永久委托人的密钥，可以让一个签名者在强制销毁时同时覆盖两个角色；像本教程这样将它们分离，则意味着每一次供应量减少背后都有两个签名。这两种设计都在使用中。
+</Warning>
+
+当代币记录的是存放在其他地方的资产时，请在链下登记簿中用共享引用记录每次销毁；参见[代币设计](/developers/docs/tokenization/design)。
+
+</Step>
+
+<Step title="移除持有人">
+
+移除会将钱包从允许列表中删除。仅删除会阻止未来的解冻，但仍会留下一个可用的开放账户，因此同一笔交易还会在钱包的 token account 处于开放且已解冻状态时将其冻结。被移除的持有人随后既不能接收，也不能发送。将其保存为 `allowlist-remove.ts`（Rust 中为 `src/bin/allowlist-remove.rs`），并使用 `$OUTSIDER` 运行。
+
+<AllowlistRemove />
+
+把账户读回。读取操作接收的是外部方的 token account，而不是钱包，所以请先派生其地址：
+
+<AddressOutsider />
+
+`spl-token address --verbose` 会打印两行。将 `Associated token address` 行上的地址导出为 `OUTSIDER_ATA`：
+
+```bash Terminal
+export OUTSIDER_ATA=<the associated token address>
+```
+
+然后用 `spl-token` 读取它，或使用 `read-account` 脚本读取。脚本需要 Token-2022 客户端，因此它们在 Kit、Web3.js v3 或 Rust 项目中运行；使用 Mosaic SDK 时，请使用 `spl-token`。将其保存为 `read-account.ts`（Rust 中为 `src/bin/read-account.rs`），并使用 `$OUTSIDER_ATA` 运行。[托管方教程](/developers/docs/tokenization/tutorials/custodian#derive-the-token-account-address-before-it-exists)中的 `derive-ata` 脚本会从代码中派生相同的地址。
+
+<ReadOffboarded />
+
+余额保持完整，状态为 `Frozen`。外部方先收到 1 个代币，随后又收到 10 个代币，并且有 1 个被销毁：`spl-token` 显示 `Balance: 10`，脚本则以基本单位打印数量，即六位小数时为 `10000000`。
+
+需要围绕两个限制进行规划。脚本只会冻结钱包的 associated token account；如果某个钱包在其他账户中持有该代币，则需要分别冻结每个账户。使用 Mosaic SDK 重新添加钱包时，也会在同一笔交易中解冻其账户；Kit、Web3.js v3 和 Rust 脚本只会添加列表条目，该账户上的下一次门控操作会将其解冻。
+
+强制转账到恢复钱包和强制销毁都需要源账户已解冻，因此请在移除之前运行它们，或在执行期间重新添加该钱包。
+
+</Step>
+
+</Steps>
+
+## 后续步骤
+
+- [以托管方身份持有门控代币](/developers/docs/tokenization/tutorials/custodian)：
+  你刚刚构建的代币的交易对手方视角
+- [结算与最终性](/developers/docs/defi/finality)：转账何时在你的账簿中完成结算

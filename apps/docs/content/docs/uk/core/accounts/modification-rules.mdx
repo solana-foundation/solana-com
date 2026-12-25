@@ -1,0 +1,122 @@
+---
+title: Правила модифікації
+sidebarTitle: "Правила модифікації"
+description:
+  Правила, що примусово застосовуються середовищем виконання, для зміни lamports, даних, власника, прапорця executable та семантики запозичення (borrow) акаунтів Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+<Info>
+  **Підсумок**
+
+  Перевірки середовища виконання після кожної інструкції: лише власник може списувати lamports або змінювати дані, дані можуть збільшуватися максимум на 10 КіБ за інструкцію, зміна власника вимагає даних, ініціалізованих нулями, а прапорець executable незворотний.
+</Info>
+
+Середовище виконання Solana примусово застосовує ці правила після виконання кожної інструкції за допомогою методів
+[`BorrowedInstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L722-L727).
+Кожне правило перевіряється в момент модифікації, а транзакція відкочується,
+якщо будь-яка перевірка не пройдена.
+
+## Правила для lamports
+
+| Правило                                                  | Механізм перевірки                                                                                                                                                                                                                          | Помилка                         |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
+| Лише власник може списувати lamports                     | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L785): перевіряє `is_owned_by_current_program()`, коли `lamports < current`                                                         | `ExternalAccountLamportSpend` |
+| У акаунтів лише для читання не можна змінювати lamports       | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L788-L789): перевіряє `is_writable()`                                                                                                   | `ReadonlyLamportChange`       |
+| Будь-яка програма може зараховувати lamports на акаунт, доступний для запису | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L789): перевірка власності застосовується лише тоді, коли новий баланс менший за поточний; перевірка доступності для запису застосовується завжди | `ReadonlyLamportChange`       |
+| Lamports мають бути збалансовані в межах інструкції           | [`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398): перевіряє `get_lamports_delta() == 0`                                                                          | `UnbalancedInstruction`       |
+
+## Правила для даних
+
+| Правило                                         | Механізм перевірки                                                                                                                                                                                                                          | Помилка                                |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------ |
+| Лише власник може змінювати дані               | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1013-L1023): перевіряє `is_owned_by_current_program()`                                                                          | `ExternalAccountDataModified`        |
+| Дані акаунтів лише для читання змінювати не можна | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1015-L1016): перевіряє `is_writable()`                                                                                          | `ReadonlyDataModified`               |
+| Лише власник може змінювати розмір даних               | [`can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1027-L1037): перевіряє `is_owned_by_current_program()`, коли `new_len != old_len`                                                | `AccountDataSizeChanged`             |
+| Максимальний розмір даних: 10 МіБ                        | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L315-L332): перевіряє `new_len <= MAX_ACCOUNT_DATA_LEN`                                    | `InvalidRealloc`                     |
+| Максимальне збільшення за інструкцію: 10 КіБ           | Десеріалізація в [`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L626-L629): перевіряє `post_len - pre_len <= MAX_PERMITTED_DATA_INCREASE`                    | `InvalidRealloc`                     |
+| Максимальне збільшення за транзакцію: 20 МіБ           | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L324-L330): перевіряє сукупне значення `resize_delta <= MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION` | `MaxAccountsDataAllocationsExceeded` |
+
+## Правила для власника
+
+| Правило                                          | Механізм перевірки                                                                                                                                     | Помилка               |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| Лише поточний власник може призначити нового власника | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L753-L755): перевіряє `is_owned_by_current_program()` | `ModifiedProgramId` |
+| Акаунт має бути доступним для запису                      | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L757-L759): перевіряє `is_writable()`                 | `ModifiedProgramId` |
+| Дані мають бути ініціалізовані нулями                 | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L761-L763): перевіряє `is_zeroed(data)`               | `ModifiedProgramId` |
+
+<Security title="These rules limit writes, not reads">
+  Будь-яка програма може читати будь-який акаунт, переданий їй. Програма, яка десеріалізує
+  акаунт без перевірки його власника, читає дані, які зловмисник може створити
+  за допомогою власної програми за будь-якою обраною адресою. Перевіряйте власника, перш ніж
+  довіряти даним:
+
+  ```rust title="Native Rust"
+  if config_account.owner != program_id {
+      return Err(ProgramError::IncorrectProgramId);
+  }
+  ```
+
+  В Anchor `Account<'info, T>` перевіряє і власника, і дискримінатор акаунта.
+  `UncheckedAccount` та `AccountInfo` не перевіряють нічого з цього.
+</Security>
+
+## Правила для прапорця executable
+
+| Правило                            | Механізм перевірки                                                                                                                                               | Помилка                            |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| Акаунт має бути rent-exempt     | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L961-L967): перевіряє `rent.is_exempt(lamports, data_len)` | `ExecutableAccountNotRentExempt` |
+| Лише власник може встановити прапорець | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L969-L971): перевіряє `is_owned_by_current_program()`      | `ExecutableModified`             |
+| Акаунт має бути доступним для запису        | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L973-L975): перевіряє `is_writable()`                      | `ExecutableModified`             |
+
+## Переходи між станами Rent
+
+Акаунт може перебувати в одному з трьох станів
+[`RentState`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L19-L30):
+`Uninitialized` (0 lamports), `RentPaying` (більше 0, але менше за
+мінімум rent-exempt) і `RentExempt` (дорівнює мінімуму або перевищує його).
+Заборонені переходи спричиняють `TransactionError::InsufficientFundsForRent`.
+
+Середовище виконання застосовує ці правила за допомогою
+[`transition_allowed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L107-L126):
+
+- Будь-який акаунт може перейти в стан `Uninitialized` (закриття) або `RentExempt`.
+- Жоден акаунт не може перейти в стан `RentPaying` зі стану `Uninitialized` або
+  `RentExempt`. Усі нові акаунти мають бути rent-exempt.
+
+<Security title="Close accounts completely">
+  Середовище виконання видаляє акаунт із нульовим балансом lamports лише після завершення
+  транзакції. До цього моменту наступна інструкція в тій самій транзакції може повернути
+  lamports і повторно використати акаунт зі старими даними. Коли ви закриваєте
+  акаунт:
+
+  1. Перемістіть усі lamports на цільовий акаунт.
+  2. Зменште розмір даних до нульової довжини або занульте їх.
+  3. Поверніть акаунт у власність System Program.
+
+  Обмеження `close = destination` в Anchor виконує всі три кроки. Програми, які
+  закривають акаунти вручну, також мають відхиляти акаунти, які вже позначено як
+  закриті.
+</Security>
+
+## Правила запозичення акаунтів
+
+Під час виконання інструкції середовище виконання примусово застосовує семантику запозичення
+з єдиним записувачем для акаунтів. Програма може отримати або одне мутабельне посилання, або
+кілька імутабельних посилань на акаунт, але не обидва типи одночасно. Якщо
+програма намагається запозичити акаунт, який уже запозичено мутабельно (або
+мутабельно запозичити акаунт, який уже запозичено імутабельно), інструкція
+завершується помилкою `AccountBorrowFailed` через
+[`try_borrow()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L498-L508)
+та
+[`try_borrow_mut()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L512-L520).
+Якщо інструкція завершується, поки запозичення ще не повернуто, середовище виконання
+повертає `AccountBorrowOutstanding` у
+[`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L374-L385).

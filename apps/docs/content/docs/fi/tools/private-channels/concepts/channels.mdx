@@ -1,0 +1,190 @@
+---
+title: Kanavan elinkaari
+description:
+  Miten yksityiset maksukanavat toimivat, ketkä niihin osallistuvat ja milloin niitä kannattaa käyttää
+---
+
+<Info>
+  Tämä sivu dokumentoi Sparse Merkle Tree -rakenteen solana-private-channels-
+  repositoriossa commitissa `c9e2240`, joka on devnetiin otetun ohjelman lähdekoodi (katso
+  [Asennus](/developers/docs/tools/private-channels/quickstart/installation)).
+  Commitista `46a8e24` (2026-09-09) alkaen upstreamin `main` käyttää sen sijaan ketjussa olevaa
+  nostojen bittikarttaa, eivätkä `main`-haarasta generoidut clientit sisällä
+  SMT-parametreja eivätkä `ResetSmtRoot`-käskyä.
+</Info>
+
+## Mikä on yksityinen kanava?
+
+Yksityinen kanava on Solanaan ankkuroitu ketjun ulkopuolinen maksuverkko. Käyttäjät
+tallettavat SPL-tokeneita ketjussa olevaan escrow-ohjelmaan ja tekevät sitten tapahtumia ketjun ulkopuolella
+gatewayn kautta nopeasti ja ilman siirtokohtaisia kuluja. Selvitys takaisin
+Solana Mainnetiin tapahtuu Sparse Merkle Tree -todisteella, mikä varmistaa, että varat ovat aina
+lunastettavissa ja kaksoiskäyttö on mahdotonta.
+
+Toisin kuin Solanan natiivissa maksuvirrassa, kanavan sisäiset siirrot eivät näy
+ketjussa ennen kuin käyttäjä nostaa varansa. Kanavaverkko ajaa omaa tapahtumaputkeaan
+(dedup -> sig verify -> sequencer -> executor -> settler), joka
+käsittelee tapahtumat riippumatta Solanan lohkoajasta.
+
+## Osallistujat
+
+### Instanssin ylläpitäjä
+
+Ylläpitäjä ottaa käyttöön `Instance`-PDA:n `CreateInstance`-käskyllä ja hallitsee, mitkä SPL-
+token-mintit hyväksytään (`AllowMint` / `BlockMint`). Ylläpitäjä myöntää ja
+peruu operaattorien oikeudet käskyillä `AddOperator` / `RemoveOperator` ja voi siirtää ylläpito-
+oikeudet käskyllä `SetNewAdmin`. Jokaisella instanssilla on yksi ylläpitäjä. Ylläpito-oikeuksien siirto
+on yhdessä vaiheessa peruuttamaton: nykyinen ylläpitäjä ei voi ottaa roolia takaisin
+ilman uuden ylläpitäjän myötävaikutusta.
+
+### Operaattorit
+
+Ylläpitäjä myöntää operaattoreille oikeudet. Heillä on `Operator`-PDA, ja he ovat
+ainoita tilejä, joilla on lupa kutsua `ReleaseFunds` (nostojen selvittämiseksi
+Mainnetiin) ja `ResetSmtRoot` (Sparse Merkle Treen kierrättämiseksi). Operaattorit ohittavat
+kaikki omistajuustarkistukset gatewayssa ja heillä on pääsy kaikkiin JSON-RPC-metodeihin,
+mukaan lukien `getBlock`, `getTransaction` ja `simulateTransaction`. JWT-rooli:
+`"operator"`. Operaattorit on määritettävä suoraan tietokantaan; oikeuksien
+itsepalvelukorotusta ei ole. Katso käyttöönotto- ja
+määritystiedot [Operaattorien oppaasta](/developers/docs/tools/private-channels/operators).
+
+### Käyttäjät
+
+Käyttäjät rekisteröityvät itse Auth Servicen kautta. JWT-rooli: `"user"`. Käyttäjät voivat kutsua
+`Deposit`-käskyä suoraan Escrow Programissa ja aloittaa nostoja Withdraw Programin
+kanavapuolen `WithdrawFunds`-käskyllä. Gateway-pääsy
+rajataan heidän omiin vahvistettuihin lompakkoihinsa; he eivät voi kutsua `getBlock`-,
+`getTransaction`- tai `simulateTransaction`-metodeja.
+
+## Kanavan elinkaari
+
+```mermaid
+sequenceDiagram
+    participant Admin
+    participant Alice
+    participant Mainnet as Solana Mainnet
+    participant Channel as Private Channel Network
+
+    Note over Admin,Channel: SETUP (one time)
+    Admin->>Mainnet: CreateInstance
+    Admin->>Mainnet: AllowMint
+    Admin->>Mainnet: AddOperator
+
+    Note over Alice,Channel: DEPOSIT
+    Alice->>Mainnet: Deposit (tokens to escrow ATA)
+    Note over Channel: Indexer detects deposit event,<br/>credits Alice's channel balance
+
+    Note over Alice,Channel: OFFCHAIN TRANSFERS
+    Alice->>Channel: SPL token transfer (via gateway)
+    Channel-->>Alice: Confirmed (~100 ms, no Mainnet fee)
+
+    Note over Alice,Mainnet: WITHDRAWAL
+    Alice->>Channel: WithdrawFunds (burns channel balance)
+    Note over Channel: Indexer detects burn (~1 s),<br/>operator submits ReleaseFunds
+    Channel->>Mainnet: ReleaseFunds (with SMT exclusion proof)
+    Mainnet-->>Alice: Tokens released to Mainnet wallet
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="769e8bf99c19">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-light.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/769e8bf99c19.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-sm-light.svg" alt="Channel Lifecycle diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/769e8bf99c19-sm.svg" alt="Channel Lifecycle diagram" />
+</div>
+
+1. **Instanssin luominen** - Ylläpitäjä kutsuu `CreateInstance`-käskyä, joka luo `Instance`-
+   PDA:n ja määrittää sallitut mintit.
+2. **Talletus** - Käyttäjät tallettavat SPL-tokeneita escrow-ohjelmaan `Deposit`-
+   käskyllä. Tokenit siirtyvät instanssin associated token accountiin.
+3. **Siirrot ketjun ulkopuolella** - Käyttäjät lähettävät siirtoja gatewayn kautta. Siirrot
+   järjestetään ja suoritetaan kanavaverkossa koskematta Mainnetiin.
+4. **Noston aloitus** - Käyttäjä kutsuu `WithdrawFunds`-käskyä Withdraw
+   Programissa (kanavapuoli) polttaakseen saldonsa ja ilmoittaakseen nostosta.
+5. **Mainnet-selvitys** - Operaattori toimittaa kelvollisen SMT-poissulkemistodisteen ja
+   kutsuu `ReleaseFunds`-käskyä Escrow Programissa (Mainnet), jolloin tokenit vapautetaan
+   käyttäjän lompakkoon.
+6. **Puun kierrätys** - Kun SMT lähestyy kapasiteettiaan (65 536 lehteä),
+   operaattori kutsuu `ResetSmtRoot`-käskyä kierrättääkseen puun ja aloittaakseen uuden epochin.
+
+### Siirto
+
+```mermaid
+sequenceDiagram
+    participant Alice
+    participant Bob
+    participant GW as Gateway
+    participant Pipeline as Write Node Pipeline
+    participant DB as Channel State
+
+    Alice->>GW: SPL token transfer to Bob
+    GW->>Pipeline: Route to write node
+
+    Note over Pipeline: 1. Dedup - reject duplicates and replays<br/>2. SigVerify - validate signatures<br/>3. Sequencer - order into conflict-free batch<br/>4. Executor - apply to offchain account state<br/>5. Settler - commit to database, update blockhash
+
+    Pipeline->>DB: Commit updated balances
+    GW-->>Alice: Confirmed (offchain, not recorded on Mainnet)
+    Note over Bob: Balance updated in channel state
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="9be46cc54c85">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-light.svg" alt="Transfer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9be46cc54c85.svg" alt="Transfer diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-sm-light.svg" alt="Transfer diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/9be46cc54c85-sm.svg" alt="Transfer diagram" />
+</div>
+
+### Nosto
+
+```mermaid
+sequenceDiagram
+    participant Bob
+    participant Channel as Private Channel Network
+    participant Indexer as indexer-private-channel
+    participant Operator as operator-private-channel
+    participant Mainnet as Solana Mainnet
+
+    Bob->>Channel: WithdrawFunds (burns channel-side balance)
+    Channel-->>Bob: Burn confirmed offchain
+
+    Note over Indexer: Polls gateway every 1 s
+    Indexer->>Channel: Detect burn event
+    Indexer->>Indexer: Write pending withdrawal to database
+
+    Operator->>Indexer: Pick up pending record
+    Operator->>Mainnet: ReleaseFunds (SMT exclusion proof)
+    Mainnet-->>Bob: Tokens transferred to Mainnet ATA
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="fbdcc12b1f66">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-light.svg" alt="Withdrawal diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66.svg" alt="Withdrawal diagram" />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-sm-light.svg" alt="Withdrawal diagram" />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/fbdcc12b1f66-sm.svg" alt="Withdrawal diagram" />
+</div>
+
+## Milloin yksityisiä kanavia kannattaa käyttää
+
+Käytä yksityisiä kanavia, kun sovelluksesi tarvitsee:
+
+- **Ketjun ulkopuolista läpimenoa** - siirtojesi määrä ylittäisi Solanan TPS-kapasiteetin tai
+  tarvitset alle sekunnin vahvistuksen
+- **Yksityisyyttä** - vastapuolten henkilöllisyydet ja siirtosummat eivät saa näkyä
+  ketjussa
+- **Ei siirtokohtaisia maksuja** - siirrät usein, ja tapahtumakohtainen SOL-kulu
+  tekisi siitä liian kallista
+
+Käytä sen sijaan natiiveja SPL-siirtoja, kun:
+
+- **Ketjussa tapahtuvaa yhdisteltävyyttä** tarvitaan (DeFi, swapit, lainaus; muiden ohjelmien
+  on voitava havaita siirto tai toimia sen perusteella)
+- **Yksittäisen siirron selvitys** riittää eikä yksityisyys ole huolenaihe
+- **Gateway-infrastruktuuria** ei ole saatavilla tai sen ylläpito ei ole käytännössä mahdollista

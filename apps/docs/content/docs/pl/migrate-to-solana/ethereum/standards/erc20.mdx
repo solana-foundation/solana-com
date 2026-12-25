@@ -1,0 +1,365 @@
+---
+title: "ERC20 na Solanie: Token Program"
+sidebarTitle: "ERC20: Tokeny fungible"
+description: "Mapowanie ERC20 na Token Program Solany: mint accounts, token accounts, transfery, zatwierdzenia i Token Extensions, z przykładami @solana/kit."
+type: guide
+---
+
+W Ethereum każdy token ERC20 jest osobnym kontraktem. W Solanie wspólny program
+tokenów obsługuje wszystkie tokeny fungible, a nowy token to nowe konto. Ten przewodnik
+mapuje każdą funkcję ERC20 na jej odpowiednik w Solanie.
+
+## Jak działają tokeny w Solanie [#how-tokens-work]
+
+ERC20 to interfejs. Każdy token wdraża kontrakt, który go implementuje i
+przechowuje w nim salda wszystkich posiadaczy. Solana przyjmuje przeciwne
+podejście: [Token Program](/developers/docs/tokens) jest wdrażany raz i
+przechowuje każdy token oraz każde saldo w osobnych kontach.
+
+```mermaid
+flowchart TD
+    C["ERC20 contract<br/>One contract per token."]
+    C -->|holds| C0["Code<br/>transfer, approve, transferFrom"]
+    C -->|holds| C1["Storage<br/>Name, symbol, decimals, balances, allowances"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="18efa40e311d">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/18efa40e311d-light.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/18efa40e311d.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/18efa40e311d-sm-light.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/18efa40e311d-sm.svg" alt="On Ethereum, an ERC20 contract holds every balance." />
+</div>
+
+<p className="sol-caption">W Ethereum kontrakt ERC20 przechowuje wszystkie salda.</p>
+
+```mermaid
+flowchart TD
+    P["Token Program<br/>Deployed once, shared by every token"]
+    P -->|owns| P0["Mint account<br/>Supply, decimals, authorities"]
+    P -->|owns| P1["Token account<br/>Alice's balance"]
+    P -->|owns| P2["Token account<br/>Bob's balance"]
+```
+
+<div className="sol-mermaid" data-fallback="mermaid" data-mermaid="36ca8c5b158d">
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-light.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="block dark:hidden" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-sm-light.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+
+  <img className="hidden dark:block" src="/docs-assets/assets/docs/mermaid/36ca8c5b158d-sm.svg" alt="On Solana, the Token Program keeps each balance in its own account." />
+</div>
+
+<p className="sol-caption">W Solanie Token Program przechowuje każde saldo w osobnym koncie.</p>
+
+Kontrakt zastępują trzy typy kont:
+
+- **mint account** reprezentuje jeden token. Jego adres, czyli adres mint,
+  identyfikuje token tak, jak adres kontraktu w Ethereum. Przechowuje podaż,
+  liczbę miejsc dziesiętnych oraz uprawnienia do emisji (mint) i zamrażania (freeze).
+- **token account** przechowuje saldo jednego właściciela dla jednego mint.
+- **associated token account (ATA)** to token account pod adresem wyprowadzonym
+  z właściciela, mint i programu tokenów danego mint, dzięki czemu każdy może obliczyć,
+  gdzie portfel przechowuje dany token.
+
+Solana ma dwa programy tokenów. Oryginalny Token Program obejmuje emisję,
+transfery i delegatów. Token Extensions Program, zwany też Token-2022,
+zawiera te same instrukcje i dodaje opcjonalne funkcje dla każdego mint.
+
+## Utwórz token [#create-a-token]
+
+Token tworzysz, wysyłając transakcje do Token Program. Nie piszesz żadnego
+kontraktu i niczego nie wdrażasz. Za pomocą CLI `spl-token` trzy polecenia tworzą
+mint, tworzą Twój token account i emitują 100 tokenów:
+
+```bash Terminal
+spl-token create-token
+spl-token create-account <MINT_ADDRESS>
+spl-token mint <MINT_ADDRESS> 100
+```
+
+| Krok | Ethereum (ERC20) | Solana (Token Program) |
+| --- | --- | --- |
+| Napisanie tokena | Napisz lub zaimportuj kontrakt w Solidity, często z OpenZeppelin. | Nie trzeba niczego pisać. Token Program jest już wdrożony. |
+| Wdrożenie | Skompiluj i wdróż kontrakt. Adres kontraktu identyfikuje token. | Utwórz mint account. Adres mint identyfikuje token. |
+| Emisja podaży | Wywołaj konstruktor lub funkcję `mint`. | Mint authority wysyła instrukcję mint do token account. |
+| Odbiór | Dowolny adres może mieć saldo w pamięci kontraktu. | Odbiorca potrzebuje token account dla danego mint. Nadawca może go utworzyć w tej samej transakcji. |
+| Zmiana zachowania | Zaktualizuj przez proxy lub wdróż nowy kontrakt. | Włącz rozszerzenia podczas tworzenia mint albo napisz osobny program. |
+| Audyt | Każdy kontrakt tokena wymaga własnego przeglądu. | Każdy token działa na jednym z dwóch zaudytowanych programów tokenów. Program transfer hook to niestandardowy kod i wymaga własnego przeglądu. |
+
+## Funkcje ERC20 w Solanie [#function-map]
+
+Każda funkcja ERC20 odpowiada polu odczytywanemu z konta albo instrukcji
+wysyłanej do Token Program.
+
+| ERC20 | Solana | Jak to się mapuje |
+| --- | --- | --- |
+| `name()`, `symbol()` | Metadane tokena | Odczytaj nazwę i symbol z metadanych tokena, przechowywanych w koncie metadanych Metaplex lub w mint z rozszerzeniem metadata. |
+| `decimals()` | Pole mint account | Odczytaj `decimals` z mint account. |
+| `totalSupply()` | Pole mint account | Odczytaj `supply` z mint account. |
+| `balanceOf()` | Kwota w token account | Wyprowadź associated token account właściciela dla danego mint i odczytaj jego kwotę. Brak konta oznacza saldo 0. Aby uwzględnić inne token accounts należące do właściciela, użyj `getTokenAccountsByOwner`. |
+| `transfer()` | `TransferChecked` | Przenieś tokeny między dwoma token accounts tego samego mint. Podpisuje właściciel. |
+| `approve()` | `ApproveChecked` | Ustaw jednego delegata i delegowaną kwotę w token account. |
+| `transferFrom()` | `TransferChecked` podpisane przez delegata | Delegat podpisuje tę samą instrukcję transferu i wydaje z delegowanej kwoty. |
+| `allowance()` | Pola token account | Odczytaj `delegate` i `delegated_amount` z token account. |
+
+## Odczyt danych tokena [#read-token-data]
+
+Funkcje view ERC20 stają się odczytami kont. Pobierz mint account, aby poznać
+liczbę miejsc dziesiętnych i podaż, oraz associated token account właściciela, aby poznać
+saldo. Ten przykład używa `@solana/kit` i `@solana-program/token` z mint
+działającym w oryginalnym Token Program. Dla mint z Token Extensions przekaż adres
+tego programu jako `tokenProgram`. Właściciel (owner) mint account wskazuje, którego
+programu ten używa.
+
+```ts
+import { address, createSolanaRpc } from "@solana/kit";
+import {
+  fetchMint,
+  findAssociatedTokenPda,
+  TOKEN_PROGRAM_ADDRESS,
+} from "@solana-program/token";
+
+const rpc = createSolanaRpc("https://api.devnet.solana.com");
+const mint = address("<MINT_ADDRESS>");
+const owner = address("<WALLET_ADDRESS>");
+
+// decimals() and totalSupply()
+const { data } = await fetchMint(rpc, mint);
+console.log(data.decimals, data.supply);
+
+// balanceOf(owner)
+const [tokenAccount] = await findAssociatedTokenPda({
+  owner,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const { value } = await rpc.getTokenAccountBalance(tokenAccount).send();
+console.log(value.amount);
+```
+
+Nazwa i symbol nie są polami mint. Token przechowuje je w jednym z dwóch
+miejsc: w koncie [Metaplex Token Metadata](/developers/docs/tokens/metaplex)
+powiązanym z mint albo w [rozszerzeniu
+metadata](/developers/docs/tokens/extensions/metadata) w mint z Token Extensions. Dla mint korzystającego z metadanych Metaplex:
+
+```ts
+import { fetchMetadataFromSeeds } from "@metaplex-foundation/mpl-token-metadata-kit";
+
+// name() and symbol()
+const metadata = await fetchMetadataFromSeeds(rpc, { mint });
+console.log(metadata.data.name, metadata.data.symbol);
+```
+
+## Transfer tokenów [#transfer]
+
+Transfer przenosi tokeny z token account nadawcy do token account
+odbiorcy. Oba konta muszą istnieć, więc transfer do nowego posiadacza zwykle zawiera
+dwie instrukcje w jednej transakcji.
+
+<Steps>
+<Step title="Wyprowadź token accounts">
+
+Oblicz associated token accounts nadawcy i odbiorcy na podstawie każdego
+właściciela i mint.
+
+</Step>
+<Step title="Utwórz konto odbiorcy">
+
+Dodaj idempotentną instrukcję tworzenia. Nic nie robi, jeśli konto istnieje. Jeśli
+nie istnieje, płatnik wnosi depozyt rent, zwrotne saldo SOL, które
+pokrywa koszt przechowywania danych konta.
+
+</Step>
+<Step title="Transfer">
+
+Dodaj `TransferChecked`, które przed przeniesieniem tokenów weryfikuje mint i liczbę miejsc dziesiętnych.
+
+</Step>
+<Step title="Wyślij jedną transakcję">
+
+Obie instrukcje powiodą się albo zakończą niepowodzeniem razem.
+
+</Step>
+</Steps>
+
+```ts
+const [source] = await findAssociatedTokenPda({
+  owner: sender.address,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+const [destination] = await findAssociatedTokenPda({
+  owner: recipient,
+  mint,
+  tokenProgram: TOKEN_PROGRAM_ADDRESS,
+});
+
+const instructions = [
+  // Creates the recipient's token account only if it does not exist yet.
+  getCreateAssociatedTokenIdempotentInstruction({
+    payer: sender,
+    ata: destination,
+    owner: recipient,
+    mint,
+  }),
+  getTransferCheckedInstruction({
+    source,
+    mint,
+    destination,
+    authority: sender,
+    amount: 1_000_000n, // 1 token with 6 decimals
+    decimals: 6,
+  }),
+];
+```
+
+<Note>
+
+**Kwoty są podawane w jednostkach bazowych**
+
+Instrukcje przyjmują kwoty całkowite w najmniejszej jednostce tokena. Dla mint z
+6 miejscami dziesiętnymi 1 token to `1_000_000n`. Kod, który podpisuje
+i wysyła transakcję, znajdziesz w [Transfer
+tokenów](/developers/docs/tokens/basics/transfer-tokens).
+
+</Note>
+
+## Zatwierdzenia i delegaci [#approvals]
+
+Solana ma model zatwierdzeń, ale potrzebujesz go rzadziej. Przepływ ERC20, taki jak
+swap, wymaga transakcji `approve`, po której następuje wywołanie uruchamiające
+`transferFrom`. W Solanie użytkownik podpisuje transakcję wywołującą
+program, a ten podpis pozwala programowi przenieść tokeny z token account użytkownika
+w tej samej transakcji, więc większość przepływów nie wymaga stałego limitu.
+
+Gdy inny adres ma wydawać środki później, na przykład w subskrypcji lub escrow,
+zatwierdź go jako [delegata](/developers/docs/tokens/basics/approve-delegate):
+
+<Columns cols={2}>
+<Card title="Allowance w ERC20">
+
+- Jeden allowance na parę właściciel–wydający, przy dowolnej liczbie wydających.
+- Przechowywany w kontrakcie tokena.
+- Nieograniczone zatwierdzenia są powszechne i pozostają aktywne do odwołania.
+
+</Card>
+<Card title="Delegat w Solanie">
+
+- Jeden delegat i jedna delegowana kwota na token account.
+- Przechowywane w token account.
+- Nowe zatwierdzenie zastępuje poprzedniego delegata i kwotę.
+
+</Card>
+</Columns>
+
+```ts
+const approve = getApproveCheckedInstruction({
+  source, // the sender's token account
+  mint,
+  delegate, // address allowed to spend
+  owner: sender, // the token account owner signs the approval
+  amount: 1_000_000n,
+  decimals: 6,
+});
+```
+
+Właściciel lub sam delegat usuwa delegata instrukcją
+[`Revoke`](/developers/docs/tokens/basics/revoke-delegate). Jeśli
+program potrzebuje powiernictwa nad tokenami wielu użytkowników, zamiast zbierać delegacje
+przechowuj tokeny w token account, którego właścicielem jest Program Derived Address (PDA),
+adres, w imieniu którego może podpisywać tylko program.
+
+## Poza ERC20: Token Extensions [#token-extensions]
+
+Projekty ERC20 dodają funkcje, edytując kontrakt. W Solanie [Token
+Extensions Program](/developers/docs/tokens/extensions) udostępnia typowe funkcje jako
+opcje włączane na mint:
+
+<Columns cols={3}>
+<Card title="Metadane" href="/developers/docs/tokens/extensions/metadata" arrow>
+
+Przechowuj nazwę, symbol i URI bezpośrednio w mint.
+
+</Card>
+<Card title="Opłaty transferowe" href="/developers/docs/tokens/extensions/transfer-fees" arrow>
+
+Pobieraj opłatę przy każdym transferze.
+
+</Card>
+<Card title="Transfer hook" href="/developers/docs/tokens/extensions/transfer-hook" arrow>
+
+Wywołuj własny program przy każdym transferze, aby egzekwować niestandardowe reguły.
+
+</Card>
+<Card title="Stały delegat" href="/developers/docs/tokens/extensions/permanent-delegate" arrow>
+
+Daj jednemu authority prawo do przenoszenia lub spalania tokenów z dowolnego konta danego mint.
+
+</Card>
+<Card title="Możliwość wstrzymania" href="/developers/docs/tokens/extensions/pausable" arrow>
+
+Pozwól authority wstrzymać transfery, emisję i spalanie dla danego mint.
+
+</Card>
+<Card title="Nieprzenaszalne" href="/developers/docs/tokens/extensions/non-transferrable-tokens" arrow>
+
+Emituj tokeny, których posiadacze nie mogą przenosić.
+
+</Card>
+</Columns>
+
+<Warning>
+
+**Wybierz rozszerzenia przed utworzeniem mint**
+
+Większości rozszerzeń nie można dodać po zainicjowaniu konta. Zdecyduj z góry,
+których potrzebuje token.
+
+</Warning>
+
+## Kompromisy [#tradeoffs]
+
+<Columns cols={2}>
+<Card title="ERC20: kontrakt na każdy token">
+
+- Każdy token może zmienić dowolne zachowanie we własnym kodzie.
+- Integratorzy muszą sprawdzać, czy każdy kontrakt jest zgodny z interfejsem.
+- Każdy nowy token to wdrożenie, a niestandardowa logika wymaga audytu.
+- Indeksowanie wszystkich tokenów oznacza śledzenie wielu kontraktów.
+
+</Card>
+<Card title="Token Program: wspólne programy dla każdego tokena">
+
+- Tokeny współdzielą jeden zestaw instrukcji, więc podstawowa integracja działa z dowolnym mint.
+- Nowy token to transakcja, a nie wdrożenie.
+- Niestandardowe zachowanie ogranicza się do rozszerzeń lub osobnego programu. Integratorzy
+  sprawdzają, jakich rozszerzeń używa mint, ponieważ opłaty transferowe, transfer hooks i
+  permanent delegate zmieniają działanie transferów.
+- Każdy posiadacz potrzebuje token account dla każdego mint, sfinansowanego depozytem rent.
+
+</Card>
+</Columns>
+
+## Kolejne kroki [#next-steps]
+
+<Columns cols={3}>
+<Card title="Szybki start z tokenami" href="/developers/docs/tokens/quickstart" arrow>
+
+Utwórz i przenieś token w Devnet.
+
+</Card>
+<Card title="ERC721 w Solanie" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+Zmapuj kolekcje NFT na mints i metadane.
+
+</Card>
+<Card title="ERC3643 w Solanie" href="/developers/docs/migrate-to-solana/ethereum/standards/erc3643">
+
+Emituj tokeny z uprawnieniami za pomocą Token Extensions.
+
+</Card>
+</Columns>

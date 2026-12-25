@@ -1,0 +1,305 @@
+---
+title: 시작하기
+description:
+  Go에서 litesvm-go로 LiteSVM을 사용하여 빠른 인프로세스 Solana 테스트를 진행하세요
+---
+
+`solana-test-validator`를 띄우는 Solana 테스트 스위트는 테스트당 몇 초씩 걸립니다 -
+프로세스 시작, RPC 연결, 네트워크 왕복을 기다려야 하기 때문입니다.
+LiteSVM은 동일한 테스트를 밀리초 단위로 실행합니다. 외부 프로세스도, 네트워크도 필요 없이
+모든 것이 테스트 러너 내부의 메모리에서 동작합니다.
+
+`litesvm-go`는 공식 Go 바인딩입니다. 핵심 타입(`PublicKey`, `Hash`,
+`Signature`)은 [`gagliardetto/solana-go`](https://github.com/gagliardetto/solana-go)에서
+그대로 가져오므로, 값이 `litesvm-go`와 나머지 Go Solana 생태계 사이를
+자연스럽게 오갈 수 있습니다.
+
+<Info>
+  **요구 사항:** Go 1.25.7 이상. `litesvm-go` v0.3.0 이후 버전은 cgo가 없는 순수 Go이므로
+  Rust 툴체인, vendored 아카이브, 빌드 태그가 필요 없으며,
+  일반적인 `GOOS` / `GOARCH`만으로 크로스 컴파일이 가능합니다.
+</Info>
+
+새로 생성한 `LiteSVM` 핸들은 에어드롭, 트랜잭션(legacy + v0),
+시뮬레이션, 계정 읽기/쓰기, sysvar, 컴퓨트 예산, 기능 게이트, 타임
+트래블, 커스텀 프로그램, 트랜잭션 기록을 제공합니다. 엔진은
+[mithril](https://github.com/Overclock-Validator/mithril)의 SVM이며, 테스트 프로세스 내부에서
+순수 Go로 실행됩니다.
+
+## 빠른 시작
+
+<Steps titleSize="h3">
+
+<Step title="모듈 설치">
+`go get`은 Go 모듈에 의존성을 가져오므로, 아직 `go.mod`가 없다면 먼저 초기화하세요:
+
+```bash
+go mod init mytest
+```
+
+그런 다음 모듈을 추가합니다:
+
+```bash
+go get github.com/LiteSVM/litesvm-go
+```
+
+keypair, 인스트럭션, 트랜잭션 빌드를 위해 `solana-go`도 함께 가져옵니다:
+
+```bash
+go get github.com/gagliardetto/solana-go
+```
+
+<Warning>
+  `go get github.com/LiteSVM/litesvm-go`는 최신 태그를 설치합니다. v0.3.0은
+  v0.1 / v0.2 cgo 바인딩과 API가 다른 순수 Go 재작성 버전입니다:
+  계정은 일반 `*solana.Account` 값이며(핸들과 `Close`가 없음),
+  sysvar는 `github.com/gagliardetto/solana-go/sysvar` 타입을 사용합니다. 이 페이지들은
+  v0.3.0 이상을 기준으로 설명합니다.
+</Warning>
+
+</Step>
+
+<Step title="SVM 생성">
+이 테스트를 모듈 내에 `setup_test.go`로 저장한 뒤
+`go test ./...`로 실행하세요(로그로 출력된 잔액을 보려면 `-v`를 추가하세요):
+
+```go
+package mytest
+
+import (
+    "testing"
+
+    litesvm "github.com/LiteSVM/litesvm-go"
+    solana "github.com/gagliardetto/solana-go"
+)
+
+func TestSetup(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    // Fund a payer
+    priv, err := solana.NewRandomPrivateKey()
+    if err != nil {
+        t.Fatal(err)
+    }
+    payer := priv.PublicKey()
+
+    if err := svm.Airdrop(payer, 5_000_000_000); err != nil {
+        t.Fatal(err)
+    }
+
+    // Check the balance
+    lamports, ok, err := svm.Balance(payer)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if !ok {
+        t.Fatal("payer account missing")
+    }
+    t.Logf("balance: %d lamports", lamports)
+}
+```
+
+<Info>
+  `litesvm.New()`는 `*LiteSVM`과 `error`를 반환합니다. `litesvm-go`의 모든 진입점은
+  동일한 `(value, error)` 형태를 따르며, 모든 에러는 `litesvm.ErrLiteSVM` 센티널을
+  래핑하므로 `errors.Is`로 감지할 수 있습니다.
+  `svm.Close()`는 아무 동작도 하지 않지만, `defer svm.Close()`가 계속 유효하도록 남겨 두었습니다.
+</Info>
+
+</Step>
+
+</Steps>
+
+## 핸들 이해하기
+
+`litesvm.New()`를 호출하면 반환된 `*LiteSVM`은 다음과 같은 기능 그룹을 제공합니다:
+
+| 그룹                | 메서드                                                                                                                            |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| 계정             | `Airdrop`, `Balance`, `GetAccount`, `SetAccount`, `MinimumBalanceForRentExemption`                                                 |
+| 트랜잭션         | `SendLegacyTransaction`, `SendVersionedTransaction`, `SimulateLegacyTransaction`, `SimulateVersionedTransaction`, `GetTransaction` |
+| 블록해시            | `LatestBlockhash`, `ExpireBlockhash`                                                                                               |
+| 프로그램             | `AddProgram`, `AddProgramFromFile`, `AddProgramWithLoader`                                                                         |
+| 시간 및 sysvar     | `WarpToSlot`, `Clock`, `SetClock`, `Rent`, `SetRent`, `EpochSchedule`, `SetEpochSchedule`, `EpochRewards`, ...                     |
+| 설정        | `SetSigverify`, `SetBlockhashCheck`, `SetTransactionHistory`, `SetLogBytesLimit`, `SetSysvars`, `SetBuiltins`, ...                 |
+| 컴퓨트 및 기능 | `ComputeBudget`, `SetComputeBudget`, `SetFeatureSet`                                                                               |
+
+새로 생성한 `LiteSVM`에는 핵심 Solana 프로그램(System Program, SPL
+Token 등)이 미리 로드되어 있어 간단한 전송은 별도 설정 없이 바로 동작합니다.
+
+## 트랜잭션 전송
+
+`solana-go`로 인스트럭션을 구성하고, 트랜잭션을 마샬링한 다음 바이트를
+전송하세요. `litesvm-go`는 `(*solana.Transaction).MarshalBinary`가 생성하는
+bincode 인코딩 바이트를 받습니다:
+
+```go
+package mytest
+
+import (
+    "testing"
+
+    litesvm "github.com/LiteSVM/litesvm-go"
+    solana "github.com/gagliardetto/solana-go"
+    "github.com/gagliardetto/solana-go/programs/system"
+)
+
+func TestTransfer(t *testing.T) {
+    svm, err := litesvm.New()
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer svm.Close()
+
+    priv, err := solana.NewRandomPrivateKey()
+    if err != nil {
+        t.Fatal(err)
+    }
+    payer := priv.PublicKey()
+    recipient := solana.NewWallet().PublicKey()
+
+    if err := svm.Airdrop(payer, 2_000_000_000); err != nil {
+        t.Fatal(err)
+    }
+
+    blockhash, err := svm.LatestBlockhash()
+    if err != nil {
+        t.Fatal(err)
+    }
+    ix := system.NewTransferInstruction(1_000_000_000, payer, recipient).Build()
+    tx, err := solana.NewTransaction(
+        []solana.Instruction{ix},
+        blockhash,
+        solana.TransactionPayer(payer),
+    )
+    if err != nil {
+        t.Fatal(err)
+    }
+    if _, err := tx.Sign(func(k solana.PublicKey) *solana.PrivateKey {
+        if k.Equals(payer) {
+            return &priv
+        }
+        return nil
+    }); err != nil {
+        t.Fatal(err)
+    }
+    txBytes, err := tx.MarshalBinary()
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    out, err := svm.SendLegacyTransaction(txBytes)
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    if !out.IsOk() {
+        t.Fatalf("tx failed: %s\nlogs: %v", out.Error(), out.Logs())
+    }
+
+    lamports, _, err := svm.Balance(recipient)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if lamports != 1_000_000_000 {
+        t.Fatalf("recipient balance = %d, want 1_000_000_000", lamports)
+    }
+}
+```
+
+<Info>
+  `SendLegacyTransaction`과 `SendVersionedTransaction`은 트랜잭션의 성공 여부와 관계없이
+  모두 `*TxOutcome`을 반환합니다. 성공 시에만 존재하는 필드를 읽기 전에
+  `IsOk()`를 호출하세요.
+</Info>
+
+## TxOutcome 사용하기
+
+모든 send / simulate 진입점은 `*TxOutcome`을 반환합니다. 동일한 핸들이
+성공과 실패에 대한 메타데이터를 모두 담고 있습니다:
+
+```go
+out, err := svm.SendLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+if !out.IsOk() {
+    t.Fatalf("error: %s", out.Error())
+}
+
+_ = out.Signature()    // solana.Signature
+_ = out.ComputeUnits() // uint64
+_ = out.Fee()          // uint64
+_ = out.Logs()         // []string
+_ = out.InnerInstructions()
+
+// Programs that call set_return_data expose it here.
+if pid, data, ok := out.ReturnData(); ok {
+    _ = pid
+    _ = data
+}
+```
+
+`SimulateLegacyTransaction` / `SimulateVersionedTransaction`의 경우, 동일한
+`*TxOutcome`이 추가로 `PostAccounts()`를 제공합니다 - 실행 후 예상되는
+계정 상태입니다:
+
+```go
+sim, err := svm.SimulateLegacyTransaction(txBytes)
+if err != nil {
+    t.Fatal(err)
+}
+
+posts, err := sim.PostAccounts()
+if err != nil {
+    t.Fatal(err)
+}
+for _, p := range posts {
+    _ = p.Address
+    _ = p.Account.Lamports
+}
+```
+
+## 설정
+
+`litesvm-go`는 Rust 크레이트와 동일한 빌더 스위치를 `Set*` 메서드로
+제공합니다:
+
+```go
+// Each setter returns an error. In tests where the values are known good,
+// the calls are infallible and assigning to _ keeps the example readable;
+// in production code, check the error or wrap with require.NoError(t, ...).
+_ = svm.SetSigverify(false)        // accept unsigned / badly-signed txs
+_ = svm.SetBlockhashCheck(false)   // skip recent-blockhash enforcement
+_ = svm.SetTransactionHistory(0)   // 0 disables dedup; any N caps history
+_ = svm.SetLogBytesLimit(-1)       // negative = unlimited
+_ = svm.SetLamports(1 << 40)       // reset the airdrop pool balance
+_ = svm.SetSysvars()               // reset sysvars to defaults
+_ = svm.SetBuiltins()              // reload built-in programs
+_ = svm.SetDefaultPrograms()       // reload SPL Token, Memo, etc.
+_ = svm.SetPrecompiles()           // enable ed25519 / secp256k1 precompiles
+_ = svm.WithNativeMints()          // seed wrapped-SOL mint
+```
+
+## 참고 사항
+
+**스레드 안전성.** `*LiteSVM` 핸들은 여러 고루틴에서 동시에 사용하기에 안전하지 않습니다
+(대부분의 메서드가 내부 상태를 변경합니다). 핸들은 하나의 고루틴에서만 사용하거나
+`sync.Mutex`로 보호하세요. 별도의 인스턴스끼리는 완전히 격리되어 있습니다.
+
+**에러 문자열.** `TxOutcome.Error()`는 실패에 대한 Agave 와이어 포맷 JSON을
+반환합니다. 예를 들어 `"BlockhashNotFound"`,
+`{"InstructionError":[0,{"Custom":1}]}`, 또는 잔액이 부족한 SOL 전송의 경우
+`{"InstructionError":[0,"SystemProgErrResultWithNegativeLamports"]}`와 같습니다.
+
+## 다음 단계
+
+여기까지 계정 생성, 인스트럭션 전송, 상태 읽기 등 핵심 핸들을 다루었습니다.
+메서드별 전체 레퍼런스는 [API 문서](/developers/docs/tools/litesvm/go/api-reference)를 참고하세요.
+실행 가능한 예제(SOL 전송, 계정 설정, 프로그램 테스트, 시간 기반 로직)는
+[예제](/developers/docs/tools/litesvm/go/examples)를 참고하세요.

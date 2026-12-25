@@ -1,0 +1,121 @@
+---
+title: Κανόνες τροποποίησης
+sidebarTitle: "Κανόνες τροποποίησης"
+description:
+  Κανόνες που επιβάλλονται από το runtime για την τροποποίηση των lamports, των δεδομένων, του ιδιοκτήτη, της σημαίας εκτελέσιμου και της σημασιολογίας δανεισμού (borrow) ενός λογαριασμού Solana.
+type: reference
+prerequisites:
+  - /developers/docs/core/accounts
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/accounts/account-runtime
+  - /developers/docs/core/programs/program-execution
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+<Info>
+  **Σύνοψη**
+
+  Έλεγχοι του runtime μετά από κάθε εντολή: μόνο ο ιδιοκτήτης μπορεί να χρεώσει lamports ή να τροποποιήσει δεδομένα, τα δεδομένα μπορούν να αυξηθούν έως 10 KiB ανά εντολή, η αλλαγή ιδιοκτήτη απαιτεί μηδενισμένα δεδομένα (zero-initialized) και η σημαία εκτελέσιμου είναι μη αναστρέψιμη.
+</Info>
+
+Το runtime της Solana επιβάλλει αυτούς τους κανόνες μετά την εκτέλεση κάθε εντολής μέσω των μεθόδων του
+[`BorrowedInstructionAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L722-L727).
+Κάθε κανόνας ελέγχεται τη στιγμή της τροποποίησης και η συναλλαγή αναιρείται (rollback) αν αποτύχει οποιοσδήποτε έλεγχος.
+
+## Κανόνες για τα lamports
+
+| Κανόνας                                                  | Επιβολή                                                                                                                                                                                                                          | Σφάλμα                         |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
+| Μόνο ο ιδιοκτήτης μπορεί να χρεώσει lamports                     | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L785): ελέγχει το `is_owned_by_current_program()` όταν `lamports < current`                                                         | `ExternalAccountLamportSpend` |
+| Τα lamports λογαριασμών μόνο για ανάγνωση δεν μπορούν να αλλάξουν       | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L788-L789): ελέγχει το `is_writable()`                                                                                                   | `ReadonlyLamportChange`       |
+| Οποιοδήποτε πρόγραμμα μπορεί να πιστώσει lamports σε εγγράψιμο λογαριασμό | [`set_lamports()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L782-L789): ο έλεγχος ιδιοκτησίας ισχύει μόνο όταν το νέο υπόλοιπο είναι μικρότερο από το τρέχον· ο έλεγχος εγγραψιμότητας ισχύει πάντα | `ReadonlyLamportChange`       |
+| Τα lamports πρέπει να ισοσκελίζονται σε μια εντολή           | [`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398): επαληθεύει ότι `get_lamports_delta() == 0`                                                                          | `UnbalancedInstruction`       |
+
+## Κανόνες για τα δεδομένα
+
+| Κανόνας                                         | Επιβολή                                                                                                                                                                                                                          | Σφάλμα                                |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------ |
+| Μόνο ο ιδιοκτήτης μπορεί να τροποποιήσει τα δεδομένα               | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1013-L1023): ελέγχει το `is_owned_by_current_program()`                                                                          | `ExternalAccountDataModified`        |
+| Τα δεδομένα λογαριασμών μόνο για ανάγνωση δεν μπορούν να τροποποιηθούν | [`can_data_be_changed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1015-L1016): ελέγχει το `is_writable()`                                                                                          | `ReadonlyDataModified`               |
+| Μόνο ο ιδιοκτήτης μπορεί να αλλάξει το μέγεθος των δεδομένων               | [`can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L1027-L1037): ελέγχει το `is_owned_by_current_program()` όταν `new_len != old_len`                                                | `AccountDataSizeChanged`             |
+| Μέγιστο μέγεθος δεδομένων: 10 MiB                        | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L315-L332): ελέγχει ότι `new_len <= MAX_ACCOUNT_DATA_LEN`                                    | `InvalidRealloc`                     |
+| Μέγιστη αύξηση ανά εντολή: 10 KiB           | Αποσειριοποίηση στη συνάρτηση [`deserialize_parameters_aligned()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/serialization.rs#L626-L629): ελέγχει ότι `post_len - pre_len <= MAX_PERMITTED_DATA_INCREASE`                    | `InvalidRealloc`                     |
+| Μέγιστη αύξηση ανά συναλλαγή: 20 MiB           | [`TransactionAccounts::can_data_be_resized()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L324-L330): ελέγχει ότι το σωρευτικό `resize_delta <= MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION` | `MaxAccountsDataAllocationsExceeded` |
+
+## Κανόνες για τον ιδιοκτήτη
+
+| Κανόνας                                          | Επιβολή                                                                                                                                     | Σφάλμα               |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| Μόνο ο τρέχων ιδιοκτήτης μπορεί να ορίσει νέο ιδιοκτήτη | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L753-L755): ελέγχει το `is_owned_by_current_program()` | `ModifiedProgramId` |
+| Ο λογαριασμός πρέπει να είναι εγγράψιμος                      | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L757-L759): ελέγχει το `is_writable()`                 | `ModifiedProgramId` |
+| Τα δεδομένα πρέπει να είναι μηδενισμένα (zero-initialized)                 | [`set_owner()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L761-L763): ελέγχει το `is_zeroed(data)`               | `ModifiedProgramId` |
+
+<Security title="These rules limit writes, not reads">
+  Οποιοδήποτε πρόγραμμα μπορεί να διαβάσει οποιονδήποτε λογαριασμό του περνιέται. Ένα πρόγραμμα που αποσειριοποιεί
+  έναν λογαριασμό χωρίς να ελέγξει τον ιδιοκτήτη του διαβάζει δεδομένα που ένας επιτιθέμενος μπορεί να δημιουργήσει
+  με το δικό του πρόγραμμα, σε οποιαδήποτε διεύθυνση επιλέξει. Ελέγξτε τον ιδιοκτήτη πριν
+  εμπιστευτείτε τα δεδομένα:
+
+  ```rust title="Native Rust"
+  if config_account.owner != program_id {
+      return Err(ProgramError::IncorrectProgramId);
+  }
+  ```
+
+  Στο Anchor, το `Account<'info, T>` ελέγχει τόσο τον ιδιοκτήτη όσο και τον
+  discriminator του λογαριασμού. Τα `UncheckedAccount` και `AccountInfo` δεν ελέγχουν κανένα από τα δύο.
+</Security>
+
+## Κανόνες για τη σημαία εκτελέσιμου
+
+| Κανόνας                            | Επιβολή                                                                                                                                               | Σφάλμα                            |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| Ο λογαριασμός πρέπει να είναι απαλλαγμένος από rent (rent-exempt)     | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L961-L967): ελέγχει το `rent.is_exempt(lamports, data_len)` | `ExecutableAccountNotRentExempt` |
+| Μόνο ο ιδιοκτήτης μπορεί να ορίσει τη σημαία | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L969-L971): ελέγχει το `is_owned_by_current_program()`      | `ExecutableModified`             |
+| Ο λογαριασμός πρέπει να είναι εγγράψιμος        | [`set_executable()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L973-L975): ελέγχει το `is_writable()`                      | `ExecutableModified`             |
+
+## Μεταβάσεις κατάστασης rent
+
+Οι λογαριασμοί βρίσκονται σε μία από τρεις τιμές
+[`RentState`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L19-L30):
+`Uninitialized` (0 lamports), `RentPaying` (πάνω από 0 αλλά κάτω από
+το ελάχιστο όριο απαλλαγής από rent) και `RentExempt` (ίσο ή πάνω από το ελάχιστο όριο).
+Οι μη επιτρεπόμενες μεταβάσεις παράγουν `TransactionError::InsufficientFundsForRent`.
+
+Το runtime επιβάλλει αυτούς τους κανόνες μέσω της
+[`transition_allowed()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/rent_calculator.rs#L107-L126):
+
+- Οποιοσδήποτε λογαριασμός μπορεί να μεταβεί σε `Uninitialized` (κλείσιμο) ή `RentExempt`.
+- Κανένας λογαριασμός δεν μπορεί να περάσει σε `RentPaying` από `Uninitialized` ή
+  `RentExempt`. Όλοι οι νέοι λογαριασμοί πρέπει να είναι απαλλαγμένοι από rent.
+
+<Security title="Close accounts completely">
+  Το runtime αφαιρεί έναν λογαριασμό με μηδενικά lamports μόνο μετά το τέλος της συναλλαγής.
+  Μέχρι τότε, μια μεταγενέστερη εντολή της ίδιας συναλλαγής μπορεί να στείλει
+  lamports πίσω και να επαναχρησιμοποιήσει τον λογαριασμό με τα παλιά του δεδομένα. Όταν κλείνετε έναν
+  λογαριασμό:
+
+  1. Μεταφέρετε όλα τα lamports στον προορισμό.
+  2. Συρρικνώστε τα δεδομένα σε μηδενικό μήκος ή μηδενίστε τα.
+  3. Αναθέστε ξανά τον λογαριασμό στο System Program.
+
+  Ο περιορισμός `close = destination` του Anchor κάνει και τα τρία. Τα προγράμματα που
+  κλείνουν λογαριασμούς χειροκίνητα θα πρέπει επίσης να απορρίπτουν λογαριασμούς που είναι ήδη σημειωμένοι
+  ως κλειστοί.
+</Security>
+
+## Κανόνες δανεισμού λογαριασμών
+
+Κατά την εκτέλεση μιας εντολής, το runtime επιβάλλει σημασιολογία δανεισμού μοναδικού εγγραφέα
+στους λογαριασμούς. Ένα πρόγραμμα μπορεί να αποκτήσει είτε μία μεταβλητή αναφορά είτε
+πολλαπλές αμετάβλητες αναφορές σε έναν λογαριασμό, αλλά όχι και τα δύο ταυτόχρονα. Αν ένα
+πρόγραμμα επιχειρήσει να δανειστεί έναν λογαριασμό που είναι ήδη δανεισμένος ως μεταβλητός (ή να
+δανειστεί ως μεταβλητό έναν λογαριασμό που είναι ήδη δανεισμένος ως αμετάβλητος), η εντολή
+αποτυγχάνει με `AccountBorrowFailed` μέσω των
+[`try_borrow()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L498-L508)
+και
+[`try_borrow_mut()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/transaction_accounts.rs#L512-L520).
+Αν μια εντολή ολοκληρωθεί ενώ υπάρχει ακόμη εκκρεμής δανεισμός, το runtime
+επιστρέφει `AccountBorrowOutstanding` στη
+[`TransactionContext::pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L374-L385).

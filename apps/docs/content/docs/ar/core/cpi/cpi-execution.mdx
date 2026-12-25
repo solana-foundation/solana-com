@@ -1,0 +1,199 @@
+---
+title: تنفيذ CPI والصلاحيات
+sidebarTitle: "تنفيذ CPI والصلاحيات"
+description:
+  مسار تنفيذ CPI المكوَّن من 11 خطوة عبر بيئة تشغيل سولانا، وقواعد توسيع الصلاحيات، وقيود إعادة الدخول، وفحوصات البرامج المصرّح بها.
+type: reference
+prerequisites:
+  - /developers/docs/core/cpi
+  - /developers/docs/core/programs/program-execution
+related:
+  - /developers/docs/core/cpi/cpi-cost-model
+  - /developers/docs/core/accounts/modification-rules
+  - /developers/docs/core/transactions/transaction-pipeline
+  - /developers/docs/core/constants-reference
+---
+
+{/* TOC: CPI execution flow, Privilege rules */}
+
+<Info>
+  **الملخص**
+
+  تمر عمليات CPI عبر 11 خطوة في بيئة التشغيل، تشمل التحقق من الصلاحيات، وترجمة الحسابات، ومزامنة البيانات. الحد الأقصى لعمق الاستدعاء: 5 (و9 مع
+  [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth)). تمنع قواعد الصلاحيات البرنامجَ المستدعى من رفع صلاحياته بما يتجاوز ما منحه له المستدعي.
+</Info>
+
+## قواعد الصلاحيات
+
+تمدّ عمليات CPI صلاحيات حساب المستدعي إلى المستدعى مع تطبيق صارم للقواعد. تتحقق بيئة التشغيل من هذه القواعد في
+[`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L293-L432):
+
+| السيناريو                                                                                               | هل هو مسموح؟ | نقطة التطبيق                                                                                                           | الخطأ                  |
+| ------------------------------------------------------------------------------------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| يمرر المستدعي الحساب كقابل للكتابة، ويحدده المستدعى كقابل للكتابة                                               | نعم      | --                                                                                                                          | --                     |
+| يمرر المستدعي الحساب للقراءة فقط، ويحدده المستدعى كقابل للكتابة                                              | لا       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L388-L390) | `PrivilegeEscalation`  |
+| يمرر المستدعي الحساب كقابل للكتابة، ويحدده المستدعى للقراءة فقط                                              | نعم      | --                                                                                                                          | --                     |
+| يمرر المستدعي الحساب كموقِّع، ويحدده المستدعى كموقِّع                                                   | نعم      | --                                                                                                                          | --                     |
+| يمرر المستدعي الحساب كغير موقِّع، ويحدده المستدعى كموقِّع، والحساب هو PDA مشتق من seeds الخاصة بالمستدعي | نعم      | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L395-L399) | --                     |
+| يمرر المستدعي الحساب كغير موقِّع، ويحدده المستدعى كموقِّع، والحساب ليس PDA تابعًا للمستدعي             | لا       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L395-L399) | `PrivilegeEscalation`  |
+| يمرر المستدعي الحساب كموقِّع، ويحدده المستدعى كغير موقِّع                                               | نعم      | --                                                                                                                          | --                     |
+| البرنامج A يستدعي نفسه مباشرة (A -> A)                                                               | نعم      | [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259)                   | --                     |
+| البرنامج A يستدعي B الذي يستدعي A (إعادة دخول غير مباشرة)                                                  | لا       | [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259)                   | `ReentrancyNotAllowed` |
+| CPI إلى native loader أو bpf_loader أو bpf_loader_deprecated أو برنامج precompile                                 | لا       | [`check_authorized_program`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L193-L222)            | `ProgramNotSupported`  |
+| الحساب غير موجود في المعاملة                                                                       | لا       | [`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L310-L321) | `MissingAccount`       |
+
+يمكن تلخيص قواعد الصلاحيات كما يلي:
+
+1. **لا يمكن رفع صلاحية الكتابة.** إذا حدد المستدعي الحساب للقراءة فقط، فلا يمكن للمستدعى تحديده كقابل للكتابة.
+2. **تتطلب صلاحية التوقيع تفويضًا.** لا يمكن أن يكون الحساب موقِّعًا لدى المستدعى إلا إذا (أ) كان موقِّعًا بالفعل لدى المستدعي، أو (ب) كان PDA مشتقًا من seeds البرنامج المستدعي عبر `invoke_signed`.
+3. **تخفيض الصلاحيات مسموح دائمًا.** يمكن للمستدعى استخدام صلاحيات أقل مما منحه المستدعي.
+
+<Security title="These rules stop escalation, not misuse">
+  تمنع بيئة التشغيل المستدعى من الحصول على صلاحيات لم تكن لدى المستدعي. أما ضمن هذه الصلاحيات، فيمكن للمستدعى فعل أي شيء. فالبرنامج الذي يمرر موقِّع المستخدم، أو يوقّع باستخدام PDA، إلى برنامج لم يتم التحقق منه، يمنح ذلك البرنامج السلطة الكاملة لتلك التوقيعات. تحقق أولًا من معرّف برنامج المستدعى (راجع [CPI](/developers/docs/core/cpi)).
+</Security>
+
+## مسار تنفيذ CPI
+
+تمر عملية CPI عبر عدة طبقات في بيئة التشغيل. يوثّق هذا القسم المسار الكامل بدءًا من استدعاء SDK الخاص بالبرنامج، مرورًا بحدود syscall إلى بيئة التشغيل، ثم العودة. وتشير كل خطوة إلى ملف المصدر الذي ينفذها.
+
+<Note>
+  يُسمّى أقصى ارتفاع لاستدعاء تعليمات البرنامج
+  [`max_instruction_stack_depth`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L66)
+  ويُضبط على الثابت
+  [`MAX_INSTRUCTION_STACK_DEPTH`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L8)
+  بقيمة 5. وعند تفعيل [`MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L10) يزداد إلى 9.
+
+ارتفاع المكدس 1 هو تعليمات المعاملة الأولية. وكل CPI تزيد الارتفاع بمقدار 1. فالحد الأقصى 5 يعني أن البرنامج يستطيع إجراء عمليات CPI حتى عمق 4 مستويات (8 مستويات مع [SIMD-0268](https://solana.com/upgrades/cpi-nesting-depth)).
+
+</Note>
+
+### الخطوة 1: يستدعي البرنامج `invoke` أو `invoke_signed`
+
+يستدعي البرنامج
+[`invoke`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/program/src/program.rs#L26)
+أو
+[`invoke_signed`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/program/src/program.rs#L51).
+تُعد `invoke` غلافًا خفيفًا يستدعي `invoke_signed` مع مصفوفة فارغة من signer seeds. تقوم دالة SDK بتسلسل `Instruction` وشريحة `AccountInfo` وsigner seeds في ذاكرة الآلة الافتراضية، ثم تُطلق syscall.
+
+### الخطوة 2: الدخول إلى syscall
+
+توجّه الآلة الافتراضية SBF الاستدعاء إلى معالج syscall المسمى
+[`sol_invoke_signed_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/syscalls/src/cpi.rs#L11-L33)
+الذي يستدعي بدوره نقطة الدخول المشتركة:
+[`cpi_common`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L802-L925).
+
+### الخطوة 3: استهلاك تكلفة الاستدعاء
+
+أول إجراء داخل `cpi_common` هو
+[خصم تكلفة الاستدعاء الثابتة](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L815-L818)
+من عدّاد الحوسبة المشترك:
+[`invoke_units`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/execution_budget.rs#L108)
+= 946 CU (1,000 CU قبل SIMD-0339).
+
+### الخطوة 4: ترجمة التعليمات من ذاكرة الآلة الافتراضية
+
+يترجم معالج syscall التعليمات من فضاء عناوين الآلة الافتراضية للبرنامج إلى أنواع Rust على جانب المضيف عبر
+[`translate_instruction_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L529-L590)،
+والتي تقرأ بنية `StableInstruction`، وتتحقق من طول البيانات مقابل
+[`MAX_INSTRUCTION_DATA_LEN`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L33)
+(10,240 بايت)، ثم تخصم
+[تكلفة تسلسل البيانات](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L551-L569).
+
+### الخطوة 5: ترجمة signer seeds واشتقاق PDA
+
+يستدعي المعالج
+[`translate_signers_rust`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L619-L661).
+ولكل مجموعة من signer seeds، تقوم بيئة التشغيل بما يلي:
+
+1. تتحقق من عدد مجموعات signer seeds مقابل
+   [`MAX_SIGNERS`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L62)
+   (16).
+2. تتحقق من طول كل مجموعة seeds مقابل
+   [`MAX_SEEDS`](https://github.com/anza-xyz/solana-sdk/blob/clock%40v2.2.3/pubkey/src/lib.rs#L47)
+   (16 seed لكل مجموعة).
+3. تستدعي
+   [`Pubkey::create_program_address`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L653-L654)
+   مع seeds ومعرّف برنامج **المستدعي**. وإذا لم تُنتج seeds عنوان PDA صالحًا، تفشل CPI بالخطأ
+   [`BadSeeds`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L35-L36).
+4. تجمع قيم pubkey الناتجة لعناوين PDA في متجه `signers`.
+
+تُعامل عناوين PDA المشتقة هذه كموقّعين صالحين لتعليمات المستدعى.
+
+### الخطوة 6: التحقق من البرنامج المصرّح به
+
+قبل المتابعة، تستدعي بيئة التشغيل
+[`check_authorized_program`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L193-L222)
+للتحقق من أن البرنامج الهدف مسموح به في CPI. البرامج التالية محظورة:
+
+- native loader
+- `bpf_loader` و`bpf_loader_deprecated`
+- `bpf_loader_upgradeable` (باستثناء تعليمات إدارة محددة: `upgrade` و
+  `set_authority` و`set_authority_checked` (مرتبطة بميزة مفعّلة) و
+  `extend_program_checked` (مرتبطة بميزة مفعّلة) و`close`)
+- برامج precompile (ed25519 وsecp256k1 وغيرها)
+
+تؤدي المخالفة إلى إرجاع
+[`ProgramNotSupported`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L55).
+
+### الخطوة 7: التحقق من الصلاحيات (`prepare_next_instruction`)
+
+تستدعي بيئة التشغيل
+[`prepare_next_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L293-L432)
+التي تبني قائمة `InstructionAccount` الخاصة بالمستدعى وتطبّق قواعد الصلاحيات. راجع [قواعد الصلاحيات](#privilege-rules) أدناه للاطلاع على جدول القرارات الكامل.
+
+### الخطوة 8: ترجمة account infos
+
+يستدعي المعالج `translate_accounts` التي:
+
+1. [تتحقق من عدد account infos](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L164-L190)
+   مقابل `MAX_CPI_ACCOUNT_INFOS` (255؛ و128 قبل SIMD-0339).
+2. [تخصم تكلفة ترجمة account info](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L969-L981)
+   (أُضيفت بواسطة SIMD-0339): `(num_account_infos * 80) / 250` CU.
+3. لكل حساب غير قابل للتنفيذ وغير مكرر، تبني
+   [`CallerAccount`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L228-L246)
+   عبر ترجمة المؤشرات من ذاكرة الآلة الافتراضية إلى ذاكرة المضيف. ويشمل ذلك
+   [خصم تكلفة تسلسل البيانات لكل حساب](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L370-L374):
+   `account_data_len / cpi_bytes_per_unit` CU.
+
+### الخطوة 9: مزامنة الحسابات قبل CPI (من المستدعي إلى المستدعى)
+
+قبل تنفيذ المستدعى، تزامن بيئة التشغيل تعديلات حسابات المستدعي ليتمكن المستدعى من رؤيتها. يُستدعى الدالة
+[`update_callee_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1145-L1215)
+لكل حساب تمت ترجمته، فتنسخ lamports والبيانات والمالك. راجع
+[مزامنة بيانات الحساب](/developers/docs/core/cpi/cpi-cost-model#account-data-synchronization)
+للاطلاع على تفاصيل مطابقة الحقول.
+
+### الخطوة 10: دفع سياق التعليمات، وتنفيذ المستدعى، ثم إزالته
+
+تستدعي بيئة التشغيل
+[`process_instruction`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L477-L488)،
+التي:
+
+1. تستدعي
+   [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L233-L265)
+   لإضافة إطار جديد إلى مكدس التعليمات. وتفرض `push()`
+   [قاعدة إعادة الدخول](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L243-L259):
+   لا يجوز للبرنامج استدعاء نفسه إلا إذا كان هو المستدعي المباشر (أي يمكن للبرنامج A
+   استدعاء A، لكن لا يمكن لـ A استدعاء B الذي يستدعي A). وتؤدي المخالفة إلى إرجاع
+   `ReentrancyNotAllowed`.
+2. تستدعي
+   [`process_executable_chain`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507-L602)
+   التي تحدد نقطة دخول المستدعى وتستدعيها. ويعمل المستدعى
+   بنفس عدّاد الحوسبة المشترك. وكل استهلاك لـ CU من قبل المستدعى
+   يقلل الميزانية المتبقية للمستدعي.
+3. تستدعي
+   [`pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L366-L398)
+   لإزالة إطار المستدعى والتحقق من عدم تغير أرصدة lamport
+   (وإلا يُرجع `UnbalancedInstruction`).
+
+### الخطوة 11: مزامنة الحسابات بعد CPI (من المستدعى إلى المستدعي)
+
+بعد عودة `process_instruction` (والتي تتضمن pop)، تزامن بيئة التشغيل التغييرات مرة أخرى إلى المستدعي عبر
+[`update_caller_account`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1266-L1352)
+لكل حساب قابل للكتابة. بالإضافة إلى ذلك، تقوم
+[`update_caller_account_region`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/cpi.rs#L1217-L1252)
+بتحديث تعيينات مناطق ذاكرة الآلة الافتراضية للحسابات التي تغيرت مناطق بياناتها. راجع
+[مزامنة بيانات الحساب](/developers/docs/core/cpi/cpi-cost-model#account-data-synchronization)
+للاطلاع على تفاصيل مطابقة الحقول.
+
+يعيد syscall الخاص بـ CPI القيمة `0` (نجاح) إلى البرنامج المستدعي.

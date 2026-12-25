@@ -1,0 +1,183 @@
+---
+title: Ohjelmien suoritus
+sidebarTitle: "Ohjelmien suoritus"
+description:
+  Miten Solana kääntää ja suorittaa ohjelmia, mukaan lukien sBPF-virtuaalikone, laskentayksikkömalli, ohjelmien välimuisti ja syscall-kutsut.
+type: conceptual
+prerequisites:
+  - /developers/docs/core/programs
+  - /developers/docs/core/accounts/account-structure
+related:
+  - /developers/docs/core/programs/syscall-reference
+  - /developers/docs/core/fees/compute-budget
+  - /developers/docs/core/programs/program-deployment
+  - /developers/docs/core/cpi/cpi-execution
+---
+
+{/* TOC: Compilation, Write programs, Program execution model, Program cache, Syscalls */}
+
+<Info>
+  **Yhteenveto**
+
+  Ohjelmat käännetään LLVM:n avulla sBPF:ksi ja ajetaan eristetyssä virtuaalikoneessa, jossa on 1,4 M CU:n budjetti transaktiota kohden. Runtime tallentaa välimuistiin enintään 512 käännettyä ohjelmaa, tarjoaa syscall-kutsuja lokitukseen, CPI:hin, kryptografiaan ja muistiin sekä viivästää uusia käyttöönottoja yhdellä slotilla.
+</Info>
+
+## Kääntäminen
+
+Solana käyttää [LLVM](https://llvm.org/):ää ohjelmien kääntämiseen
+[ELF](https://en.wikipedia.org/wiki/Executable_and_Linkable_Format)-binääreiksi,
+jotka sisältävät Solana Bytecode Format -muotoista koodia (sBPF). ELF-binääri tallennetaan ketjuun
+suoritettavalle tilille.
+
+<Note>
+  sBPF on Solanan oma muunnelma [eBPF](https://en.wikipedia.org/wiki/EBPF)-tavukoodista,
+  joka on räätälöity Solanan runtimea varten. Se ei ole tavallista eBPF:ää, vaan siihen on tehty
+  Solana-kohtaisia muutoksia.
+</Note>
+
+## Ohjelmien kirjoittaminen
+
+Solana-ohjelmat kirjoitetaan pääasiassa
+[Rustilla](https://rust-book.cs.brown.edu/title-page.html) käyttäen jotakin kolmesta
+tavasta:
+
+<Columns cols={2}>
+  <Card title="Anchor" href="https://www.anchor-lang.com/docs">
+    Kehys, joka vähentää toistuvaa vakiokoodia Rust-makrojen avulla. Suositellaan
+    useimmille kehittäjille.
+  </Card>
+  <Card title="Pinocchio" href="/developers/docs/clients/official/rust#program-crates">
+    Kevyt, zero-copy-periaatteella toimiva Rust-kirjasto, joka on optimoitu laskentakulutuksen ja
+    binäärikoon suhteen. Sisältää ohjelmakohtaisia crate-paketteja yleisimpiin CPI-kutsuihin.
+  </Card>
+  <Card title="Natiivi Rust" href="/developers/docs/programs/rust">
+    Suora Rust ilman kehyksiä. Tarjoaa täyden hallinnan, mutta vaatii enemmän manuaalista
+    toteutusta.
+  </Card>
+</Columns>
+
+Katso [Cross-Program Invocations](/developers/docs/core/cpi) CPI-käsitteistä ja esimerkeistä,
+jotka pätevät kaikissa näissä lähestymistavoissa.
+
+## Ohjelmien suoritusmalli
+
+Kun transaktio käsitellään, runtime suorittaa jokaisen instruktion
+järjestyksessä funktion
+[`process_message()`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L15)
+kautta. Jokaisen instruktion kohdalla runtime:
+
+1. **Valmistelee instruktiokontekstin.** Kutsuu funktiota
+   [`prepare_next_top_level_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L436)
+   kartoittaakseen instruktion tili-indeksit, asettaakseen allekirjoittaja- ja kirjoitettavuuslipukkeet ja
+   määrittääkseen
+   [`TransactionContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L467)-kontekstin.
+
+2. **Tarkistaa precompile-ohjelmat.** Jos ohjelma on
+   [precompile](/developers/docs/core/programs/precompiles), runtime kutsuu funktiota
+   [`process_precompile()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L491),
+   joka silti lisää ja poistaa pinokehyksen (funktioilla `push()` ja `pop()`),
+   mutta ohittaa sBPF-virtuaalikoneen ja ohjelmavälimuistin haun ja suorittaa natiivikoodin
+   suoraan.
+
+3. **Lisää pinokehyksen.** (Vaiheet 3–6 tapahtuvat funktioiden
+   [`InvokeContext::process_instruction()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L481)
+   ja
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507)
+   sisällä, jotka kutsutaan funktiosta `process_message()`.) Kutsuu funktiota
+   [`push()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L233)
+   oliolla
+   [`InvokeContext`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L184),
+   joka kasvattaa instruktiopinon korkeutta ja valvoo uudelleenkutsusääntöä:
+   ohjelma voi kutsua itseään uudelleen vain, jos **välitön** kutsuja (instruktiopinon
+   nykyisessä huipulla oleva ohjelma) on sama ohjelma.
+   Syvä itsekutsurekursio (A -> A -> A) on sallittu pinosyvyysrajojen puitteissa.
+   Muut uudelleenkutsukuviot (esim. A kutsuu B:tä, joka kutsuu A:ta) palauttavat
+   `InstructionError::ReentrancyNotAllowed`.
+
+4. **Selvittää ohjelman.** Runtime kutsuu funktiota
+   [`process_executable_chain()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L507),
+   joka määrittää lataajan. Jos program accountin omistaja on
+   [native loader](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L517),
+   ohjelma on sisäänrakennettu ja sen entrypoint-funktio haetaan suoraan
+   oliosta
+   [`ProgramCacheForTxBatch`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L706).
+   Jos omistaja on jokin BPF-lataajista (`bpf_loader_deprecated`,
+   `bpf_loader`, `bpf_loader_upgradeable` tai `loader_v4`), kutsutaan sen sijaan
+   lataajan oma sisäänrakennettu entrypoint.
+
+5. **Suorittaa BPF-ohjelman.** BPF-ohjelmien kohdalla
+   [lataajan entrypoint](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L385)
+   hakee käännetyn suoritettavan tiedoston ohjelmavälimuistista. Tämän jälkeen funktio
+   [`execute()`](https://github.com/anza-xyz/agave/blob/v3.1.8/programs/bpf_loader/src/lib.rs#L1449):
+   - Serialisoi tilien tiedot litteään parametripuskuriin
+   - Luo sBPF-virtuaalikoneen pinon, keon ja muistialueiden kanssa
+   - Suorittaa käännetyn koodin ja kuluttaa laskentayksiköitä suorituksen aikana. Palauttaa
+     `ComputationalBudgetExceeded`, jos budjetti ylittyy.
+   - Deserialisoi tilien tiedot puskurista takaisin tilin tilaksi
+
+6. **Poistaa pinokehyksen.** Kutsuu funktiota
+   [`pop()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/invoke_context.rs#L268),
+   joka varmistaa, ettei instruktio rikkonut runtimen kirjanpitosääntöjä
+   (lamport-saldot täsmäävät, vain luettavia tilejä ei muokattu,
+   tilien datakoot ovat rajoissa).
+
+7. **Kerryttää laskentayksiköt.** Instruktion kuluttamat laskentayksiköt
+   lisätään transaktion kokonaismäärään funktiolla
+   [`saturating_add`](https://github.com/anza-xyz/agave/blob/v3.1.8/svm/src/message_processor.rs#L53).
+
+## Ohjelmavälimuisti
+
+Runtime ylläpitää globaalia
+[`ProgramCache`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L677)-välimuistia,
+joka tallentaa vahvistettuja ja käännettyjä ohjelmia. Se tuntee fork-graafin ja hoitaa
+käyttöönoton näkyvyyssäännöt, poistot ja uudelleenkääntämisen epoch-rajalla.
+
+### Välimuistimerkintöjen tyypit
+
+Jokaisella välimuistissa olevalla ohjelmalla on
+[`ProgramCacheEntryType`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L132),
+joka määrittää sen toiminnan runtimessa:
+
+| Tyyppi                                                                                                              | Kuvaus                                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`Loaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L147)             | Vahvistettu ja käännetty ohjelma, valmis suoritettavaksi.                                                                                                                                                                                                                                              |
+| [`Builtin`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L149)            | validator-binääriin käännetty natiiviohjelma (System, Vote, Compute Budget jne.). Ei tallenneta ketjuun.                                                                                                                                                                                      |
+| [`Unloaded`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L145)           | Aiemmin vahvistettu ohjelma, jonka käännetty suoritettava tiedosto poistettiin muistista tilan vapauttamiseksi. Seuraa edelleen käyttötilastoja. Voidaan ladata uudelleen ilman uutta vahvistusta.                                                                                                                             |
+| [`FailedVerification`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L134) | Tombstone-merkintä ohjelmille, jotka eivät läpäisseet sBPF-verifioijaa nykyisellä ominaisuusjoukolla. Voi muuttua tilaan `Loaded`, jos ominaisuuksien aktivoinnit muuttavat vahvistussääntöjä.                                                                                                                              |
+| [`Closed`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L139)             | Tombstone-merkintä ohjelmille, jotka on suljettu nimenomaisesti tai joita ei koskaan otettu käyttöön. Käytetään myös tileille (kuten buffer-tileille), jotka kuuluvat lataajalle mutta eivät sisällä suoritettavaa koodia.                                                                                                               |
+| [`DelayVisibility`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L141)    | Synteettinen tombstone-merkintä, jonka [`ProgramCacheForTxBatch::find()`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L755) palauttaa, kun `Loaded`-merkintä on olemassa mutta ei ole vielä voimassa (sen `effective_slot` on tulevaisuudessa). Sitä ei koskaan tallenneta suoraan välimuistiin. |
+
+### Näkyvyysviive
+
+Uusia tai päivitettyjä ohjelmia ei oteta käyttöön välittömästi.
+Vakio [`DELAY_VISIBILITY_SLOT_OFFSET`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L32)
+on `1`, eli slotissa N käyttöön otettu ohjelma tulee voimaan slotissa
+N+1. Käyttöönoton slotin aikana kaikki yritykset kutsua uutta versiota palauttavat
+`DelayVisibility`, minkä seurauksena runtime ilmoittaa "Program is not deployed."
+
+### Poistokäytäntö
+
+Välimuisti sisältää enintään
+[`MAX_LOADED_ENTRY_COUNT`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L31)
+(512) käännettyä ohjelmamerkintää. Kun raja saavutetaan, vähiten käytetyt
+ohjelmat poistetaan tilaan `Unloaded`. Käyttöä seurataan
+[`tx_usage_counter`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L197)-laskurilla
+(kasvatetaan aina, kun transaktio viittaa ohjelmaan) sekä
+[`latest_access_slot`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L199)-arvolla.
+
+### Uudelleenkääntäminen epoch-rajalla
+
+Jos ominaisuuden aktivointi muuttaa
+[`ProgramRuntimeEnvironments`](https://github.com/anza-xyz/agave/blob/v3.1.8/program-runtime/src/loaded_programs.rs#L529)-ympäristöjä
+epoch-rajalla, kaikki välimuistissa olevat ohjelmat
+[käännetään uudelleen](https://github.com/anza-xyz/agave/blob/v3.1.8/runtime/src/bank.rs#L1494)
+uutta ympäristöä vasten.
+
+## Palautusdata
+
+Ohjelmat voivat asettaa palautusdataa `sol_set_return_data`-syscallilla. Data
+tallennetaan transaktiotason
+[`TransactionReturnData`](https://github.com/anza-xyz/agave/blob/v3.1.8/transaction-context/src/lib.rs#L499)-structiin,
+joka sisältää datatavut ja sen ohjelman `program_id`:n, jonka
+instruktio kutsui syscallia. Enimmäiskoko on 1 024 tavua
+(`MAX_RETURN_DATA`).

@@ -1,0 +1,85 @@
+---
+title: "Den Trade-Code lesen"
+sidebarTitle: "Den Code lesen"
+description: "Lies den Code, der einen Trade anhand eines Pyth-Feeds bepreist, ihn mit dem DvP-Programm erfasst und beide Seiten in einer Transaktion abwickelt, und geh dann seine Ausgabe Schritt für Schritt durch."
+---
+
+import Stepper from "/snippets/paths/en/settle-trade/stepper-2.mdx";
+import Price from "/snippets/examples/paths/defi/settle-trade/price.mdx";
+import Trade from "/snippets/examples/paths/defi/settle-trade/trade.mdx";
+import Program from "/snippets/concepts/en/program.mdx";
+import Cpi from "/snippets/concepts/en/cpi.mdx";
+
+<Stepper />
+
+Das ist der Code hinter dem Trade aus dem vorherigen Schritt, verteilt auf zwei Dateien:
+`price.ts` liest den Preis und rechnet die Anteile in USDC um, und `trade.ts`
+erfasst, finanziert und wickelt den Trade ab. Klicke unter jedem Block auf **Run**, um
+seine Ausgabe in einem lokalen Testnetzwerk (Surfpool) Schritt für Schritt durchzugehen. Aus
+deinem Browser wird nichts gesendet, und du musst nichts installieren.
+
+## 1. Den Trade bepreisen
+
+<Price />
+
+Pyth-Preisfeed-Konten enthalten jeweils den neuesten Pyth-Preis für einen Feed, und jeder
+kann sie mit einer gewöhnlichen Abfrage lesen. Der Code liest für den USDC/USD-Feed die Konten
+<span className="sol-address" data-address="Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX"><Tooltip headline="Pyth USDC/USD price feed account" tip="Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX" cta="View on Solana Explorer" href="https://explorer.solana.com/address/Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX">`Dpw1…eFbX`</Tooltip><span className="nojs-only"> ([Pyth-USDC/USD-Preisfeed-Konten](https://explorer.solana.com/address/Dpw1EAVrSB1ibxiDQyTAW6Zip3J4Btk2x4SgApQCeFbX))</span></span>
+und prüft sie, bevor er den Preis verwendet:
+
+1. **Der Eigentümer.** Die Konten müssen zum Receiver-Programm von Pyth gehören
+   (`rec5EKMG…LtFJ`). Jeder kann Konten mit Bytes erstellen, die wie ein
+   Preis aussehen, aber nur dieses Programm kann in Konten schreiben, die ihm gehören.
+2. **Das Layout und der Feed.** Die ersten 8 Bytes kennzeichnen Konten vom Typ
+   `PriceUpdateV2`, und die darin enthaltene Feed-ID muss USDC/USD sein.
+3. **Verifizierung.** Das Update muss vollständig verifiziert sein (Byte 40 ist `1`).
+4. **Alter.** `publishTime` darf höchstens `MAX_PRICE_AGE_SECONDS` alt sein, standardmäßig
+   120. Pyth aktualisiert diesen Feed im Mainnet alle 55 Sekunden oder früher, wenn
+   sich der Preis um 0,5 % ändert ([Sponsored Feeds](https://docs.pyth.network/price-feeds/core/push-feeds/solana)).
+5. **Konfidenz.** Pyth veröffentlicht mit jedem Preis ein Konfidenzintervall. Der
+   Code lehnt einen Preis ab, dessen Intervall breiter als 0,5 % des Preises ist.
+
+`priceTrade` rechnet den Dollarbetrag dann zu diesem Preis in USDC um und rundet
+dabei auf die nächste Basiseinheit auf. Pyth-Werte sind Ganzzahlen mit einem Exponenten: Ein
+`price` von `99987452` mit dem Exponenten `-8` entspricht 0,99987452.
+
+Die Feed-Adresse und die Adresse des Receiver-Programms sind im Mainnet und
+Devnet identisch (siehe die [Contract-Adressen](https://docs.pyth.network/price-feeds/core/contract-addresses/solana) von Pyth).
+
+## 2. Erfassen, finanzieren und abwickeln
+
+<Trade />
+
+`trade.ts` verwendet den Client, der aus dem IDL des DvP-Programms generiert wurde (`./dvp`).
+
+- **`createTrade`** leitet die Adresse des Trade-Datensatzes aus dem Agenten, den beiden
+  Parteien, den beiden Mints und einer zufälligen Nonce ab und sendet `CreateDvp` mit beiden
+  Beträgen und einem Ablaufdatum in einem Tag. Der Agent zahlt die Einlagen für den
+  Datensatz und beide Escrows und erhält sie bei der Abwicklung zurück. Anschließend
+  liest `verifyTrade` den Datensatz erneut aus.
+- **`verifyTrade`** prüft, ob der Datensatz dem DvP-Programm gehört, genau
+  458 Bytes groß ist, an der Adresse liegt, die sich aus seinen Bedingungen ableitet, und die vereinbarten
+  Parteien, Mints, Beträge und Auszahlungsadressen enthält. Das Erstellen eines Datensatzes steht
+  jedem offen, daher prüft jede Partei ihn, bevor sie darauf reagiert (siehe
+  [Bedingungen verifizieren](/developers/docs/defi/dvp-program/fund-the-legs#verify-the-terms)).
+  `settle` führt dieselbe Prüfung aus, bevor der Agent signiert.
+- **`approveEscrow`** taut den LSF-Escrow mit der Freeze Authority des Emittenten auf.
+  Ohne diesen Schritt schlägt die Überweisung des Verkäufers an eingefrorene Konten fehl.
+- **`fundAssetLeg`** und **`fundCashLeg`** sind einfache `TransferChecked`-
+  Überweisungen in die Escrows. LSF ist ein Token-2022-Token und USDC ein SPL-Token;
+  ein Trade kann beides kombinieren.
+- **`settle`** legt die vier token accounts an, in die die Abwicklung einzahlt, falls
+  sie nicht existieren, und sendet `SettleDvp`, vom Agenten signiert. Das Programm
+  prüft beide Escrows, überträgt 4 LSF an den Käufer und die USDC an den Verkäufer,
+  gibt einen etwaigen Überschuss zurück und schließt den Datensatz und beide Escrows.
+- **`settleUnfunded`** sendet dieselbe Abwicklung mit `skipPreflight`, sodass der
+  fehlgeschlagene Versuch onchain landet und der Code seinen Fehler lesen kann.
+
+<Program />
+
+<Cpi />
+
+Das DvP-Programm überträgt die Token, indem es innerhalb der einen Settle-Transaktion das Token-2022-Programm für die LSF-
+Seite und das Token Program für die USDC-Seite aufruft.
+
+Um diesen Code selbst auszuführen und den Trade zu ändern, fahre mit dem nächsten Schritt fort.

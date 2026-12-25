@@ -1,0 +1,225 @@
+---
+title: Kontenverwaltung
+description: Methoden zur Verwaltung von Konten, Guthaben und rent in Go
+anchorAliases:
+  account-methods: account-fields
+---
+
+Methoden zum Aufladen, Lesen und Schreiben von Konten.
+
+## Airdrop
+
+```go
+func (s *LiteSVM) Airdrop(pubkey solana.PublicKey, lamports uint64) error
+```
+
+Lädt Konten mit lamports auf. Umgesetzt als echter Transfer über das System Program
+aus dem internen Faucet, daher muss der Empfänger das resultierende
+Guthaben halten können.
+
+```go
+priv, err := solana.NewRandomPrivateKey()
+if err != nil {
+    t.Fatal(err)
+}
+payer := priv.PublicKey()
+
+// Airdrop 5 SOL
+if err := svm.Airdrop(payer, 5_000_000_000); err != nil {
+    t.Fatal(err)
+}
+```
+
+## Balance
+
+```go
+func (s *LiteSVM) Balance(pubkey solana.PublicKey) (uint64, bool, error)
+```
+
+Gibt den SOL-Kontostand zurück. Der zweite Wert ist `false`, wenn das Konto
+nicht existiert – nicht zu verwechseln mit „Konto existiert mit null lamports“.
+
+```go
+lamports, ok, err := svm.Balance(payer)
+if err != nil {
+    t.Fatal(err)
+}
+if !ok {
+    t.Log("account does not exist")
+} else {
+    t.Logf("balance: %d lamports (%.3f SOL)", lamports, float64(lamports)/1e9)
+}
+```
+
+## GetAccount
+
+```go
+func (s *LiteSVM) GetAccount(pubkey solana.PublicKey) *solana.Account
+```
+
+Ruft eine Kopie des Kontos ab, oder `nil`, falls es nicht existiert.
+`*solana.Account` ist eine einfache Struct aus
+[`gagliardetto/solana-go`](https://github.com/gagliardetto/solana-go), daher
+gibt es nichts zu schließen, und eine Änderung des zurückgegebenen Werts ändert den SVM-Zustand
+erst, wenn du ihn an `SetAccount` übergibst.
+
+```go
+acct := svm.GetAccount(payer)
+if acct == nil {
+    t.Fatal("account missing")
+}
+
+_ = acct.Lamports   // uint64
+_ = acct.Owner      // solana.PublicKey
+_ = acct.Executable // bool
+_ = acct.RentEpoch  // uint64
+_ = acct.Data       // []byte (copy)
+```
+
+### Konten-Felder
+
+| Feld        | Typ               | Beschreibung                       |
+| ------------ | ------------------ | --------------------------------- |
+| `Lamports`   | `uint64`           | SOL-Guthaben                       |
+| `Owner`      | `solana.PublicKey` | Besitzendes Programm                    |
+| `Executable` | `bool`             | Gibt an, ob das Konto ausführbar ist |
+| `RentEpoch`  | `uint64`           | Rent epoch                        |
+| `Data`       | `[]byte`           | Kopie der Kontodaten          |
+
+## NewAccount
+
+```go
+func NewAccount(lamports uint64, data []byte, owner solana.PublicKey, executable bool, rentEpoch uint64) (*solana.Account, error)
+```
+
+Erzeugt ein `*solana.Account`, das du an `SetAccount` übergibst. Der Fehlerwert ist immer
+`nil`; ein Composite Literal wie
+`&solana.Account{Lamports: rent, Data: payload, Owner: ownerProgramID}` erfüllt
+denselben Zweck.
+
+```go
+payload := []byte{1, 2, 3, 4}
+rent, err := svm.MinimumBalanceForRentExemption(len(payload))
+if err != nil {
+    t.Fatal(err)
+}
+
+acct, err := litesvm.NewAccount(rent, payload, ownerProgramID, false, 0)
+if err != nil {
+    t.Fatal(err)
+}
+t.Logf("account: %d lamports, owner %s", acct.Lamports, acct.Owner)
+```
+
+## SetAccount
+
+```go
+func (s *LiteSVM) SetAccount(pubkey solana.PublicKey, acct *solana.Account) error
+```
+
+Speichert eine Kopie von `acct` unter `pubkey` und ersetzt dabei ein bestehendes Konto. Die SVM behält
+ihre eigene Kopie der Daten. Beim Schreiben einer Sysvar-Adresse wird dieser Sysvar aktualisiert, und ein
+Konto mit null lamports wird gelöscht, statt gespeichert zu werden.
+
+```go
+if err := svm.SetAccount(targetAddr, acct); err != nil {
+    t.Fatal(err)
+}
+```
+
+<Info>
+  `SetAccount` ist deutlich schneller als das Ausführen von Transaktionen, wenn du für einen Test
+  nur viele Konten vorbefüllen musst. Stelle sicher, dass der lamports-Wert mindestens dem
+  rent-exempt-Minimum für die Datengröße entspricht.
+</Info>
+
+## MinimumBalanceForRentExemption
+
+```go
+func (s *LiteSVM) MinimumBalanceForRentExemption(dataLen int) (uint64, error)
+```
+
+Berechnet die lamports, die ein Konto mit der angegebenen Datenlänge benötigt, um
+rent-exempt zu sein.
+
+```go
+for _, size := range []int{0, 100, 1024} {
+    min, err := svm.MinimumBalanceForRentExemption(size)
+    if err != nil {
+        t.Fatal(err)
+    }
+    t.Logf("%4d bytes -> %d lamports", size, min)
+}
+```
+
+## Programmverwaltung
+
+### AddProgram
+
+```go
+func (s *LiteSVM) AddProgram(programID solana.PublicKey, programBytes []byte) error
+```
+
+Lädt ein SBF-Programm aus Bytes im Arbeitsspeicher.
+
+```go
+bytes, err := os.ReadFile("./target/deploy/my_program.so")
+if err != nil {
+    t.Fatal(err)
+}
+if err := svm.AddProgram(programID, bytes); err != nil {
+    t.Fatal(err)
+}
+```
+
+### AddProgramFromFile
+
+```go
+func (s *LiteSVM) AddProgramFromFile(programID solana.PublicKey, path string) error
+```
+
+Lädt ein SBF-Programm aus einem `.so`-Dateipfad.
+
+```go
+if err := svm.AddProgramFromFile(programID, "./target/deploy/my_program.so"); err != nil {
+    t.Fatal(err)
+}
+```
+
+### AddProgramWithLoader
+
+```go
+func (s *LiteSVM) AddProgramWithLoader(programID solana.PublicKey, programBytes []byte, loader solana.PublicKey) error
+```
+
+Lädt ein SBF-Programm mit einem bestimmten Loader. Nützlich beim Testen gegen eine
+nicht standardmäßige BPF-Loader-Version.
+
+## Stapelweises Einrichten von Konten
+
+Für Tests, die viele vorbefüllte Konten benötigen, iteriere mit einer Schleife über `SetAccount`:
+
+```go
+const N = 10
+for i := 0; i < N; i++ {
+    pk := solana.NewWallet().PublicKey()
+    data := []byte{byte(i)}
+    rent, err := svm.MinimumBalanceForRentExemption(len(data))
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    acct, err := litesvm.NewAccount(rent, data, owner, false, 0)
+    if err != nil {
+        t.Fatal(err)
+    }
+    if err := svm.SetAccount(pk, acct); err != nil {
+        t.Fatal(err)
+    }
+}
+```
+
+<Info>
+  `SetAccount` kopiert die Kontodaten, sodass du `acct` nach dem Aufruf
+  wiederverwenden oder ändern kannst, ohne die SVM zu beeinflussen.
+</Info>
