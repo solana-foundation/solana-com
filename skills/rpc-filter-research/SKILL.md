@@ -37,6 +37,8 @@ then inspect:
   names, human-facing URLs, optional company links, and per-feature
   `{ sourceUrl, checkedOn }` evidence within each record.
 - `packages/ecosystem-data/src/rpc/taxonomy.ts`: stable filter IDs and groups.
+- `packages/ecosystem-data/src/companies/registry.ts`: company identities,
+  profiles, links, and brand assets used by provider cards.
 - `apps/web/src/app/[locale]/rpc/providers.ts`: app-only `/data` benchmark
   mappings, directory composition, and latency helpers.
 - `packages/i18n/messages/web/en/common.json`: `rpc.directory.featureLabels`,
@@ -190,11 +192,20 @@ Edit the single provider record and its nested affirmative evidence in
 `@workspace/ecosystem-data/rpc`; do not create app-owned records or feature
 overrides. The package owns records, evidence, types, taxonomy, research queues,
 and validation; it does not own React components, query state, translations,
-latency metrics, or benchmark identity mappings. Set `companyId` only for an
-established canonical company; do not infer a company mapping from a name
-collision. An empty map is valid for an existing provider whose features remain
-unknown. Do not infer listing eligibility solely from having at least one
-verified filter.
+latency metrics, or benchmark identity mappings. An empty map is valid for an
+existing provider whose features remain unknown. Do not infer listing
+eligibility solely from having at least one verified filter.
+
+When adding a provider, verify which company operates the service. Follow
+[Enrich Ecosystem Company Data](../../packages/ecosystem-data/skills/enrich-ecosystem-data.md)
+for that company. Reuse its canonical record or add and register one, then
+complete the profile with sourced company details, documentation, and official
+social links where available. Store official logo variants in the company's
+asset folder and declare a square brand mark with `kind: "mark"` for the
+directory card. Set the RPC record's `companyId` to that verified company
+identity. If an official profile detail or brand asset is unavailable, record
+the gap in the audit. For updates to existing listings, check the linked profile
+and artwork when the provider's identity, links, or branding change.
 
 For each changed claim, synchronize its note under
 `rpc.directory.featureNotes.<provider-id>.<feature-id>` in the web message
@@ -251,9 +262,11 @@ pnpm --filter solana-com lint
 
 Run `src/__tests__/routes/rpc-directory-interactions.test.tsx` with the same
 Vitest command when filtering, comparison, or rendering changes. Select relevant
-i18n checks when catalogs change. Report unavailable commands or unrelated
-baseline failures accurately. Skill-only edits need skill validation, not app
-tests.
+i18n checks when catalogs change. When company data changes, run
+`pnpm --filter @workspace/ecosystem-data audit:data` and verify that the
+provider card resolves the registered mark and official links. Report
+unavailable commands or unrelated baseline failures accurately. Skill-only edits
+need skill validation, not app tests.
 
 Apply the full-run protocol's completion gates before calling a full refresh
 complete. Reconcile every baseline provider and discovery candidate against the
