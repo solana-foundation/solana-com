@@ -69,6 +69,7 @@ import iopayIcon from "../../assets/wallets/icons/iopay.webp";
 import jupiterIcon from "../../assets/wallets/icons/jupiter.webp";
 import keepkeyIcon from "../../assets/wallets/icons/keepkey.webp";
 import keystoneIcon from "../../assets/wallets/icons/keystone.webp";
+import kinbayIcon from "../../assets/wallets/icons/kinbay.webp";
 import kleverIcon from "../../assets/wallets/icons/klever.webp";
 import krakenIcon from "../../assets/wallets/icons/kraken.webp";
 import kryptogoIcon from "../../assets/wallets/icons/kryptogo.webp";
@@ -1393,6 +1394,24 @@ const walletRecords = {
     website: "https://keyst.one/",
     icon: keystoneIcon,
     lastVerified: "2026-09-02",
+  },
+  kinbay: {
+    name: "Kinbay",
+    tagline: "Shared savings vaults for families",
+    aliases: ["cashflow"],
+    category: "consumer",
+    platforms: ["android"],
+    features: [
+      "non_custodial",
+      "multi_sig",
+      "solana_native",
+      "gas_abstraction",
+    ],
+    description:
+      "Self-custody Solana wallet for family savings, with shared stablecoin vaults and transaction approvals through Squads multisig",
+    website: "https://kinbay.app/",
+    icon: kinbayIcon,
+    lastVerified: "2026-12-05",
   },
   klever: {
     name: "Klever Wallet",
