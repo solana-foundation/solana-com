@@ -5,6 +5,7 @@ import {
   getGrpcTrendSeries,
   sortGrpcProviderItems,
   formatGrpcDowntime,
+  getGrpcSortDirection,
 } from "@/app/[locale]/data/grpc-provider-metrics";
 
 export function grpcRow(
@@ -35,6 +36,7 @@ describe("gRPC provider overview metrics", () => {
       P95: 2,
       P99: null,
       "Miss Rate": null,
+      "Win Rate": null,
       Downtime: null,
       Reconnects: null,
     });
@@ -210,5 +212,58 @@ describe("gRPC provider overview metrics", () => {
     expect(
       getGrpcTrendSeries(rows, "Reconnects", new Set(["Helius"]), 60),
     ).toEqual([]);
+  });
+
+  it("reads win rates, their sample size and their trend", () => {
+    const percent = (
+      provider: string,
+      metric: string,
+      value: number,
+      date?: string,
+    ) => ({ ...grpcRow(provider, metric, value, date), unit: "Percent" });
+    const rows = [
+      percent("helius", "gRPC Win Rate", 75),
+      percent("alchemy", "gRPC Win Rate", 25),
+      percent("helius", "gRPC Win Rate Trend", 60, "2026-10-26T19:59:00.000Z"),
+      { ...grpcRow("helius", "gRPC Decided Comparisons", 4000), unit: "Count" },
+      {
+        ...grpcRow("alchemy", "gRPC Decided Comparisons", 3500),
+        unit: "Count",
+      },
+      grpcRow("quiet", "gRPC P50 Lag Entire Period", 1),
+    ];
+    const items = getGrpcProviderItems(rows, 60);
+    const item = (provider: string) =>
+      items.find((entry) => entry.provider === provider)!;
+    expect(
+      ["Helius", "Alchemy", "quiet"].map((provider) => [
+        item(provider).values["Win Rate"],
+        item(provider).winSample,
+      ]),
+    ).toEqual([
+      [75, 4000],
+      [25, 3500],
+      [null, null],
+    ]);
+    const [series] = getGrpcTrendSeries(
+      rows,
+      "Win Rate",
+      new Set(["Helius"]),
+      60,
+    );
+    expect(series.points.map((point) => point.value)).toEqual([60]);
+
+    expect(getGrpcSortDirection("Win Rate")).toBe("descending");
+    expect(getGrpcSortDirection("P50")).toBe("ascending");
+    expect(
+      sortGrpcProviderItems(items, "Win Rate", "descending").map(
+        (entry) => entry.provider,
+      ),
+    ).toEqual(["Helius", "Alchemy", "quiet"]);
+    expect(
+      sortGrpcProviderItems(items, "Win Rate", "ascending").map(
+        (entry) => entry.provider,
+      ),
+    ).toEqual(["Alchemy", "Helius", "quiet"]);
   });
 });

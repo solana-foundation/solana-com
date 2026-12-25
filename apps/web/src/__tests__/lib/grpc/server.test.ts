@@ -2,9 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildGrpcConnectionQuery,
   buildGrpcDataQuery,
+  buildGrpcWinQuery,
   getGrpcConfig,
   getGrpcFilters,
   getGrpcMetricRows,
+  getGrpcWinRows,
   parseGrpcQueryOptions,
 } from "@/lib/grpc/server";
 import {
@@ -79,33 +81,39 @@ describe("gRPC benchmark", () => {
   });
 
   it("merges event percentile states separately for buckets and the entire period", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          data: [
-            {
-              provider: "alchemy",
-              timestamp: now / 1000 - 120,
-              entire_period: 0,
-              p50_ms: 1,
-            },
-            {
-              provider: "alchemy",
-              timestamp: now / 1000 - 60,
-              entire_period: 0,
-              p50_ms: 99,
-            },
-            { provider: "alchemy", timestamp: 0, entire_period: 1, p50_ms: 2 },
-            { provider: "helius", timestamp: 0, entire_period: 1, p50_ms: 0 },
-            {
-              provider: "missed",
-              timestamp: 0,
-              entire_period: 1,
-              p50_ms: null,
-            },
-          ],
-        }),
-      ),
+    const fetchMock = vi.fn().mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                provider: "alchemy",
+                timestamp: now / 1000 - 120,
+                entire_period: 0,
+                p50_ms: 1,
+              },
+              {
+                provider: "alchemy",
+                timestamp: now / 1000 - 60,
+                entire_period: 0,
+                p50_ms: 99,
+              },
+              {
+                provider: "alchemy",
+                timestamp: 0,
+                entire_period: 1,
+                p50_ms: 2,
+              },
+              { provider: "helius", timestamp: 0, entire_period: 1, p50_ms: 0 },
+              {
+                provider: "missed",
+                timestamp: 0,
+                entire_period: 1,
+                p50_ms: null,
+              },
+            ],
+          }),
+        ),
     );
     vi.stubGlobal("fetch", fetchMock);
     const options = parseGrpcQueryOptions(
@@ -146,33 +154,34 @@ describe("gRPC benchmark", () => {
   it("keeps each percentile and average in its own trend and whole-period metric", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({
-            data: [
-              {
-                provider: "helius",
-                timestamp: now / 1000 - 120,
-                entire_period: 0,
-                p50_ms: 0,
-                p95_ms: 4,
-                p99_ms: 12,
-                p999_ms: 13,
-                avg_ms: 2,
-              },
-              {
-                provider: "helius",
-                timestamp: 0,
-                entire_period: 1,
-                p50_ms: 0,
-                p95_ms: 5,
-                p99_ms: 15,
-                p999_ms: 18,
-                avg_ms: 3,
-              },
-            ],
-          }),
-        ),
+      vi.fn().mockImplementation(
+        async () =>
+          new Response(
+            JSON.stringify({
+              data: [
+                {
+                  provider: "helius",
+                  timestamp: now / 1000 - 120,
+                  entire_period: 0,
+                  p50_ms: 0,
+                  p95_ms: 4,
+                  p99_ms: 12,
+                  p999_ms: 13,
+                  avg_ms: 2,
+                },
+                {
+                  provider: "helius",
+                  timestamp: 0,
+                  entire_period: 1,
+                  p50_ms: 0,
+                  p95_ms: 5,
+                  p99_ms: 15,
+                  p999_ms: 18,
+                  avg_ms: 3,
+                },
+              ],
+            }),
+          ),
       ),
     );
 
@@ -198,48 +207,49 @@ describe("gRPC benchmark", () => {
   });
 
   it("returns miss rates for each bucket and the whole period, including providers with no deliveries", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          data: [
-            {
-              provider: "alchemy",
-              timestamp: now / 1000 - 120,
-              entire_period: 0,
-              p50_ms: 1,
-              miss_rate: 0.3,
-            },
-            {
-              provider: "alchemy",
-              timestamp: now / 1000 - 60,
-              entire_period: 0,
-              p50_ms: 2,
-              miss_rate: 0.7,
-            },
-            {
-              provider: "alchemy",
-              timestamp: 0,
-              entire_period: 1,
-              p50_ms: 1.5,
-              miss_rate: 0.5,
-            },
-            {
-              provider: "helius",
-              timestamp: 0,
-              entire_period: 1,
-              p50_ms: 0,
-              miss_rate: 0,
-            },
-            {
-              provider: "missed-only",
-              timestamp: 0,
-              entire_period: 1,
-              p50_ms: null,
-              miss_rate: 100,
-            },
-          ],
-        }),
-      ),
+    const fetchMock = vi.fn().mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                provider: "alchemy",
+                timestamp: now / 1000 - 120,
+                entire_period: 0,
+                p50_ms: 1,
+                miss_rate: 0.3,
+              },
+              {
+                provider: "alchemy",
+                timestamp: now / 1000 - 60,
+                entire_period: 0,
+                p50_ms: 2,
+                miss_rate: 0.7,
+              },
+              {
+                provider: "alchemy",
+                timestamp: 0,
+                entire_period: 1,
+                p50_ms: 1.5,
+                miss_rate: 0.5,
+              },
+              {
+                provider: "helius",
+                timestamp: 0,
+                entire_period: 1,
+                p50_ms: 0,
+                miss_rate: 0,
+              },
+              {
+                provider: "missed-only",
+                timestamp: 0,
+                entire_period: 1,
+                p50_ms: null,
+                miss_rate: 100,
+              },
+            ],
+          }),
+        ),
     );
     vi.stubGlobal("fetch", fetchMock);
     const result = await getGrpcMetricRows(
@@ -276,6 +286,138 @@ describe("gRPC benchmark", () => {
     expect(init.body).toContain(
       "if(sum(delivered) > 0, quantiles[4] / 1e6, NULL)",
     );
+  });
+
+  it("turns per-bucket wins and decided comparisons into win rates", async () => {
+    const t1 = now / 1000 - 120;
+    const t2 = now / 1000 - 60;
+    const winRows = [
+      { provider: "Alchemy", timestamp: t1, wins: 5, decided: 15 },
+      // Helius competed in fewer comparisons: it is measured against those only.
+      { provider: "Helius", timestamp: t1, wins: 3, decided: 5 },
+      { provider: "Quicknode", timestamp: t1, wins: 7, decided: 15 },
+      // Only ties or uncontested updates in this bucket: no winner, no rate.
+      { provider: "Alchemy", timestamp: t2, wins: 0, decided: 0 },
+      { provider: "Helius", timestamp: t2, wins: 0, decided: 0 },
+    ];
+    const fetchMock = vi.fn().mockImplementation((_url, init) =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            data: init.body.includes("AS minute_decided") ? winRows : [],
+          }),
+        ),
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await getGrpcMetricRows(
+      config,
+      parseGrpcQueryOptions(new URLSearchParams()),
+      now,
+    );
+    const values = (metricName: string) =>
+      Object.fromEntries(
+        result.rows
+          .filter((row) => row.metricName === metricName)
+          .map((row) => [row.providerName, row.value]),
+      );
+    const whole = values("gRPC Win Rate");
+    expect(Object.keys(whole)).toEqual(["Alchemy", "Helius", "Quicknode"]);
+    expect(whole.Helius).toBeCloseTo(60);
+    expect(whole.Quicknode).toBeCloseTo((7 / 15) * 100);
+    expect(whole.Alchemy).toBeCloseTo((5 / 15) * 100);
+    expect(values("gRPC Decided Comparisons")).toEqual({
+      Helius: 5,
+      Quicknode: 15,
+      Alchemy: 15,
+    });
+    const trend = result.rows.filter(
+      (row) => row.metricName === "gRPC Win Rate Trend",
+    );
+    expect(new Set(trend.map((row) => row.date))).toEqual(
+      new Set([new Date(t1 * 1000).toISOString()]),
+    );
+    expect(trend.map((row) => row.unit)).toEqual([
+      "Percent",
+      "Percent",
+      "Percent",
+    ]);
+    expect(
+      result.rows.find((row) => row.metricName === "gRPC Win Rate")?.date,
+    ).toBe("2026-10-26T17:30:00.000Z");
+    expect(fetchMock.mock.calls[0][1].body).not.toContain("wins");
+  });
+
+  it("counts decided comparisons per minute, location and configuration before combining minutes", () => {
+    const query = buildGrpcWinQuery();
+    const comparison =
+      "bucket, region, cloud_provider, subscription_id, data_type, commitment";
+    expect(query).toContain(`GROUP BY ${comparison}, label`);
+    expect(query).toContain(
+      `sum(won) OVER (PARTITION BY ${comparison}) AS minute_decided`,
+    );
+    // A provider with no updates in a minute did not compete in it.
+    expect(query).toContain("HAVING sum(delivered) + sum(missed) > 0");
+    // Minutes become chart buckets only after each minute has its own count.
+    expect(query.indexOf("AS minute_decided")).toBeLessThan(
+      query.indexOf("toStartOfInterval(bucket"),
+    );
+    expect(query.split("toStartOfInterval(bucket")).toHaveLength(2);
+    expect(query).toContain("sum(won) AS wins, sum(minute_decided) AS decided");
+    expect(query).toContain("AND kind = 'provider'");
+    expect(query).toContain("(SELECT arrayJoin(committed))");
+    expect(query).not.toContain("benchmark_event_lags");
+  });
+
+  it("merges provider aliases in the win query, before comparisons are counted", () => {
+    const query = buildGrpcWinQuery();
+    const [, from, to] =
+      /transform\(provider, \[(.*?)\], \[(.*?)\], provider\) AS label/.exec(
+        query,
+      )!;
+    const labels = to.split(", ");
+    const aliases = Object.fromEntries(
+      from.split(", ").map((alias, index) => [alias, labels[index]]),
+    );
+    expect(aliases["'QuickNode'"]).toBe("'Quicknode'");
+    expect(aliases["'quicknode'"]).toBe("'Quicknode'");
+    expect(aliases["'erpc'"]).toBe("'ERPC'");
+    expect(query).toContain("GROUP BY provider, timestamp");
+  });
+
+  it("keeps a retired provider's wins in the decided comparisons and leaves out its own rows", () => {
+    const query = buildGrpcWinQuery();
+    const counted = query.slice(0, query.indexOf("AS minute_decided"));
+    expect(counted).not.toContain("NOT IN ('chainstack')");
+    expect(query.slice(query.indexOf("AS minute_decided"))).toContain(
+      "WHERE lower(label) NOT IN ('chainstack')",
+    );
+  });
+
+  it("shows no win rate at all when any win row is malformed", () => {
+    const row = {
+      provider: "Helius",
+      timestamp: now / 1000,
+      wins: 2,
+      decided: 4,
+    };
+    expect(getGrpcWinRows([row], now / 1000)).toHaveLength(3);
+    for (const bad of [
+      { wins: -1 },
+      { wins: 1.5 },
+      { wins: "2" },
+      { wins: 5 },
+      { decided: null },
+      { decided: "4" },
+      { provider: 7 },
+    ])
+      expect(
+        getGrpcWinRows(
+          [row, { ...row, provider: "Alchemy", ...bad } as typeof row],
+          now / 1000,
+        ),
+      ).toEqual([]);
+    expect(getGrpcWinRows([], now / 1000)).toEqual([]);
   });
 
   it("adds outage values and connection-only providers to gRPC data", async () => {
@@ -400,7 +542,9 @@ describe("gRPC benchmark", () => {
   it("keeps region input parameterized and excludes stale or incomplete summaries", async () => {
     const fetchMock = vi
       .fn()
-      .mockResolvedValue(new Response(JSON.stringify({ data: [] })));
+      .mockImplementation(
+        async () => new Response(JSON.stringify({ data: [] })),
+      );
     vi.stubGlobal("fetch", fetchMock);
     const region = "EWR' OR 1=1 --";
     await getGrpcMetricRows(
@@ -428,7 +572,9 @@ describe("gRPC benchmark", () => {
     }
     const fetchMock = vi
       .fn()
-      .mockResolvedValue(new Response(JSON.stringify({ data: [] })));
+      .mockImplementation(
+        async () => new Response(JSON.stringify({ data: [] })),
+      );
     vi.stubGlobal("fetch", fetchMock);
     await getGrpcMetricRows(
       config,
@@ -565,7 +711,7 @@ describe("gRPC benchmark", () => {
       new URLSearchParams({ region: "all", cloud }),
     );
     await getGrpcMetricRows(config, options, now, true);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     for (const [url, init] of fetchMock.mock.calls) {
       expect(url.searchParams.get("param_cloudProvider")).toBe(cloud);
       expect(init.body).toContain(
@@ -588,18 +734,16 @@ describe("gRPC benchmark", () => {
         new URLSearchParams({ stream, commitment: "finalized" }),
       );
       await getGrpcMetricRows(config, options, now, true);
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      const [rollupCall, connectionCall] = fetchMock.mock.calls;
-      expect(rollupCall[0].searchParams.get("param_stream")).toBe(stream);
-      expect(rollupCall[0].searchParams.get("param_commitment")).toBe(
-        "finalized",
-      );
-      expect(rollupCall[1].body).toContain(
-        "AND commitment = {commitment:String}",
-      );
-      expect(rollupCall[1].body).not.toContain(
-        "(data_type = 'slot' AND commitment = 'processed')",
-      );
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      const [rollupCall, winCall, connectionCall] = fetchMock.mock.calls;
+      for (const [url, init] of [rollupCall, winCall]) {
+        expect(url.searchParams.get("param_stream")).toBe(stream);
+        expect(url.searchParams.get("param_commitment")).toBe("finalized");
+        expect(init.body).toContain("AND commitment = {commitment:String}");
+        expect(init.body).not.toContain(
+          "(data_type = 'slot' AND commitment = 'processed')",
+        );
+      }
       expect(connectionCall[0].searchParams.get("param_stream")).toBe(stream);
       expect(connectionCall[0].searchParams.get("param_commitment")).toBe(
         "finalized",

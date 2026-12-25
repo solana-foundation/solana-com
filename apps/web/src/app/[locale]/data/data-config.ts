@@ -547,7 +547,7 @@ export const providerColors: Record<string, string> = {
   Birdeye: "#FFD166",
 };
 
-const providerAliases: Record<string, ProviderName> = {
+export const providerAliases: Record<string, ProviderName> = {
   "0slot": "0Slot",
   alchemy: "Alchemy",
   astralane: "Astralane",

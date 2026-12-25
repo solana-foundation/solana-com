@@ -184,6 +184,7 @@ describe("provider query state", () => {
   it("reads a shared sort from the URL and ignores one it does not know", () => {
     expect(parseGrpcSort("p50")).toBe("P50");
     expect(parseGrpcSort("miss")).toBe("Miss Rate");
+    expect(parseGrpcSort("win")).toBe("Win Rate");
     expect(parseGrpcSort("P50")).toBe("P50");
     expect(parseGrpcSort("nonsense")).toBe("ranking");
     expect(parseGrpcSort(null)).toBe("ranking");
