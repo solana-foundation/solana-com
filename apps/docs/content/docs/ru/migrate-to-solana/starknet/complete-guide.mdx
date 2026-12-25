@@ -1,0 +1,1271 @@
+---
+title: "Полное руководство по разработке на Solana для разработчиков Starknet"
+sidebarTitle: "Полное руководство"
+description: "Сопоставьте контракты Cairo, нативную абстракцию аккаунтов, комиссии и инструменты Starknet с Solana и шаг за шагом перенесите контракт Cairo на Anchor."
+type: guide
+---
+
+Cairo уже похож на Rust, а Starknet уже разделяет код контракта и его экземпляры. Это руководство сопоставляет ваши контракты, аккаунты, комиссии и инструменты с Solana и шаг за шагом переносит контракт Cairo на Anchor.
+
+## Обзор [#at-a-glance]
+
+Используйте эту таблицу как справочник по ходу чтения. Каждая строка связывает понятие Starknet с разделом, где описан его аналог в Solana.
+
+| Понятие | Starknet | Solana |
+| --- | --- | --- |
+| [Состояние](#mental-model) | Хранилище внутри каждого экземпляра контракта | Аккаунты данных, принадлежащие программам |
+| [Код](#programs) | Объявленный класс, развёртываемый в виде экземпляров | Программа, которая развёртывается один раз и является общей |
+| [Язык](#language) | Cairo | Rust, обычно с Anchor |
+| [Пользовательский аккаунт](#accounts) | Контракт-аккаунт со своей логикой валидации | Аккаунт keypair. Смарт-кошельки — это программы. |
+| [Спонсируемые комиссии](#accounts) | Сервис paymaster | Плательщиком комиссии может быть любой подписант |
+| [Стоимость хранения](#state) | Оплачивается за каждую запись. Хранилище свободно растёт. | Возвращаемый депозит за каждый аккаунт, размер определяется заранее |
+| [Пакетная обработка](#transactions) | Multicall через контракт-аккаунт | Несколько инструкций в одной транзакции |
+| [Вычисления](#transactions) | Доказываемое выполнение, измеряется в gas | До 1,4 млн вычислительных единиц на транзакцию |
+| [Комиссии](#transactions) | Лимиты ресурсов, оплата в STRK | Базовая и приоритетная комиссии, оплата в SOL |
+| [Подписи](/developers/docs/migrate-to-solana/starknet/cryptography) | Всё, что проверяет контракт-аккаунт, обычно ECDSA на кривой Stark | Ed25519, с предкомпилированными программами для secp256k1 и secp256r1 |
+| [Приватность](/developers/docs/migrate-to-solana/starknet/privacy) | Tongo, STRK20, Garaga | Confidential Balances, экранированные пулы, Sunspot |
+| [Финальность](#network) | Финальность наступает, когда доказательство валидности фиксируется в Ethereum | Около 150 миллисекунд |
+
+## Ментальная модель: программы и аккаунты [#mental-model]
+
+Модель аккаунтов — самое значительное отличие. Экземпляр контракта Starknet хранит своё состояние по собственному адресу. Программа Solana не имеет состояния: сама она ничего не хранит, а каждая инструкция получает на вход аккаунты, которые читает и в которые пишет.
+
+Поскольку каждая транзакция заранее объявляет свои аккаунты, среда выполнения параллельно выполняет транзакции, которые записывают данные в разные аккаунты.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+**Контракт-счётчик**: один адрес хранит хеш класса и хранилище.
+
+- **Класс**: `increment()`
+- **Хранилище**: `count`
+
+</Card>
+<Card title="Solana">
+
+**Программа-счётчик**: инструкция `increment`, без состояния
+
+владеет:
+
+- **Аккаунт-счётчик**: `count`: 3
+- **Аккаунт-счётчик**: `count`: 12
+- **Аккаунт-счётчик**: `count`: 40
+
+</Card>
+</Columns>
+
+<p className="sol-caption">Один и тот же счётчик в обоих блокчейнах. Одна программа Solana обслуживает любое количество аккаунтов-счётчиков.</p>
+
+<CodeGroup>
+
+```cairo title="Cairo"
+#[starknet::interface]
+trait ICounter<TContractState> {
+    fn increment(ref self: TContractState);
+    fn get(self: @TContractState) -> u128;
+}
+
+#[starknet::contract]
+mod Counter {
+    use starknet::storage::{
+        StoragePointerReadAccess, StoragePointerWriteAccess,
+    };
+
+    #[storage]
+    struct Storage {
+        count: u128,
+    }
+
+    #[abi(embed_v0)]
+    impl CounterImpl of super::ICounter<ContractState> {
+        fn increment(ref self: ContractState) {
+            self.count.write(self.count.read() + 1);
+        }
+        fn get(self: @ContractState) -> u128 {
+            self.count.read()
+        }
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+</CodeGroup>
+
+<Note>
+
+**Вы уже разделяете код и экземпляры**
+
+В Starknet вы один раз объявляете класс и развёртываете множество его экземпляров. Solana делает следующий шаг в этом разделении: вы развёртываете программу один раз, а каждый экземпляр — это аккаунт данных, которым владеет программа. Создание нового экземпляра — это транзакция, а не развёртывание.
+
+</Note>
+
+## От Cairo к Rust [#language]
+
+Cairo заимствует у Rust значительную часть синтаксиса и модель владения, поэтому сам язык — наименьшая часть перехода. Большинство программ Solana пишут на Rust с [Anchor](https://www.anchor-lang.com/), который генерирует код валидации и сериализации аккаунтов.
+
+<Columns cols={2}>
+<Card title="Что остаётся прежним">
+
+- Трейты, обобщённые типы, `Option`, `Result` и сопоставление с образцом.
+- Владение и перемещения. Rust добавляет полноценную проверку заимствований и времена жизни.
+- Макросы-атрибуты: `#[starknet::contract]` превращается в `#[program]`.
+
+</Card>
+<Card title="Что меняется">
+
+- Нет `felt252`. Используйте целые числа фиксированной ширины и массивы байтов.
+- Нет структуры `#[storage]`. Вы определяете типы аккаунтов и перечисляете их для каждой инструкции.
+- Нет компонентов. Делитесь кодом в виде крейтов Rust или вызывайте развёрнутую программу.
+- Выполнение не доказывается. Вычисления измеряются в вычислительных единицах и ограничены для каждой транзакции.
+
+</Card>
+</Columns>
+
+| Cairo | Rust в Solana | Примечания |
+| --- | --- | --- |
+| `felt252` | `u64`, `[u8; 32]` | Выберите целочисленный или байтовый тип, который подходит для значения. |
+| `u256` | `u64` для сумм токенов | Суммы токенов — `u64`. См. [токены](#tokens). |
+| `ContractAddress` | `Pubkey` | 32-байтовый адрес. |
+| `ByteArray` | `String` | Размер аккаунта фиксирован, поэтому ограничьте длину. |
+
+## Аккаунты и кошельки [#accounts]
+
+Каждый аккаунт Starknet — это контракт, который выполняет `__validate__` и `__execute__`. В Solana кошелёк — это keypair, подписывающий с помощью Ed25519, а формат транзакции поддерживает пакетную отправку и спонсирование комиссий. Пользовательские правила подписи, такие как сессионные ключи и passkeys, реализуются в [программе смарт-кошелька](/developers/docs/migrate-to-solana/ethereum/standards/erc4337).
+
+| В Starknet | В Solana | Примечания |
+| --- | --- | --- |
+| Multicall | Несколько инструкций в одной транзакции | Атомарно, без участия контракта аккаунта. |
+| Paymaster (SNIP-29) | [Плательщик комиссии](/developers/docs/core/fees/fee-sponsorship) | Платить может любой подписант. [Kora](/developers/docs/tools/kora) предоставляет спонсирование как сервис и принимает комиссии в токенах SPL. |
+| Outside execution (SNIP-9) | [Частичная подпись](/developers/docs/core/transactions/partial-signing) | Пользователь подписывает, а релеер добавляет подпись плательщика комиссии и отправляет транзакцию до истечения срока действия blockhash. |
+| Сессионные ключи | Смарт-кошелёк или сессионная программа | В [Swig](https://build.onswig.com) есть сессионные полномочия. [Сессионные ключи MagicBlock](https://docs.magicblock.gg/pages/tools/session-keys/introduction) ограничивают временный ключ рамками вашей программы. |
+| Passkeys | [Прекомпайл secp256r1](/developers/docs/core/programs/precompiles) | Программа кошелька проверяет подпись passkey ончейн. |
+| Мультисиг и guardians | Программа мультисига | [Squads](https://developers.squads.so) — распространённый выбор. |
+| Развёртывание аккаунта | Нет | Новый keypair может подписывать сразу. SOL ему нужны только для оплаты собственных комиссий или rent. |
+| Подпись типизированных данных (SNIP-12) | Подпись офчейн-сообщений | Шаблон описан в [руководстве по EIP-712](/developers/docs/migrate-to-solana/ethereum/standards/eip712). |
+
+### Пакетные вызовы и спонсирование комиссии
+
+Этот пример делает то же, что multicall через paymaster в Starknet: `feePayer` платит, а одна транзакция содержит две инструкции. Он сокращён из примера [спонсирования комиссий](/developers/docs/core/fees/fee-sponsorship), где показаны импорты и настройка.
+
+```typescript
+// The fee payer signs and pays for every transaction this client sends
+const client = await createClient()
+  .use(payer(feePayer))
+  .use(solanaRpc({ rpcUrl, rpcSubscriptionsUrl }))
+  .use(tokenProgram());
+
+// Two instructions in one atomic transaction: create a mint, then mint to the sender
+const createMintIx = await client.token.instructions.createMint({
+  newMint: mint,
+  decimals: 2,
+  mintAuthority: sender.address,
+});
+const mintToSenderIx = await client.token.instructions.mintToATA({
+  mint: mint.address,
+  owner: sender.address,
+  mintAuthority: sender,
+  amount: 100n,
+  decimals: 2,
+});
+
+await client.sendTransaction([createMintIx, mintToSenderIx]);
+```
+
+### Спонсируйте не только комиссии, но и rent
+
+Paymaster в Starknet покрывает всю транзакцию. Плательщик комиссии в Solana покрывает только комиссию за транзакцию. Rent за аккаунт, который создаёт инструкция, списывается с аккаунта, указанного в `payer = …`. Если это аккаунт пользователя, пользователь без SOL не сможет вызвать инструкцию. В программе задайте для инструкции отдельный аккаунт плательщика, чтобы спонсор мог подписать за него:
+
+```rust
+#[derive(Accounts)]
+pub struct OpenPosition<'info> {
+    // Pays rent for the accounts this instruction creates. A sponsor can sign here.
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    // The position belongs to the user, who signs but pays nothing
+    pub user: Signer<'info>,
+
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + Position::INIT_SPACE,
+        seeds = [b"position", user.key().as_ref()],
+        bump
+    )]
+    pub position: Account<'info, Position>,
+
+    pub system_program: Program<'info, System>,
+}
+```
+
+### Релейные и предварительно подписанные действия
+
+В Starknet релеер действует от имени пользователя через outside execution или отправляет сообщение SNIP-12, которое проверяет контракт. В Solana выбор зависит от того, что подписывает пользователь: точную транзакцию или намерение, которое проверяет ваша программа.
+
+| В Starknet | В Solana | Что подписывает пользователь |
+| --- | --- | --- |
+| Outside execution, пользователь онлайн | [Частичная подпись](/developers/docs/core/transactions/partial-signing) | Точная транзакция. Подпись истекает вместе с blockhash примерно через 30 секунд. |
+| Транзакция, подписанная сейчас и отправленная позже | [Durable nonce](/developers/docs/core/transactions/durable-nonces) | Точная транзакция. Остаётся действительной, пока nonce-аккаунт не будет обновлён. |
+| Сообщение SNIP-12, которое проверяет контракт, например permit или ордер | [Прекомпайл Ed25519](/developers/docs/migrate-to-solana/starknet/cryptography#verify-in-program) | Намерение, а не транзакция. Релеер собирает транзакцию, а ваша программа проверяет сообщение, срок действия и nonce или запись, блокирующую replay-атаки. |
+
+<Warning>
+
+**Ключи и адреса не переносятся**
+
+Адреса Starknet выводятся из class hash, а кошельки Solana — это keypair Ed25519. Вашим пользователям понадобятся новые кошельки, поэтому продумайте, как они будут забирать свои балансы. См. [перенос токена и пользователей](#move-token-and-users).
+
+</Warning>
+
+## Программы и развёртывание [#programs]
+
+[Программа](/developers/docs/core/programs) — это аккаунт, который хранит исполняемый код. У неё нет конструктора и хранилища. Каждая инструкция указывает аккаунты, которые читает и в которые пишет, а среда выполнения передаёт их:
+
+<Steps>
+<Step title="Поступает инструкция">
+
+В ней указаны ID программы, список аккаунтов и массив байтов instruction data.
+
+</Step>
+<Step title="Среда выполнения загружает аккаунты">
+
+Среда выполнения проверяет подписи и загружает каждый аккаунт, указанный в инструкции.
+
+</Step>
+<Step title="Программа выполняется">
+
+Одна точка входа получает ID программы, аккаунты и instruction data.
+
+</Step>
+<Step title="Изменения фиксируются">
+
+Среда выполнения сохраняет изменения аккаунтов, только если все инструкции выполнены успешно.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">Как среда выполнения исполняет инструкцию.</p>
+
+### Развёртывание
+
+В Starknet вы объявляете класс, а затем развёртываете экземпляр. В Solana вы развёртываете программу один раз и получаете ID программы. Протестируйте на локальном validator или в Devnet, прежде чем развёртывать в Mainnet.
+
+Для деплоя нужен keypair с пополненным балансом, так же как sncast требует аккаунт. Создайте его командой `solana-keygen new` и пополните на Devnet через [Solana Faucet](https://faucet.solana.com). См. [деплой программ](/developers/docs/programs/deploying).
+
+<CodeGroup>
+
+```bash title="Starknet"
+scarb build
+
+# Declare the class, then deploy an instance of it
+sncast --account my_account declare \
+  --network sepolia \
+  --contract-name Counter
+sncast --account my_account deploy \
+  --network sepolia \
+  --class-hash <CLASS_HASH>
+```
+
+```bash title="Solana"
+anchor build
+
+# Deploy the program once
+anchor program deploy --provider.cluster devnet
+```
+
+</CodeGroup>
+
+### Обновление
+
+Контракт Starknet обновляет себя вызовом `replace_class`. У программы Solana есть upgrade authority — адрес, которому разрешено развернуть новый код под тем же идентификатором программы. Чтобы обновить программу, разверните её снова. Данные аккаунтов не затрагиваются, поэтому при изменении структуры заранее продумайте миграцию существующих аккаунтов.
+
+Обновление меняет код для каждого аккаунта, которым владеет программа. Если ваши экземпляры Starknet обновлялись независимо, решите, у кого будет upgrade authority.
+
+Чтобы сделать программу неизменяемой, отзовите upgrade authority:
+
+```bash
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+### Фабрики
+
+Фабрика на Cairo вызывает `deploy_syscall` или Universal Deployer, чтобы создать контракт для каждого пула, рынка или пользователя. В Solana это превращается в инструкцию, которая создаёт аккаунт по адресу PDA. Адрес выводится из seeds, поэтому его можно вычислить до появления аккаунта — как контрфактический адрес в Starknet.
+
+Фабрика и контракт, который она развёртывает, обычно становятся одной программой. Если контрактам нужны разные upgrade authority, держите их в отдельных программах.
+
+Избегайте общего реестра или счётчика, в который пишет каждое создание. Транзакции, пишущие в один и тот же аккаунт, выполняются одна за другой, поэтому один изменяемый аккаунт сериализует все создания. Вместо этого клиенты могут получать список экземпляров через `getProgramAccounts` или индексатор.
+
+## Состояние и хранилище [#state]
+
+Хранилище Starknet — это словарь «ключ — значение», который растёт по мере записи. Состояние Solana хранится в аккаунтах, а размер каждого аккаунта вы выбираете при его создании.
+
+<Columns cols={2}>
+<Card title="Хранилище Starknet">
+
+- Растёт каждый раз, когда контракт записывает новую ячейку.
+- Каждая запись оплачивается в комиссии транзакции.
+- Остаётся в сети без депозита и без возможности вернуть затраты.
+- `StorePacking` экономит комиссии, упаковывая значения в меньшее число ячеек.
+
+</Card>
+<Card title="Аккаунты Solana">
+
+- Имеют фиксированный размер, который задаётся при создании и меняется только явным изменением размера.
+- Хранят депозит [rent](/developers/docs/core/rent), пропорциональный размеру.
+- Возвращают депозит вам, когда программа их закрывает.
+- Запись в них возможна только для программы-владельца.
+
+</Card>
+</Columns>
+
+<Columns cols={3}>
+<Card title="Максимальный размер аккаунта">
+
+**10 МиБ.** На аккаунт. Программа может владеть любым количеством аккаунтов.
+
+</Card>
+<Card title="Рост за одну инструкцию">
+
+**10 240 байт.** Максимум, на который аккаунт может вырасти за одну инструкцию.
+
+</Card>
+<Card title="Депозит">
+
+**Возвращаемый.** Вносит аккаунт, указанный в инструкции как плательщик, — часто пользователь.
+
+</Card>
+</Columns>
+
+### Проектирование аккаунтов
+
+- **Один аккаунт на пользователя или позицию.** Транзакции, пишущие в разные аккаунты, выполняются параллельно.
+- **Никаких неограниченных коллекций.** Бесконечно растущий список не поместится в один аккаунт. Выделите каждому элементу отдельный аккаунт.
+- **Решите, кто платит.** Плательщик инструкции вносит депозит за создаваемые ею аккаунты. Плательщик комиссии — нет, поэтому для пользователя со спонсором плательщиком должен быть спонсор. См. [оплату rent спонсором наряду с комиссиями](#accounts).
+- **Закрывайте то, что больше не нужно.** При закрытии аккаунта его депозит возвращается.
+- **Используйте zero-copy для больших структур.** [Zero-copy аккаунты](https://www.anchor-lang.com/docs/features/zero-copy) Anchor читают большие аккаунты без десериализации.
+
+## Транзакции, комиссии и лимиты [#transactions]
+
+[Транзакция](/developers/docs/core/transactions) Solana объединяет одну или несколько инструкций с подписями, которые их авторизуют. Каждая инструкция вызывает одну программу и перечисляет аккаунты, которые читает и в которые пишет.
+
+<Columns cols={2}>
+<Card title="Транзакция Starknet">
+
+- Выполняется через контракт аккаунта отправителя.
+- Упорядочивается по последовательному nonce аккаунта.
+- Задаёт лимиты ресурсов для L1 gas, L2 gas и L1 data gas.
+- Комиссии оплачиваются в STRK. Для других токенов нужен paymaster.
+
+</Card>
+<Card title="Транзакция Solana">
+
+- Содержит несколько инструкций и несколько подписантов.
+- Использует недавний blockhash и истекает через 150 блоков, примерно 30 секунд.
+- Перечисляет все аккаунты, которые читает или в которые пишет, до выполнения.
+- Комиссии оплачиваются в SOL. Плательщик комиссии не обязан быть пользователем.
+
+</Card>
+</Columns>
+
+<Columns cols={3}>
+<Card title="Базовая комиссия">
+
+**5 000 lamports.** Взимается за каждую подпись. 1 SOL — это 1 000 000 000 lamports.
+
+</Card>
+<Card title="Приоритетная комиссия">
+
+**Необязательная.** Лимит compute unit, умноженный на установленную вами цену. Играет роль чаевых.
+
+</Card>
+<Card title="Rent">
+
+**Возвращаемый депозит.** Вносится, когда инструкция создаёт аккаунт. См. [состояние и хранилище](#state).
+
+</Card>
+</Columns>
+
+### Ограничения, которые нужно учитывать при проектировании
+
+Solana ограничивает каждую транзакцию по размеру в байтах и по вычислительным единицам. Актуальные значения уточняйте в справочнике по [вычислительному бюджету](/developers/docs/core/fees/compute-budget).
+
+<Columns cols={3}>
+<Card title="Размер транзакции">
+
+**1 232 байта.** 4 096 байт в формате транзакций v1.
+
+</Card>
+<Card title="Вычисления на транзакцию">
+
+**1,4 млн вычислительных единиц.** По умолчанию — 200 000 на инструкцию, пока вы не запросите больше.
+
+</Card>
+<Card title="Глубина стека инструкций">
+
+**5.** Инструкция верхнего уровня плюс четыре вложенных вызова других программ. С [SIMD-0268](/developers/docs/core/cpi/cpi-execution) лимит равен 9.
+
+</Card>
+</Columns>
+
+### Ресурсоёмкие вычисления
+
+Доказуемое выполнение делает длительные вычисления доступными по стоимости в Starknet, поэтому математика AMM и игровая логика часто выполняются целиком ончейн. Заранее проверьте самую тяжёлую функцию на соответствие лимиту вычислений:
+
+- **Измерьте.** Логи транзакций показывают потраченные вычислительные единицы, а [Mollusk](/developers/docs/programs/testing/mollusk) позволяет замерять их в тестах.
+- **Разделите работу.** Распределите длинный цикл на несколько транзакций и сохраняйте прогресс в аккаунте.
+- **Вычисляйте офчейн, проверяйте ончейн.** Проверяйте подпись, доказательство Меркла или доказательство с нулевым разглашением вместо повторного выполнения вычислений.
+- **Используйте целочисленную математику.** Числа с плавающей точкой эмулируются программно, поэтому применяйте целые числа с фиксированной точкой. Для значений шире `u128` используйте 256-битный целочисленный тип из крейта, например [spl-math](https://docs.rs/spl-math).
+
+Полный список см. в разделе [ограничения программ](/developers/docs/programs/limitations).
+
+## Паттерны Cairo в Solana [#patterns]
+
+Большинству идиом Cairo есть эквивалент в Solana. Пользуйтесь этой таблицей, когда читаете контракт, который собираетесь портировать.
+
+| Cairo | Solana | Как это соотносится |
+| --- | --- | --- |
+| `Map<K, V>` | Program Derived Addresses | Выводите по одному адресу аккаунта на каждый ключ из seeds и храните значение в этом аккаунте. Отсутствующий ключ читается как ноль, но PDA должен существовать до записи в него. Создавайте его через `init` или через `init_if_needed` с проверкой, что аккаунт новый, прежде чем записывать начальное состояние. См. [аккаунты PDA](/developers/docs/core/pda/pda-accounts). |
+| `Vec` в хранилище | Ограниченный список, страницы или один аккаунт на элемент | Аккаунт не может расти безгранично. Храните список с фиксированной максимальной длиной в одном аккаунте, разбейте его на аккаунты-страницы, увеличивайте аккаунт с помощью `realloc` из Anchor или выделите каждому элементу собственный PDA. Клиенты получают список аккаунтов отдельных элементов через [`getProgramAccounts`](/developers/docs/rpc/http/getprogramaccounts), который возвращает их в произвольном порядке, поэтому, если порядок важен, храните индекс в каждом аккаунте. |
+| `StorePacking` | Типы полей, подобранные под размер каждого значения | Сериализация Borsh по умолчанию в Anchor записывает поля аккаунта подряд, без заполнения, поэтому упаковывать слоты не нужно. Zero-copy аккаунты используют раскладку C, которая может добавлять байты выравнивания. Размер аккаунта определяет депозит rent, поэтому выбирайте наименьший тип, подходящий для каждого значения. |
+| `get_caller_address()` | Аккаунты `Signer` | Укажите каждого обязательного подписанта как аккаунт и проверьте его. В транзакции их может быть несколько. |
+| `#[constructor]` | Инструкция initialize | Создайте и заполните аккаунты программы в отдельной инструкции и не допускайте её повторного запуска. |
+| `OwnableComponent` | Проверки подписанта и адреса | Храните в аккаунте адрес уполномоченной стороны и требуйте подпись с этого адреса. |
+| Диспетчеры | Cross-Program Invocations | Вызывайте другую программу, передавая нужные ей аккаунты. Транзакция должна перечислять их все. Программа может подписывать за свои PDA, так она перемещает токены, которые хранит. |
+| `replace_class` | Полномочия на обновление | Разверните новый код под тем же ID программы или удалите полномочия, чтобы сделать программу неизменяемой. Одна уполномоченная сторона обновляет код для всех аккаунтов, которыми владеет программа. |
+| `self.emit(...)` | Anchor `emit!` | [События](/developers/docs/programs/anchor-events) записываются в логи транзакций и не имеют индексируемых полей `#[key]`. Запроса по ключу в ончейне нет, поэтому индексируйте логи или читайте состояние аккаунтов. |
+| View-функции | Чтение аккаунтов на стороне клиента | Данные аккаунта общедоступны. Получайте и декодируйте их через RPC, не вызывая программу. Для значения, зависящего от состояния и времени, повторите вычисления в клиенте или симулируйте инструкцию, которая его возвращает. |
+| Защита от реентерабельности | Проверка аккаунтов и CPI | Среда выполнения не позволяет повторно войти в программу через другую программу. Проверяйте переданные вам аккаунты и ID программ. |
+| `assert(cond, 'msg')` | `require!` и `#[error_code]` | Определите enum ошибок и возвращайте его варианты. Неудачная инструкция откатывает всю транзакцию. |
+| `get_block_timestamp()` | Sysvar `Clock` | Время считывается через `Clock::get()?.unix_timestamp`, а slot — из той же структуры. Временная метка имеет тип `i64`, тогда как в Cairo — `u64`. |
+| `deploy_syscall` | Инструкция, создающая PDA | Создавайте аккаунт для каждого пула или рынка вместо контракта. |
+| Вызовы библиотек | Общий Rust-крейт | CPI всегда выполняется в контексте вызываемой программы. Чтобы переиспользовать логику с собственным состоянием, скомпилируйте её в свою программу. |
+| Интроспекция SRC5 | Проверки ID программы и владельца | Программы не сообщают о своих интерфейсах. Проверяйте ID вызываемой программы и владельца каждого аккаунта. |
+| `#[l1_handler]` | Программа моста или обмена сообщениями | Solana — это блокчейн уровня 1, поэтому отправлять сообщения в L1 некуда. Межсетевые вызовы идут через протокол обмена сообщениями. |
+
+### Map становятся PDA
+
+[Program Derived Address (PDA)](/developers/docs/core/pda) даёт поиск «ключ — значение», который предоставляет `Map`. Роль ключа играют seed, а аккаунт по выведенному адресу хранит значение.
+
+Выбор seed влияет и на клиент, вызывающий программу. TypeScript-клиент, сгенерированный с помощью [Codama](/developers/docs/programs/codama/clients), сам выводит адрес PDA для вызывающего, если каждый seed берётся из аккаунтов или аргументов инструкции. Если же seed читает поле, хранящееся в аккаунте, вызывающий выводит адрес в собственном коде, потому что сгенерированный клиент не загружает данные аккаунтов.
+
+<CodeGroup>
+
+```cairo title="Cairo"
+#[storage]
+struct Storage {
+    balances: Map<ContractAddress, u256>,
+}
+
+// write
+self.balances.entry(get_caller_address()).write(amount);
+// read
+self.balances.entry(address).read()
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+</CodeGroup>
+
+### Диспетчеры становятся CPI
+
+[Cross-Program Invocation (CPI)](/developers/docs/core/cpi) — это вызов одной программы другой. Здесь перевод токенов проходит через Token Program вместо диспетчера ERC20.
+
+<CodeGroup>
+
+```cairo title="Cairo"
+let token = IERC20Dispatcher { contract_address: token_address };
+token.transfer_from(get_caller_address(), recipient, amount);
+```
+
+```rust title="Rust with Anchor"
+let cpi_accounts = TransferChecked {
+    from: ctx.accounts.from.to_account_info(),
+    mint: ctx.accounts.mint.to_account_info(),
+    to: ctx.accounts.to.to_account_info(),
+    authority: ctx.accounts.owner.to_account_info(),
+};
+let cpi_ctx = CpiContext::new(ctx.accounts.token_program.key(), cpi_accounts);
+token_interface::transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+```
+
+</CodeGroup>
+
+### Контракты, которые хранят токены
+
+Контракт Cairo хранит токены как баланс ERC20 на собственном адресе. В Solana токены программы лежат в token account, authority которого — PDA. Token Program владеет каждым token account, а authority решает, кто может перемещать баланс. Чтобы отправить токены, программа подписывает за PDA, передавая его seed в `CpiContext::new_with_signer`. См. [CPI с подписантами PDA](/developers/docs/core/cpi/cpi-with-pda).
+
+<CodeGroup>
+
+```cairo title="Cairo"
+// The contract holds tokens at its own address and sends them out
+let token = IERC20Dispatcher { contract_address: self.token.read() };
+assert(token.transfer(recipient, amount), 'Transfer failed');
+```
+
+```rust title="Rust with Anchor"
+// Same transfer as above, but the vault PDA is the authority and the program signs for it
+let mint_key = ctx.accounts.mint.key();
+let signer_seeds: &[&[&[u8]]] = &[&[b"vault", mint_key.as_ref(), &[ctx.accounts.vault.bump]]];
+let cpi_accounts = TransferChecked {
+    from: ctx.accounts.vault_tokens.to_account_info(),
+    mint: ctx.accounts.mint.to_account_info(),
+    to: ctx.accounts.recipient_tokens.to_account_info(),
+    authority: ctx.accounts.vault.to_account_info(), // the PDA, not a user
+};
+let cpi_ctx = CpiContext::new_with_signer(
+    ctx.accounts.token_program.key(),
+    cpi_accounts,
+    signer_seeds, // the PDA's seeds stand in for its signature
+);
+token_interface::transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+```
+
+</CodeGroup>
+
+Какие аккаунты передать, выбирает тот, кто собирает транзакцию, поэтому структура аккаунтов инструкции проверяет каждый из них. Здесь хранилище должно находиться по своему выведенному адресу и принадлежать подписанту, а token account должен быть собственным token account хранилища для этого mint. Назначение проверяйте так же, например через `token::mint`. См. [ограничения аккаунтов](https://www.anchor-lang.com/docs/references/account-constraints) в Anchor.
+
+```rust
+#[derive(Accounts)]
+pub struct Withdraw<'info> {
+    pub authority: Signer<'info>,
+
+    // The vault sits at the address its seeds derive, and only its authority can withdraw
+    #[account(
+        seeds = [b"vault", mint.key().as_ref()],
+        bump = vault.bump,
+        has_one = authority,
+        has_one = mint,
+    )]
+    pub vault: Account<'info, Vault>,
+
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    // The vault's own token account for this mint
+    #[account(
+        mut,
+        associated_token::mint = mint,
+        associated_token::authority = vault,
+        associated_token::token_program = token_program,
+    )]
+    pub vault_tokens: InterfaceAccount<'info, TokenAccount>,
+
+    // The destination token account and the token program follow
+}
+```
+
+### Представления, вычисляющие значение
+
+В Starknet клиент читает любое представление через `starknet_call`: нода выполняет функцию на текущем состоянии, без транзакции. В Solana аналога нет. Данные аккаунтов открыты, поэтому для чтения сохранённого значения вызов программы не нужен, но программа выполняется только как инструкция внутри транзакции. Значение, выведенное из состояния и текущего времени, например размер вестинга, не поддерживается актуальным ни в одном аккаунте, поэтому есть два варианта:
+
+- **Повторить вычисления в клиенте.** Загрузите аккаунты и вычислите значение. Нужно одно чтение аккаунта, но программа и клиент должны использовать одну и ту же формулу.
+- **Симулировать инструкцию, возвращающую значение.** Логика остаётся в программе. Клиент оборачивает инструкцию в транзакцию и симулирует её: комиссия не взимается, состояние не меняется, проверка подписей пропускается, так что клиенту подписывать не нужно.
+
+В примерах показан второй вариант. В программе инструкция делает то же, что представление Cairo, и возвращает значение. В клиенте симуляция заменяет `starknet_call`. Прежде чем декодировать возвращаемые данные, проверьте результат на наличие ошибки. Среда выполнения отбрасывает из возвращаемых данных конечные нулевые байты, а если все байты нулевые — не возвращает их вовсе, поэтому дополните их до полной длины:
+
+<CodeGroup>
+
+```cairo title="Cairo"
+// A view: self is a read-only snapshot, and clients call it with starknet_call
+fn vested_amount(self: @ContractState) -> u256 {
+    let now = get_block_timestamp();
+    let start = self.start.read();
+    let duration = self.duration.read();
+    let elapsed = if now <= start { 0 } else { core::cmp::min(now - start, duration) };
+    self.total.read() * elapsed.into() / duration.into()
+}
+```
+
+```rust title="Rust with Anchor"
+// Anchor returns the value as the transaction's return data
+pub fn vested_amount(ctx: Context<VestedAmount>) -> Result<u64> {
+    let schedule = &ctx.accounts.schedule;
+    let now = Clock::get()?.unix_timestamp;
+    let elapsed = now.saturating_sub(schedule.start).clamp(0, schedule.duration);
+    let vested = (schedule.total as u128)
+        .checked_mul(elapsed as u128)
+        .and_then(|x| x.checked_div(schedule.duration as u128))
+        .ok_or(VestingError::MathOverflow)?;
+    Ok(vested as u64)
+}
+```
+
+</CodeGroup>
+
+<CodeGroup>
+
+```typescript title="starknet.js"
+// starknet_call runs the view without a transaction or a signature
+const vesting = new Contract({ abi, address: vestingAddress, providerOrAccount: provider });
+const vested = await vesting.call("vested_amount");
+```
+
+```typescript title="TypeScript with Kit"
+// Simulation skips signature checks, so compile the message without signing it.
+// Use any funded address as the fee payer. A simulation charges nothing.
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayer(feePayerAddress, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([vestedAmountInstruction], m),
+);
+const { value } = await rpc
+  .simulateTransaction(getBase64EncodedWireTransaction(compileTransaction(message)), {
+    encoding: "base64",
+  })
+  .send();
+if (value.err) {
+  throw new Error("Simulation failed: " + JSON.stringify(value.err));
+}
+const returnData = value.returnData;
+if (returnData && returnData.programId !== VESTING_PROGRAM_ADDRESS) {
+  throw new Error("Return data came from another program");
+}
+// Trailing zero bytes are dropped, so pad to the u64's 8 bytes. No return data means 0.
+const bytes = new Uint8Array(8);
+if (returnData) bytes.set(getBase64Encoder().encode(returnData.data[0]));
+const vested = getU64Decoder().decode(bytes);
+```
+
+</CodeGroup>
+
+## Перенос контракта Cairo [#port-a-contract]
+
+В этом руководстве переносится небольшой контракт для голосования. Версия на Cairo хранит владельца, набор кандидатов и количество голосов за каждого кандидата. Добавлять кандидатов может только владелец, а голосовать — любой:
+
+```cairo
+#[starknet::interface]
+pub trait IVoting<TContractState> {
+    fn add_candidate(ref self: TContractState, name: felt252);
+    fn vote(ref self: TContractState, name: felt252);
+    fn votes(self: @TContractState, name: felt252) -> u64;
+}
+
+#[starknet::contract]
+mod Voting {
+    use starknet::storage::{
+        Map, StoragePathEntry, StoragePointerReadAccess,
+        StoragePointerWriteAccess,
+    };
+    use starknet::{ContractAddress, get_caller_address};
+
+    #[storage]
+    struct Storage {
+        owner: ContractAddress,
+        is_candidate: Map<felt252, bool>,
+        votes: Map<felt252, u64>,
+    }
+
+    #[constructor]
+    fn constructor(ref self: ContractState, owner: ContractAddress) {
+        self.owner.write(owner);
+    }
+
+    #[abi(embed_v0)]
+    impl VotingImpl of super::IVoting<ContractState> {
+        fn add_candidate(ref self: ContractState, name: felt252) {
+            assert(get_caller_address() == self.owner.read(), 'Only owner');
+            self.is_candidate.entry(name).write(true);
+        }
+
+        fn vote(ref self: ContractState, name: felt252) {
+            assert(self.is_candidate.entry(name).read(), 'Unknown candidate');
+            let count = self.votes.entry(name).read();
+            self.votes.entry(name).write(count + 1);
+        }
+
+        fn votes(self: @ContractState, name: felt252) -> u64 {
+            self.votes.entry(name).read()
+        }
+    }
+}
+```
+
+<Steps>
+<Step title="Сопоставьте функции с инструкциями">
+
+Конструктор превращается в `initialize`, а две внешние функции — в инструкции. Каждая из них принимает контекст со списком своих аккаунтов. У `add_candidate` тело пустое, потому что всю работу выполняет его контекст.
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        ctx.accounts.config.owner = ctx.accounts.owner.key();
+        Ok(())
+    }
+
+    pub fn add_candidate(_ctx: Context<AddCandidate>, _name: String) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote(ctx: Context<Vote>, _name: String) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes = candidate.votes.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="Опишите аккаунты, в которых хранится состояние">
+
+Переменная хранилища `owner` становится аккаунтом `Config`. Два отображения сводятся к одному аккаунту `Candidate` на каждого кандидата. `InitSpace` вычисляет, сколько байт нужно каждому аккаунту.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Config {
+    pub owner: Pubkey,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes: u64,
+}
+```
+
+</Step>
+<Step title="Замените конструктор">
+
+`init` создаёт аккаунт config по адресу PDA, а `payer` вносит депозит rent. PDA с фиксированными seed можно создать только один раз, поэтому `initialize` нельзя запустить дважды. В отличие от конструктора, его первым может вызвать кто угодно, поэтому вызывайте его сразу после деплоя или сверяйте подписанта с известным адресом.
+
+```rust
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+
+    #[account(
+        init,
+        payer = owner,
+        space = 8 + Config::INIT_SPACE,
+        seeds = [b"config"],
+        bump
+    )]
+    pub config: Account<'info, Config>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Добавляйте кандидатов от имени владельца">
+
+Имя кандидата — это seed для PDA, поэтому каждому имени соответствует свой аккаунт. `has_one = owner` заменяет проверку `get_caller_address()`: инструкция завершается ошибкой, если подписант не совпадает с владельцем, сохранённым в config. Seed вмещает не более 32 байт, поэтому более длинные имена нужно хешировать.
+
+```rust
+#[derive(Accounts)]
+#[instruction(name: String)]
+pub struct AddCandidate<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+
+    #[account(seeds = [b"config"], bump, has_one = owner)]
+    pub config: Account<'info, Config>,
+
+    #[account(
+        init,
+        payer = owner,
+        space = 8 + Candidate::INIT_SPACE,
+        seeds = [b"candidate", name.as_bytes()],
+        bump
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Голосование">
+
+Отображения `is_candidate` больше нет. Если аккаунта кандидата не существует, транзакция завершается ошибкой ещё до запуска вашего кода. Этот порт сохраняет поведение оригинала и не ограничивает избирателей одним голосом. Чтобы добавить такое ограничение, создайте PDA с seed из избирателя и кандидата.
+
+```rust
+#[derive(Accounts)]
+#[instruction(name: String)]
+pub struct Vote<'info> {
+    #[account(mut, seeds = [b"candidate", name.as_bytes()], bump)]
+    pub candidate: Account<'info, Candidate>,
+}
+```
+
+</Step>
+<Step title="Сборка и тестирование">
+
+`anchor test` собирает программу и запускает её тесты. Пример теста для этой программы смотрите в разделе [тестирование](#testing).
+
+```bash
+anchor build
+anchor test
+```
+
+</Step>
+</Steps>
+
+<Note>
+
+**Что стало с view-функцией?**
+
+`votes` переезжает на клиент. Вычислите адрес кандидата по его имени, получите аккаунт через RPC и декодируйте его с помощью клиента, сгенерированного из [IDL](/developers/docs/programs/idls) программы. Для view, которая вычисляет значение на основе состояния, нужен другой подход. См. [view-функции, вычисляющие значение](#patterns).
+
+</Note>
+
+## Тестирование [#testing]
+
+Тесты Starknet Foundry пишутся на Cairo и выполняются в симулируемом блокчейне. Тесты Solana пишутся на Rust или TypeScript и загружают скомпилированную программу во встроенную VM, работающую в том же процессе. В новых проектах Anchor для тестирования используется [LiteSVM](/developers/docs/tools/litesvm). У большинства cheatcode есть аналог:
+
+| Starknet Foundry | Solana | Примечания |
+| --- | --- | --- |
+| `start_cheat_caller_address` | Подписывайте любым keypair | Тест свободно создаёт keypair, поэтому для действий от имени другого пользователя cheatcode не нужен. |
+| `start_cheat_block_timestamp` | LiteSVM `set_sysvar`, `warp_to_slot` | Установите часы или перейдите к нужному slot. |
+| `store`, `load` | LiteSVM `set_account`, `get_account` | Записывайте и читайте любой аккаунт напрямую. |
+| `mock_call` | LiteSVM `set_account` | Заранее загрузите аккаунт, который читает ваша программа, например price feed. |
+| Развёртывание mock-контракта ERC20 | [litesvm-token](/developers/docs/tools/litesvm/additional-crates/testing-with-spl-tokens) | Создаёт mint, token account и балансы — каждое одним вызовом. Версия должна совпадать с версией `litesvm`. |
+| `spy_events` | Логи транзакции | Результат транзакции включает её логи. |
+| `#[should_panic(expected: ...)]` | Проверьте код ошибки | Пользовательские ошибки Anchor — это 6000 плюс индекс варианта. Ошибки вызываемой программы несут код этой программы, а создание уже существующего аккаунта завершается ошибкой в System Program. |
+| Повторный вызов | LiteSVM `expire_blockhash` | LiteSVM отклоняет транзакцию, идентичную уже обработанной. Между ними сделайте blockhash устаревшим. |
+| Подпись с помощью `snforge_std::signature` | Инструкции Ed25519 | Включите Cargo-фичу LiteSVM `precompiles` (по умолчанию она отключена), иначе инструкции верификации завершатся ошибкой `InvalidProgramForExecution`. |
+| Fork-тестирование | [Surfpool](/developers/docs/tools/surfpool) | Локальная сеть, которая по запросу загружает аккаунты из mainnet. |
+| Фаззинг | [Trident](https://github.com/Ackee-Blockchain/trident) | Фаззер для программ Solana. |
+| Отчёты о gas | [Mollusk](/developers/docs/programs/testing/mollusk) | Замеряет вычислительные единицы (compute units) на каждую инструкцию. |
+
+Эти два теста проверяют одно и то же поведение контракта для голосования и его порта. Владелец добавляет кандидата, кто-то другой голосует, и счётчик равен 1.
+
+<CodeGroup>
+
+```cairo title="Starknet Foundry"
+use snforge_std::{
+    ContractClassTrait, DeclareResultTrait, declare, start_cheat_caller_address,
+    stop_cheat_caller_address,
+};
+use starknet::ContractAddress;
+use voting::{IVotingDispatcher, IVotingDispatcherTrait};
+
+#[test]
+fn owner_adds_a_candidate_and_anyone_votes() {
+    let owner: ContractAddress = 'owner'.try_into().unwrap();
+    let contract = declare("Voting").unwrap().contract_class();
+    let (address, _) = contract.deploy(@array![owner.into()]).unwrap();
+    let voting = IVotingDispatcher { contract_address: address };
+
+    // Pretend the next calls come from the owner
+    start_cheat_caller_address(address, owner);
+    voting.add_candidate('alice');
+    stop_cheat_caller_address(address);
+
+    voting.vote('alice');
+    assert(voting.votes('alice') == 1, 'wrong count');
+}
+```
+
+```rust title="Rust with LiteSVM"
+use {
+    anchor_lang::{
+        prelude::*, solana_program::instruction::Instruction, system_program,
+        InstructionData, ToAccountMetas,
+    },
+    litesvm::LiteSVM,
+    solana_keypair::Keypair,
+    solana_message::{Message, VersionedMessage},
+    solana_signer::Signer,
+    solana_transaction::versioned::VersionedTransaction,
+};
+
+// Build one instruction, sign it, and send it
+fn send(svm: &mut LiteSVM, signer: &Keypair, data: Vec<u8>, accounts: Vec<AccountMeta>) {
+    let ix = Instruction::new_with_bytes(voting::id(), &data, accounts);
+    let msg = Message::new_with_blockhash(&[ix], Some(&signer.pubkey()), &svm.latest_blockhash());
+    let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[signer]).unwrap();
+    svm.send_transaction(tx).unwrap();
+}
+
+#[test]
+fn owner_adds_a_candidate_and_anyone_votes() {
+    let owner = Keypair::new();
+    let voter = Keypair::new();
+    let name = "alice".to_string();
+    let config = Pubkey::find_program_address(&[b"config"], &voting::id()).0;
+    let candidate =
+        Pubkey::find_program_address(&[b"candidate", name.as_bytes()], &voting::id()).0;
+
+    let mut svm = LiteSVM::new();
+    svm.add_program_from_file(voting::id(), "../../target/deploy/voting.so").unwrap();
+    svm.airdrop(&owner.pubkey(), 1_000_000_000).unwrap();
+    svm.airdrop(&voter.pubkey(), 1_000_000_000).unwrap();
+
+    // Any keypair can sign in a test, so no caller cheatcode is needed
+    send(
+        &mut svm,
+        &owner,
+        voting::instruction::Initialize {}.data(),
+        voting::accounts::Initialize {
+            owner: owner.pubkey(),
+            config,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    );
+    send(
+        &mut svm,
+        &owner,
+        voting::instruction::AddCandidate { _name: name.clone() }.data(),
+        voting::accounts::AddCandidate {
+            owner: owner.pubkey(),
+            config,
+            candidate,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    );
+    send(
+        &mut svm,
+        &voter,
+        voting::instruction::Vote { _name: name }.data(),
+        voting::accounts::Vote { candidate }.to_account_metas(None),
+    );
+
+    // Read the account directly: there is no view function to call
+    let account = svm.get_account(&candidate).unwrap();
+    let state = voting::Candidate::try_deserialize(&mut account.data.as_slice()).unwrap();
+    assert_eq!(state.votes, 1);
+}
+```
+
+</CodeGroup>
+
+LiteSVM возвращает логи транзакции, но не декодирует события. Каждый вызов Anchor `emit!` записывает в лог строку `Program data:`, поэтому небольшая вспомогательная функция может декодировать события, а тест — проверять их так же, как с `spy_events`. Хелпер сопоставляет события только по дискриминатору, поэтому предполагается, что ни одна другая программа в транзакции не генерирует событие с тем же именем:
+
+<CodeGroup>
+
+```cairo title="Starknet Foundry"
+use snforge_std::{EventSpyAssertionsTrait, spy_events};
+
+let mut spy = spy_events();
+vault.deposit(100);
+spy.assert_emitted(@array![
+    (vault.contract_address, Vault::Event::Deposited(Vault::Deposited { user, amount: 100 })),
+]);
+```
+
+```rust title="Rust with LiteSVM"
+use base64::Engine;
+
+// Replaces spy_events: decode Anchor events from "Program data:" log lines
+fn events<E: AnchorDeserialize + Discriminator>(meta: &TransactionMetadata) -> Vec<E> {
+    meta.logs
+        .iter()
+        .filter_map(|line| line.strip_prefix("Program data: "))
+        .filter_map(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+        .filter(|bytes| bytes.starts_with(E::DISCRIMINATOR))
+        .map(|bytes| E::deserialize(&mut &bytes[E::DISCRIMINATOR.len()..]).unwrap())
+        .collect()
+}
+
+// In a test
+let deposits: Vec<Deposited> = events(&meta);
+assert_eq!(deposits[0].amount, 100);
+```
+
+</CodeGroup>
+
+## Токены и стандарты [#tokens]
+
+Токены Starknet следуют стандартам ERC, обычно через компоненты Cairo из OpenZeppelin. В Solana код токена не развёртывается: токен — это mint account в Token Program, а у каждого держателя есть token account. Руководства по Ethereum описывают каждый стандарт и без изменений применимы к порту на Cairo.
+
+<Columns cols={3}>
+<Card title="ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Взаимозаменяемые токены в виде mint и token account.
+
+</Card>
+<Card title="ERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+NFT как mint с метаданными.
+
+</Card>
+<Card title="ERC1155" href="/developers/docs/migrate-to-solana/ethereum/standards/erc1155">
+
+Коллекции мультитокенов.
+
+</Card>
+<Card title="ERC4626" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4626">
+
+Токенизированные хранилища с mint долей.
+
+</Card>
+<Card title="ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Paymaster и смарт-аккаунты.
+
+</Card>
+<Card title="EIP-712" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+Подпись типизированных данных, аналог SNIP-12.
+
+</Card>
+</Columns>
+
+### Token accounts
+
+- **Балансы контрактов переходят на token account, которыми управляют PDA.** Токены, которые хранил контракт, переходят на token account, чей authority — один из PDA вашей программы. См. [контракты, хранящие токены](#patterns).
+- **Получателям нужен аккаунт.** Баланс ERC20 существует для каждого адреса, но token account должен существовать до получения токенов. Создайте associated token account получателя в той же инструкции с помощью `init_if_needed`.
+- **Любой может создать associated token account.** Если ваша программа использует `init` для него, третья сторона может создать его первой, и инструкция завершится ошибкой. Используйте `init_if_needed`.
+
+<Warning>
+
+**Переработайте математику токенов**
+
+Токены Starknet обычно используют суммы `u256` с 18 знаками после запятой. Суммы токенов Solana — `u64`, а большинство mint используют 6 или 9 знаков. Сначала выберите число знаков для вашего mint, затем пересчитайте все константы и правила округления.
+
+</Warning>
+
+### Пересчёт арифметики с фиксированной точкой
+
+Аккумуляторы вознаграждений и процентов — самая частая математика для переноса. Этот пример переходит с `u256` с масштабом в 18 знаков на суммы `u64` с промежуточными значениями `u128` и масштабом в 12 знаков. Убедитесь, что наибольшее произведение, например `rate × elapsed × scale` или `balance × reward_per_token`, помещается в `u128` при вашем числе знаков. Если нет, используйте 256-битный тип.
+
+Меньший масштаб также влияет на округление. Малые балансы или короткие интервалы могут округляться до нуля, что меняет распределение заработка. Проверяемая арифметика предотвращает переполнение, но не дрейф округления, поэтому в тестах сравнивайте результаты с версией на Cairo на тех же входных данных:
+
+<CodeGroup>
+
+```cairo title="Cairo"
+const PRECISION: u256 = 1_000_000_000_000_000_000; // 1e18
+
+fn reward_per_token(self: @ContractState) -> u256 {
+    let total = self.total_staked.read();
+    let stored = self.reward_per_token_stored.read();
+    if total == 0 {
+        return stored;
+    }
+    let elapsed: u256 = (get_block_timestamp() - self.last_update.read()).into();
+    stored + elapsed * self.reward_rate.read() * PRECISION / total
+}
+```
+
+```rust title="Rust"
+pub const PRECISION: u128 = 1_000_000_000_000; // 1e12
+
+pub fn reward_per_token(pool: &Pool, now: i64) -> Result<u128> {
+    if pool.total_staked == 0 {
+        return Ok(pool.reward_per_token_stored);
+    }
+    // u64 amounts, u128 intermediates, checked at every step
+    let elapsed = now.saturating_sub(pool.last_update).max(0) as u128;
+    let added = elapsed
+        .checked_mul(pool.reward_rate as u128)
+        .and_then(|x| x.checked_mul(PRECISION))
+        .and_then(|x| x.checked_div(pool.total_staked as u128))
+        .ok_or(PoolError::MathOverflow)?;
+    pool.reward_per_token_stored
+        .checked_add(added)
+        .ok_or_else(|| PoolError::MathOverflow.into())
+}
+```
+
+</CodeGroup>
+
+## Инструментарий [#tooling]
+
+У большинства инструментов Starknet есть прямой аналог в Solana.
+
+| Инструмент Starknet | Аналог в Solana | Для чего использовать |
+| --- | --- | --- |
+| Scarb | Cargo с [Anchor CLI](/developers/docs/programs/anchor) | Сборка программ и управление зависимостями. |
+| Структура проекта | `Anchor.toml`, `programs/<name>/src/lib.rs` | Вместо `Scarb.toml` и `src/lib.cairo`. Создаётся командой `anchor init`. |
+| Starknet Foundry (snforge) | [LiteSVM](/developers/docs/tools/litesvm), [Mollusk](/developers/docs/programs/testing/mollusk) | Тесты программ. См. [тестирование](#testing). |
+| starknet-devnet, Katana | [Surfpool](/developers/docs/tools/surfpool), Solana Test Validator | Локальная сеть. Surfpool может форкать состояние mainnet, а его метод [`surfnet_timeTravel`](/developers/docs/tools/surfpool/rpc/cheatcodes) заменяет `devnet_increaseTime`. Он принимает временные метки в миллисекундах. |
+| sncast | Solana CLI | Развёртывание программ с помощью `anchor program deploy` или `solana program deploy` и отправка транзакций. |
+| starknet.js | [@solana/kit](https://github.com/anza-xyz/kit) | Создание, подписание и отправка транзакций из JavaScript. |
+| starknet-react, get-starknet | [Фронтенд-библиотеки Solana](/developers/docs/frontend) | Подключение кошельков через Wallet Standard. |
+| ABI контракта | [IDL](/developers/docs/programs/idls), [Codama](/developers/docs/programs/codama/clients) | JSON-описание программы. Codama генерирует по нему клиенты на TypeScript и Rust. Клиенты не декодируют события, поэтому декодируйте их с помощью дискриминаторов событий из IDL или используйте индексатор. |
+| Voyager, Starkscan | [Solana Explorer](https://explorer.solana.com/), [Solscan](https://solscan.io/) | Просмотр транзакций, аккаунтов и программ. |
+| Верификация контрактов | [Верифицированные сборки](/developers/docs/programs/verified-builds) | Подтверждение того, что развёрнутая программа соответствует исходному коду. |
+
+## Эквиваленты в экосистеме [#ecosystem]
+
+Для большинства интеграций достаточно заменить SDK. Прежде чем полагаться на проект, изучите его документацию и аудиты.
+
+| Что вы использовали | На Solana | Примечания |
+| --- | --- | --- |
+| AVNU, Ekubo | [Jupiter](https://developers.jup.ag/) | Агрегация и маршрутизация свопов через API. |
+| Vesu | [Kamino](https://kamino.com/) | Кредитные рынки. |
+| Pragma | [Pyth](https://docs.pyth.network/price-feeds) | Ценовые фиды. |
+| Cartridge vRNG | [MagicBlock VRF](https://docs.magicblock.gg/pages/verifiable-randomness-functions-vrfs/introduction/technical-details), [ORAO VRF](https://github.com/orao-network/solana-vrf) | Проверяемая случайность. |
+| Apibara, Torii | API индексации и стриминга от RPC-провайдеров | Подписка на логи программ и изменения аккаунтов. |
+| StarkGate, обмен сообщениями L1 | Сторонние мосты | USDC нативно перемещается между двумя сетями с помощью [Circle CCTP](https://developers.circle.com/cctp/concepts/supported-chains-and-domains). |
+| Активы для стейкинга BTC | [Bitcoin on Solana](/solutions/btcfi) | Wrapped BTC-активы, такие как cbBTC и WBTC. |
+| Storage proofs от Herodotus | Кросс-чейн-сообщения или оракул | На Solana пока нет работающего способа читать состояние другого блокчейна без доверия к посредникам, поэтому полагайтесь на заверенные сообщения. |
+
+### Игры, созданные на Dojo
+
+Игры на Dojo потребуют самой масштабной переработки, потому что меняются движок, индексатор и кошелёк. [MagicBlock](https://docs.magicblock.gg) — наиболее близкий стек на Solana. Его фреймворк BOLT следует той же модели entity-component-system, Ephemeral Rollups обеспечивают быстрые и недорогие игровые циклы с финализацией в Solana, а сессионные ключи заменяют сессии Cartridge Controller.
+
+## Приватность и криптография [#privacy]
+
+У каждого инструмента приватности Starknet есть аналог на Solana, но скрывают они не одно и то же. Подписи и хеши тоже различаются, поскольку примитивы Starknet построены на его собственном поле.
+
+<Columns cols={2}>
+<Card title="Приватность и ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Сравните, что скрывает каждый инструмент, и перенесите схему Noir.
+
+</Card>
+<Card title="Подписи и криптография" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+Проверяйте подписи в программе и заменяйте хеши и кривые Starknet.
+
+</Card>
+</Columns>
+
+## Перенос токена и пользователей [#move-token-and-users]
+
+Действующему токену и его держателям тоже нужен путь на Solana.
+
+<Steps>
+<Step title="Выберите способ переноса токена">
+
+Если обе сети продолжают работать, пустите токен через мост, чтобы предложение могло перемещаться в обе стороны. USDC перемещается нативно через [Circle CCTP](https://developers.circle.com/cctp/concepts/supported-chains-and-domains). Для собственного токена используйте мост, поддерживающий обе сети, например [Hyperlane](https://docs.hyperlane.xyz/) или [LayerZero](https://docs.layerzero.network/), и убедитесь, что маршрут Starknet → Solana доступен, прежде чем принимать окончательное решение. Если вы уходите со Starknet, сделайте снимок состояния и позвольте держателям забрать свои токены.
+
+</Step>
+<Step title="Создайте mint">
+
+[Создайте mint](/developers/docs/tokens/basics/create-mint) с количеством знаков после запятой (decimals), выбранным в разделе [о токенах](#tokens), и передайте mint authority мосту или программе клейма.
+
+</Step>
+<Step title="Привяжите старые аккаунты к новым кошелькам">
+
+Попросите каждого держателя подписать сообщение SNIP-12 со своего аккаунта Starknet, в котором указан его адрес Solana. Аккаунты Starknet — это контракты, поэтому восстановить публичный ключ из подписи нельзя. Проверяйте каждую подпись через функцию `is_valid_signature` аккаунта, например с помощью `verifyMessageInStarknet` в starknet.js.
+
+</Step>
+<Step title="Раздайте токены через Merkle-клейм">
+
+Опубликуйте корень Меркла списка получателей в программе-дистрибьюторе, чтобы каждый держатель забирал свои токены сам, а вам не пришлось отправлять тысячи переводов. [Дистрибьютор Jito](https://github.com/jito-foundation/distributor) — пример с открытым исходным кодом.
+
+</Step>
+<Step title="Оплатите первые транзакции">
+
+У новых пользователей нет SOL. Запустите [Kora](/developers/docs/tools/kora) или собственный fee payer, чтобы они могли сразу получать токены и совершать транзакции. Пусть спонсор также оплачивает rent — за token account и запись клейма, которые создаются при клейме. Дистрибьютор Jito списывает rent за запись клейма с получателя, поэтому для спонсируемого клейма нужна программа, допускающая отдельного плательщика. См. [как оплачивать rent, а не только комиссии](#accounts).
+
+</Step>
+</Steps>
+
+## Чек-лист безопасности [#security]
+
+На Solana вызывающая сторона сама управляет аккаунтами и instruction data, которые передаёт, поэтому большинство пунктов проверки связано с валидацией. Проверьте каждый из них, прежде чем развёртывать перенесённую программу.
+
+- Проверяйте владельца, адрес или PDA seeds и тип каждого аккаунта.
+- Требуйте, чтобы каждый authority был явным подписантом. Неявного `get_caller_address()` не существует.
+- Фиксируйте ID программ, которые вы вызываете, чтобы вызывающая сторона не могла подставить другую программу.
+- Отклоняйте дубликаты изменяемых аккаунтов там, где инструкция ожидает разные.
+- Защитите инструкции initialize от повторного выполнения.
+- Используйте арифметику с проверкой переполнения и убедитесь, что каждая сумма помещается в `u64` при новом количестве знаков после запятой.
+- Замените хеши Pedersen и Poseidon, от которых зависит ваша архитектура. См. [хеши](/developers/docs/migrate-to-solana/starknet/cryptography#hashes).
+- Если программа проверяет подпись с помощью предкомпилированной программы (precompile), убедитесь, что индекс инструкции в каждом смещении указывает на саму инструкцию проверки. См. [проверка подписи в программе](/developers/docs/migrate-to-solana/starknet/cryptography#verify-in-program).
+- Прочитайте руководство по [безопасности программ](/developers/docs/tools/security) и протестируйте подмену аккаунтов и подделку подписантов.
+
+## От layer 2 к layer 1 [#network]
+
+Starknet — это validity rollup: секвенсор упорядочивает транзакции, а Ethereum финализирует их после проверки доказательства. Solana — это layer 1, поэтому validator сами выполняют и финализируют транзакции.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- Секвенсор предварительно подтверждает транзакцию в течение нескольких секунд.
+- Транзакция становится окончательной, когда доказательство валидности фиксируется в Ethereum, на что уходят часы.
+- Контракты обмениваются сообщениями с Ethereum через основной контракт (core contract).
+- Активы поступают из Ethereum через StarkGate.
+
+</Card>
+<Card title="Solana">
+
+- Текущий лидер выполняет транзакцию и добавляет её в блок.
+- Validator голосуют, и блок становится окончательным примерно через 150 миллисекунд после его создания.
+- Уровня расчётов, которому нужно отправлять сообщения, нет. К другим сетям обращаются через мосты.
+- SOL и токены, такие как USDC, выпускаются нативно.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Выберите уровень подтверждения**
+
+Там, где сейчас вы проверяете `ACCEPTED_ON_L2` или `ACCEPTED_ON_L1`, передавайте в RPC-вызовы уровень [`commitment`](/developers/docs/core/transactions/confirmation). Используйте `finalized` перед выдачей средств или записью данных о расчётах.
+
+</Note>
+
+## Следующие шаги [#next-steps]
+
+<Columns cols={3}>
+<Card title="Приватность и ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Перенесите интеграции Tongo, STRK20 и Garaga.
+
+</Card>
+<Card title="Подписи и криптография" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+Проверяйте подписи и заменяйте хеши и кривые.
+
+</Card>
+<Card title="Быстрый старт" href="/developers/docs/quickstart" arrow>
+
+Отправьте свои первые транзакции в Solana.
+
+</Card>
+</Columns>
+
+## Начните разработку на Solana [#resources]
+
+<Columns cols={2}>
+<Card title="Быстрый старт" href="/developers/docs/quickstart" arrow>
+
+Отправьте свои первые транзакции в Solana из командной строки и из кода.
+
+</Card>
+<Card title="Основные концепции" href="/developers/docs/core" arrow>
+
+Справочник по аккаунтам, транзакциям, комиссиям, программам, PDA и CPI.
+
+</Card>
+<Card title="Anchor" href="/developers/docs/programs/anchor" arrow>
+
+Пишите, тестируйте и развёртывайте программы с помощью фреймворка Anchor.
+
+</Card>
+<Card title="Ресурсы для разработчиков" href="/developers" arrow>
+
+Здесь вы найдёте документацию, руководства, рецепты из cookbook, инструменты и каналы поддержки.
+
+</Card>
+</Columns>

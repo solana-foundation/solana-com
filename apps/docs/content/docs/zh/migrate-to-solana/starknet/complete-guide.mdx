@@ -1,0 +1,1271 @@
+---
+title: "面向 Starknet 开发者的 Solana 开发完整指南"
+sidebarTitle: "完整指南"
+description: "将 Starknet 上的 Cairo 合约、原生账户抽象、费用和工具对应到 Solana,并逐步将 Cairo 合约移植到 Anchor。"
+type: guide
+---
+
+Cairo 的写法本来就接近 Rust,而 Starknet 也已将合约代码与其实例分离。本指南将你的合约、账户、费用和工具与 Solana 一一对应,并逐步把 Cairo 合约移植到 Anchor。
+
+## 概览 [#at-a-glance]
+
+阅读时可将此表作为速查。每一行都将一个 Starknet 概念链接到介绍其 Solana 对应概念的章节。
+
+| 概念 | Starknet | Solana |
+| --- | --- | --- |
+| [状态](#mental-model) | 每个合约实例内部的存储 | 由程序拥有的数据账户 |
+| [代码](#programs) | 声明一个类,再部署为多个实例 | 程序,只部署一次,供所有人共享 |
+| [语言](#language) | Cairo | Rust,通常搭配 Anchor |
+| [用户账户](#accounts) | 拥有自身验证逻辑的账户合约 | keypair 账户。智能钱包是程序。 |
+| [代付费用](#accounts) | Paymaster 服务 | 任何签名者都可以作为费用支付方 |
+| [存储成本](#state) | 按每次写入付费。存储可自由增长。 | 每个账户一笔可退还的押金,需预先确定大小 |
+| [批处理](#transactions) | 通过账户合约执行 multicall | 一笔交易中包含多条指令 |
+| [计算](#transactions) | 经过证明的执行,以 gas 计量 | 每笔交易最多 140 万个计算单元 |
+| [费用](#transactions) | 资源上限,以 STRK 支付 | 基础费用和优先费用,以 SOL 支付 |
+| [签名](/developers/docs/migrate-to-solana/starknet/cryptography) | 取决于账户合约验证的内容,通常为 Stark 曲线 ECDSA | Ed25519,并提供 secp256k1 和 secp256r1 的预编译 |
+| [隐私](/developers/docs/migrate-to-solana/starknet/privacy) | Tongo、STRK20、Garaga | Confidential Balances、屏蔽池、Sunspot |
+| [最终性](#network) | 有效性证明在以太坊上结算后即为最终确认 | 约 150 毫秒 |
+
+## 思维模型:程序与账户 [#mental-model]
+
+账户模型是最大的变化。Starknet 合约实例将其存储保存在自己的地址上。Solana 程序是无状态的:它本身不存储任何内容,每条指令都会传入其读取和写入的账户。
+
+由于每笔交易都预先声明其账户,运行时会并行执行写入不同账户的交易。
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+**计数器合约**:一个地址同时保存类哈希和存储。
+
+- **类**:`increment()`
+- **存储**:`count`
+
+</Card>
+<Card title="Solana">
+
+**计数器程序**:`increment` 指令,无状态
+
+拥有:
+
+- **计数器账户**:`count`:3
+- **计数器账户**:`count`:12
+- **计数器账户**:`count`:40
+
+</Card>
+</Columns>
+
+<p className="sol-caption">两条链上的同一个计数器。一个 Solana 程序可以服务任意数量的计数器账户。</p>
+
+<CodeGroup>
+
+```cairo title="Cairo"
+#[starknet::interface]
+trait ICounter<TContractState> {
+    fn increment(ref self: TContractState);
+    fn get(self: @TContractState) -> u128;
+}
+
+#[starknet::contract]
+mod Counter {
+    use starknet::storage::{
+        StoragePointerReadAccess, StoragePointerWriteAccess,
+    };
+
+    #[storage]
+    struct Storage {
+        count: u128,
+    }
+
+    #[abi(embed_v0)]
+    impl CounterImpl of super::ICounter<ContractState> {
+        fn increment(ref self: ContractState) {
+            self.count.write(self.count.read() + 1);
+        }
+        fn get(self: @ContractState) -> u128 {
+            self.count.read()
+        }
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+</CodeGroup>
+
+<Note>
+
+**你已经习惯将代码与实例分离**
+
+在 Starknet 上,你只需声明一次类,然后部署它的多个实例。Solana 将这种分离更进一步:程序只部署一次,每个实例则是该程序拥有的一个数据账户。创建新实例是一笔交易,而不是一次部署。
+
+</Note>
+
+## 从 Cairo 到 Rust [#language]
+
+Cairo 的语法和所有权模型大量借鉴了 Rust,因此语言只是迁移中最小的一部分。大多数 Solana 程序使用 Rust 搭配 [Anchor](https://www.anchor-lang.com/) 编写,Anchor 会生成账户验证和序列化代码。
+
+<Columns cols={2}>
+<Card title="沿用的部分">
+
+- Trait、泛型、`Option`、`Result` 和模式匹配。
+- 所有权与移动。Rust 还增加了完整的借用检查器和生命周期。
+- 属性宏:`#[starknet::contract]` 变为 `#[program]`。
+
+</Card>
+<Card title="变化的部分">
+
+- 没有 `felt252`。请使用定宽整数和字节数组。
+- 没有 `#[storage]` 结构体。你需要定义账户类型,并按指令列出它们。
+- 没有组件。通过 Rust crate 共享代码,或调用已部署的程序。
+- 执行不经过证明。计算以计算单元计量,并对每笔交易设置上限。
+
+</Card>
+</Columns>
+
+| Cairo | Solana 上的 Rust | 说明 |
+| --- | --- | --- |
+| `felt252` | `u64`、`[u8; 32]` | 根据值的需要选择整数或字节类型。 |
+| `u256` | 代币数量使用 `u64` | 代币数量为 `u64`。参见[代币](#tokens)。 |
+| `ContractAddress` | `Pubkey` | 32 字节的地址。 |
+| `ByteArray` | `String` | 账户空间是固定的,因此要限制长度。 |
+
+## 账户与钱包 [#accounts]
+
+每个 Starknet 账户都是一个运行 `__validate__` 和 `__execute__` 的合约。在 Solana 上,钱包是使用 Ed25519 签名的 keypair,其交易格式支持批量调用和手续费代付。自定义签名规则(例如会话密钥和通行密钥)则由[智能钱包程序](/developers/docs/migrate-to-solana/ethereum/standards/erc4337)实现。
+
+| 在 Starknet 上 | 在 Solana 上 | 说明 |
+| --- | --- | --- |
+| Multicall | 在一笔交易中包含多条指令 | 具有原子性,无需账户合约参与。 |
+| Paymaster (SNIP-29) | [手续费支付方](/developers/docs/core/fees/fee-sponsorship) | 任何签名者都可以支付。[Kora](/developers/docs/tools/kora) 以服务形式提供代付功能,并支持使用 SPL 代币支付手续费。 |
+| 外部执行 (SNIP-9) | [部分签名](/developers/docs/core/transactions/partial-signing) | 用户签名后,中继器添加手续费支付方的签名,并在 blockhash 过期前提交。 |
+| 会话密钥 | 智能钱包或会话程序 | [Swig](https://build.onswig.com) 提供会话授权。[MagicBlock 会话密钥](https://docs.magicblock.gg/pages/tools/session-keys/introduction)可将临时密钥的权限限定在你的程序范围内。 |
+| 通行密钥 | [secp256r1 预编译程序](/developers/docs/core/programs/precompiles) | 钱包程序在链上验证通行密钥签名。 |
+| 多签与守护者 | 多签程序 | [Squads](https://developers.squads.so) 是常见的选择。 |
+| 账户部署 | 无 | 新的 keypair 可以立即签名。只有在支付自身的手续费或 rent 时才需要 SOL。 |
+| 类型化数据签名 (SNIP-12) | 链下消息签名 | 该模式请参阅 [EIP-712 指南](/developers/docs/migrate-to-solana/ethereum/standards/eip712)。 |
+
+### 批量调用并代付手续费
+
+此示例实现了 Starknet 上通过 paymaster 进行 multicall 的效果:由 `feePayer` 支付费用,一笔交易包含两条指令。它是从[手续费代付](/developers/docs/core/fees/fee-sponsorship)示例中精简而来的,完整示例中包含导入和初始设置。
+
+```typescript
+// The fee payer signs and pays for every transaction this client sends
+const client = await createClient()
+  .use(payer(feePayer))
+  .use(solanaRpc({ rpcUrl, rpcSubscriptionsUrl }))
+  .use(tokenProgram());
+
+// Two instructions in one atomic transaction: create a mint, then mint to the sender
+const createMintIx = await client.token.instructions.createMint({
+  newMint: mint,
+  decimals: 2,
+  mintAuthority: sender.address,
+});
+const mintToSenderIx = await client.token.instructions.mintToATA({
+  mint: mint.address,
+  owner: sender.address,
+  mintAuthority: sender,
+  amount: 100n,
+  decimals: 2,
+});
+
+await client.sendTransaction([createMintIx, mintToSenderIx]);
+```
+
+### 同时代付 rent 和手续费
+
+Starknet 的 paymaster 会承担整笔交易的费用。而 Solana 的手续费支付方只承担交易手续费。指令所创建账户的 rent 由 `payer = …` 中指定的账户支付。如果该账户是用户,没有 SOL 的用户就无法调用该指令。请在程序中为指令设置单独的 payer 账户,这样赞助方就可以为其签名:
+
+```rust
+#[derive(Accounts)]
+pub struct OpenPosition<'info> {
+    // Pays rent for the accounts this instruction creates. A sponsor can sign here.
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    // The position belongs to the user, who signs but pays nothing
+    pub user: Signer<'info>,
+
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + Position::INIT_SPACE,
+        seeds = [b"position", user.key().as_ref()],
+        bump
+    )]
+    pub position: Account<'info, Position>,
+
+    pub system_program: Program<'info, System>,
+}
+```
+
+### 中继与预签名操作
+
+在 Starknet 上,中继器通过外部执行代表用户操作,或提交由合约校验的 SNIP-12 消息。在 Solana 上,请根据用户签名的内容进行选择:是确切的交易,还是由你的程序校验的意图。
+
+| 在 Starknet 上 | 在 Solana 上 | 用户签名的内容 |
+| --- | --- | --- |
+| 外部执行,用户在线 | [部分签名](/developers/docs/core/transactions/partial-signing) | 确切的交易。签名会随 blockhash 过期,约 30 秒后失效。 |
+| 现在签名、稍后提交的交易 | [Durable nonce](/developers/docs/core/transactions/durable-nonces) | 确切的交易。在 nonce 账户推进之前一直有效。 |
+| 由合约校验的 SNIP-12 消息,例如 permit 或订单 | [Ed25519 预编译程序](/developers/docs/migrate-to-solana/starknet/cryptography#verify-in-program) | 是意图,而非交易。中继器负责构建交易,你的程序负责校验消息、过期时间,以及防止重放的 nonce 或记录。 |
+
+<Warning>
+
+**密钥和地址无法沿用**
+
+Starknet 地址由 class hash 派生,而 Solana 钱包是 Ed25519 keypair。你的用户需要新的钱包,因此请规划好他们如何领取余额。请参阅[迁移你的代币和用户](#move-token-and-users)。
+
+</Warning>
+
+## 程序与部署 [#programs]
+
+[程序](/developers/docs/core/programs)是存放可执行代码的账户。它没有构造函数,也没有存储。每条指令都会指明它要读取和写入的账户,并由运行时传入这些账户:
+
+<Steps>
+<Step title="指令到达">
+
+指令会指明一个程序 ID、一个账户列表,以及一个 instruction data 字节数组。
+
+</Step>
+<Step title="运行时加载账户">
+
+运行时会检查签名,并加载指令列出的所有账户。
+
+</Step>
+<Step title="程序执行">
+
+唯一的入口点会接收程序 ID、账户和 instruction data。
+
+</Step>
+<Step title="提交更改">
+
+只有所有指令都执行成功,运行时才会保留对账户的更改。
+
+</Step>
+</Steps>
+
+<p className="sol-caption">运行时执行指令的方式。</p>
+
+### 部署
+
+在 Starknet 上,你需要先声明 class,再部署实例。在 Solana 上,你只需部署一次程序,即可获得程序 ID。请先在本地 validator 或 Devnet 上测试,然后再部署到 Mainnet。
+
+部署需要一个已充值的 keypair,因为 sncast 需要一个账户。使用 `solana-keygen new` 创建,并在 Devnet 上通过 [Solana Faucet](https://faucet.solana.com) 为其充值。参见[部署程序](/developers/docs/programs/deploying)。
+
+<CodeGroup>
+
+```bash title="Starknet"
+scarb build
+
+# Declare the class, then deploy an instance of it
+sncast --account my_account declare \
+  --network sepolia \
+  --contract-name Counter
+sncast --account my_account deploy \
+  --network sepolia \
+  --class-hash <CLASS_HASH>
+```
+
+```bash title="Solana"
+anchor build
+
+# Deploy the program once
+anchor program deploy --provider.cluster devnet
+```
+
+</CodeGroup>
+
+### 升级
+
+Starknet 合约通过调用 `replace_class` 来升级自身。Solana 程序则有一个升级权限(upgrade authority),即允许向同一程序 ID 部署新代码的地址。再次部署即可升级。账户数据不会受到影响,因此如果布局发生变化,需要规划现有账户如何迁移。
+
+升级会更改该程序所拥有的每个账户所使用的代码。如果你的 Starknet 实例过去是各自独立升级的,请决定由谁持有该权限。
+
+要使程序不可变,请移除该权限:
+
+```bash
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+### 工厂
+
+Cairo 工厂合约会调用 `deploy_syscall` 或 Universal Deployer,为每个资金池、市场或用户创建一个合约。在 Solana 上,这对应为一条在 PDA 处创建账户的指令。地址由 seeds 派生,因此可以在账户存在之前就计算出来,就像 Starknet 上的反事实地址(counterfactual address)一样。
+
+工厂及其部署的合约通常会合并为一个程序。如果合约需要不同的升级权限,请将它们放在不同的程序中。
+
+避免使用每次创建都要写入的共享注册表或计数器。写入同一账户的交易会依次执行,因此一个可写账户会使所有创建操作串行化。客户端可以改用 `getProgramAccounts` 或索引器来列出实例。
+
+## 状态与存储 [#state]
+
+Starknet 存储是一个会随着写入而增长的键值映射。Solana 的状态保存在账户中,账户的大小由你在创建时选定。
+
+<Columns cols={2}>
+<Card title="Starknet 存储">
+
+- 每当合约写入新的存储槽时就会增长。
+- 每次写入都通过交易手续费支付。
+- 永久保留在链上,没有押金,也无法收回成本。
+- `StorePacking` 通过将值装入更少的存储槽来节省费用。
+
+</Card>
+<Card title="Solana 账户">
+
+- 大小固定,在创建时设定,只能通过显式调整大小来更改。
+- 按大小比例持有 [rent](/developers/docs/core/rent) 押金。
+- 程序关闭账户时,押金会退还给你。
+- 只有拥有该账户的程序才能写入。
+
+</Card>
+</Columns>
+
+<Columns cols={3}>
+<Card title="账户大小上限">
+
+**10 MiB。** 每个账户的上限。一个程序可以拥有任意数量的账户。
+
+</Card>
+<Card title="每条指令的增长量">
+
+**10,240 字节。** 单条指令中账户最多可增长的大小。
+
+</Card>
+<Card title="押金">
+
+**可退还。** 由指令中指定为 payer 的账户支付,通常是用户。
+
+</Card>
+</Columns>
+
+### 设计账户
+
+- **每个用户或每个仓位一个账户。** 写入不同账户的交易可以并行执行。
+- **不要使用无界集合。** 无限增长的列表无法放进一个账户。请为每个条目单独创建账户。
+- **决定由谁付款。** 指令的 payer 会为其创建的账户支付押金。手续费支付方(fee payer)则不会,因此受资助的用户需要将资助方设为 payer。参见[除手续费外还要代付 rent](#accounts)。
+- **关闭不再需要的账户。** 关闭账户会退还其押金。
+- **大型布局请使用 zero-copy。** Anchor 的 [zero-copy 账户](https://www.anchor-lang.com/docs/features/zero-copy)无需反序列化即可读取大型账户。
+
+## 交易、费用与限制 [#transactions]
+
+Solana [交易](/developers/docs/core/transactions)将一条或多条指令与授权这些指令的签名打包在一起。每条指令调用一个程序,并列出它读取和写入的账户。
+
+<Columns cols={2}>
+<Card title="Starknet 交易">
+
+- 通过发送者的账户合约执行。
+- 按账户的顺序 nonce 排序。
+- 为 L1 gas、L2 gas 和 L1 data gas 设置资源上限。
+- 以 STRK 支付费用。使用其他代币需要 paymaster。
+
+</Card>
+<Card title="Solana 交易">
+
+- 携带多条指令和多个签名者。
+- 使用最近的 blockhash,在 150 个区块后过期,约 30 秒。
+- 在执行前列出其读取或写入的所有账户。
+- 以 SOL 支付费用。手续费支付方不必是用户。
+
+</Card>
+</Columns>
+
+<Columns cols={3}>
+<Card title="基础费用">
+
+**5,000 lamports。** 按每个签名收取。1 SOL 等于 1,000,000,000 lamports。
+
+</Card>
+<Card title="优先费">
+
+**可选。** 计算单元上限乘以你设定的单价。其作用相当于小费。
+
+</Card>
+<Card title="Rent">
+
+**可退还的押金。** 在指令创建账户时支付。参见 [状态与存储](#state)。
+
+</Card>
+</Columns>
+
+### 设计时需要考虑的限制
+
+Solana 对每笔交易的字节数和计算单元数设有上限。请在 [计算预算](/developers/docs/core/fees/compute-budget) 参考文档中确认当前数值。
+
+<Columns cols={3}>
+<Card title="交易大小">
+
+**1,232 字节。** 使用 v1 交易格式时为 4,096 字节。
+
+</Card>
+<Card title="每笔交易的计算量">
+
+**140 万个计算单元。** 在你申请更多之前，默认每条指令为 200,000 个。
+
+</Card>
+<Card title="指令栈深度">
+
+**5。** 即顶层指令加上四层对其他程序的嵌套调用。使用 [SIMD-0268](/developers/docs/core/cpi/cpi-execution) 后，上限为 9。
+
+</Card>
+</Columns>
+
+### 高强度计算
+
+经过证明的执行让 Starknet 上的长时间计算变得经济可行，因此 AMM 数学运算和游戏逻辑通常可以完全在链上运行。请尽早对照计算上限检查你最耗费算力的函数：
+
+- **测量。** 交易日志会报告已使用的计算单元，[Mollusk](/developers/docs/programs/testing/mollusk) 可在测试中对其进行基准测试。
+- **拆分工作。** 将一个长循环分散到多笔交易中执行，并将进度存储在账户里。
+- **链下计算，链上验证。** 验证签名、Merkle 证明或零知识证明，而不是重复执行计算。
+- **使用整数运算。** 浮点数是通过软件模拟的，因此请使用定点整数。对于超过 `u128` 范围的值，请使用 [spl-math](https://docs.rs/spl-math) 等 crate 中的 256 位整数类型。
+
+完整列表请参见 [程序限制](/developers/docs/programs/limitations)。
+
+## Solana 上的 Cairo 模式 [#patterns]
+
+大多数 Cairo 惯用写法在 Solana 上都有对应的实现。在阅读你打算移植的合约时，可以参考这张对照表。
+
+| Cairo | Solana | 映射方式 |
+| --- | --- | --- |
+| `Map<K, V>` | Program Derived Address | 根据 seed 为每个键派生一个账户地址，并将值存储在该账户中。缺失的键读取为零，但 PDA 必须先存在才能写入。请使用 `init` 创建它，或使用 `init_if_needed`，并在写入初始状态之前检查该账户是新建的。参见 [PDA 账户](/developers/docs/core/pda/pda-accounts)。 |
+| 存储 `Vec` | 有界列表、分页，或每个条目一个账户 | 账户不能无限增长。你可以将最大长度固定的列表保存在一个账户中，将其拆分到多个分页账户，使用 Anchor 的 `realloc` 扩容账户，或为每个条目分配独立的 PDA。客户端可通过 [`getProgramAccounts`](/developers/docs/rpc/http/getprogramaccounts) 列出每个条目对应的账户，但返回顺序不固定，因此如果顺序很重要，请在每个账户中存储索引。 |
+| `StorePacking` | 根据每个值调整大小的字段类型 | Anchor 默认的 Borsh 序列化会将账户字段首尾相连地写入，不含填充，因此没有需要打包的存储槽。零拷贝账户使用 C 布局，可能会添加对齐填充。账户大小决定 rent 押金，所以请为每个值选择能容纳它的最小类型。 |
+| `get_caller_address()` | `Signer` 账户 | 将每个必需的签名者列为账户并进行检查。一笔交易可以有多个签名者。 |
+| `#[constructor]` | initialize 指令 | 在专用指令中创建并填充程序的账户，并阻止该指令被执行两次。 |
+| `OwnableComponent` | 签名者与地址检查 | 将权限方的地址存储在账户中，并要求该地址签名。 |
+| Dispatcher | Cross-Program Invocations | 携带被调用程序所需的账户去调用另一个程序。交易必须列出所有这些账户。程序可以为它的 PDA 签名，这正是它转移自己持有的代币的方式。 |
+| `replace_class` | 升级权限 | 将新代码部署到同一个程序 ID，或移除升级权限使程序不可变。同一个升级权限可为该程序拥有的所有账户升级代码。 |
+| `self.emit(...)` | Anchor `emit!` | [事件](/developers/docs/programs/anchor-events) 会写入交易日志，且没有带索引的 `#[key]` 字段。链上无法按键查询，因此请为日志建立索引，或读取账户状态。 |
+| 视图函数 | 客户端账户读取 | 账户数据是公开的。无需调用程序，即可通过 RPC 获取并解码。对于由状态和时间计算得出的值，可以在客户端重复该计算，或模拟一条返回该值的指令。 |
+| 重入保护 | 账户与 CPI 验证 | 运行时会阻止程序通过另一个程序被重入。请验证传入的账户和程序 ID。 |
+| `assert(cond, 'msg')` | `require!` 和 `#[error_code]` | 定义一个错误枚举并返回其变体。指令失败会回滚整个交易。 |
+| `get_block_timestamp()` | `Clock` sysvar | 使用 `Clock::get()?.unix_timestamp` 读取时间,并从同一结构体中读取 slot。该时间戳是 `i64`,而 Cairo 中是 `u64`。 |
+| `deploy_syscall` | 创建 PDA 的指令 | 为每个资金池或市场创建一个账户,而不是一个合约。 |
+| 库调用 | 共享的 Rust crate | CPI 始终在被调用程序的上下文中运行。若要针对自己的状态复用逻辑,请将其编译进程序。 |
+| SRC5 内省 | 程序 ID 和所有者检查 | 程序不会报告其接口。请检查你所调用的程序 ID 以及每个账户的所有者。 |
+| `#[l1_handler]` | 桥接或消息传递程序 | Solana 本身就是 layer 1,因此没有可发送消息的 L1。跨链调用通过消息传递协议完成。 |
+
+### Map 转换为 PDA
+
+[Program Derived Address (PDA)](/developers/docs/core/pda) 提供了 `Map` 所具备的键到值查找功能。seed 就是键,派生地址处的账户保存值。
+
+seed 的选择也会影响调用该程序的客户端。当每个 seed 都来自指令的账户或参数时,使用 [Codama](/developers/docs/programs/codama/clients) 生成的 TypeScript 客户端会为调用方派生 PDA 的地址。如果某个 seed 读取的是账户中存储的字段,则调用方需要在自己的代码中派生该地址,因为生成的客户端不会获取账户数据。
+
+<CodeGroup>
+
+```cairo title="Cairo"
+#[storage]
+struct Storage {
+    balances: Map<ContractAddress, u256>,
+}
+
+// write
+self.balances.entry(get_caller_address()).write(amount);
+// read
+self.balances.entry(address).read()
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+</CodeGroup>
+
+### Dispatcher 转换为 CPI
+
+[Cross-Program Invocation (CPI)](/developers/docs/core/cpi) 指一个程序调用另一个程序。这里的代币转账通过 Token Program 完成,取代了 ERC20 dispatcher。
+
+<CodeGroup>
+
+```cairo title="Cairo"
+let token = IERC20Dispatcher { contract_address: token_address };
+token.transfer_from(get_caller_address(), recipient, amount);
+```
+
+```rust title="Rust with Anchor"
+let cpi_accounts = TransferChecked {
+    from: ctx.accounts.from.to_account_info(),
+    mint: ctx.accounts.mint.to_account_info(),
+    to: ctx.accounts.to.to_account_info(),
+    authority: ctx.accounts.owner.to_account_info(),
+};
+let cpi_ctx = CpiContext::new(ctx.accounts.token_program.key(), cpi_accounts);
+token_interface::transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+```
+
+</CodeGroup>
+
+### 持有代币的合约
+
+Cairo 合约将代币作为其自身地址上的 ERC20 余额持有。在 Solana 上,程序的代币存放在授权方为某个 PDA 的 token account 中。Token Program 拥有每个 token account,而授权方决定谁可以转移余额。要转出代币,程序通过将其 seed 传给 `CpiContext::new_with_signer` 来为该 PDA 签名。参见 [使用 PDA 签名者的 CPI](/developers/docs/core/cpi/cpi-with-pda)。
+
+<CodeGroup>
+
+```cairo title="Cairo"
+// The contract holds tokens at its own address and sends them out
+let token = IERC20Dispatcher { contract_address: self.token.read() };
+assert(token.transfer(recipient, amount), 'Transfer failed');
+```
+
+```rust title="Rust with Anchor"
+// Same transfer as above, but the vault PDA is the authority and the program signs for it
+let mint_key = ctx.accounts.mint.key();
+let signer_seeds: &[&[&[u8]]] = &[&[b"vault", mint_key.as_ref(), &[ctx.accounts.vault.bump]]];
+let cpi_accounts = TransferChecked {
+    from: ctx.accounts.vault_tokens.to_account_info(),
+    mint: ctx.accounts.mint.to_account_info(),
+    to: ctx.accounts.recipient_tokens.to_account_info(),
+    authority: ctx.accounts.vault.to_account_info(), // the PDA, not a user
+};
+let cpi_ctx = CpiContext::new_with_signer(
+    ctx.accounts.token_program.key(),
+    cpi_accounts,
+    signer_seeds, // the PDA's seeds stand in for its signature
+);
+token_interface::transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+```
+
+</CodeGroup>
+
+构建交易的人决定传入哪些账户,因此指令的账户结构体会检查每一个账户。在这里,vault 必须位于其派生地址,并且属于签名者,而 token account 必须是该 vault 针对该 mint 的专属账户。目标账户也要用同样的方式检查,例如使用 `token::mint`。参见 Anchor 的 [账户约束](https://www.anchor-lang.com/docs/references/account-constraints)。
+
+```rust
+#[derive(Accounts)]
+pub struct Withdraw<'info> {
+    pub authority: Signer<'info>,
+
+    // The vault sits at the address its seeds derive, and only its authority can withdraw
+    #[account(
+        seeds = [b"vault", mint.key().as_ref()],
+        bump = vault.bump,
+        has_one = authority,
+        has_one = mint,
+    )]
+    pub vault: Account<'info, Vault>,
+
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    // The vault's own token account for this mint
+    #[account(
+        mut,
+        associated_token::mint = mint,
+        associated_token::authority = vault,
+        associated_token::token_program = token_program,
+    )]
+    pub vault_tokens: InterfaceAccount<'info, TokenAccount>,
+
+    // The destination token account and the token program follow
+}
+```
+
+### 计算值的视图
+
+在 Starknet 上,客户端通过 `starknet_call` 读取任意视图:节点针对当前状态运行该函数,无需交易。Solana 没有等价机制。账户数据是公开的,因此读取已存储的值无需调用程序,但程序只能作为交易中的指令运行。由状态和当前时间推导出的值(例如已归属的数额)并不会在任何账户中保持最新,因此你有两种选择:
+
+- **在客户端重复计算。** 获取账户并计算该值。这只需一次账户读取,但程序和客户端必须保持相同的公式。
+- **模拟返回该值的指令。** 逻辑保留在程序中。客户端将指令包装进交易并进行模拟,这不收取费用、不更改状态,并且跳过签名检查,因此客户端无需签名。
+
+示例展示的是第二种方案。在程序中,由一条指令完成 Cairo 视图所做的事并返回该值。在客户端中,由模拟取代 `starknet_call`。解码返回数据之前,请先检查结果是否有错误。运行时会丢弃返回数据末尾的零字节,并在所有字节均为零时将其省略,因此请将其填充回完整长度:
+
+<CodeGroup>
+
+```cairo title="Cairo"
+// A view: self is a read-only snapshot, and clients call it with starknet_call
+fn vested_amount(self: @ContractState) -> u256 {
+    let now = get_block_timestamp();
+    let start = self.start.read();
+    let duration = self.duration.read();
+    let elapsed = if now <= start { 0 } else { core::cmp::min(now - start, duration) };
+    self.total.read() * elapsed.into() / duration.into()
+}
+```
+
+```rust title="Rust with Anchor"
+// Anchor returns the value as the transaction's return data
+pub fn vested_amount(ctx: Context<VestedAmount>) -> Result<u64> {
+    let schedule = &ctx.accounts.schedule;
+    let now = Clock::get()?.unix_timestamp;
+    let elapsed = now.saturating_sub(schedule.start).clamp(0, schedule.duration);
+    let vested = (schedule.total as u128)
+        .checked_mul(elapsed as u128)
+        .and_then(|x| x.checked_div(schedule.duration as u128))
+        .ok_or(VestingError::MathOverflow)?;
+    Ok(vested as u64)
+}
+```
+
+</CodeGroup>
+
+<CodeGroup>
+
+```typescript title="starknet.js"
+// starknet_call runs the view without a transaction or a signature
+const vesting = new Contract({ abi, address: vestingAddress, providerOrAccount: provider });
+const vested = await vesting.call("vested_amount");
+```
+
+```typescript title="TypeScript with Kit"
+// Simulation skips signature checks, so compile the message without signing it.
+// Use any funded address as the fee payer. A simulation charges nothing.
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayer(feePayerAddress, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([vestedAmountInstruction], m),
+);
+const { value } = await rpc
+  .simulateTransaction(getBase64EncodedWireTransaction(compileTransaction(message)), {
+    encoding: "base64",
+  })
+  .send();
+if (value.err) {
+  throw new Error("Simulation failed: " + JSON.stringify(value.err));
+}
+const returnData = value.returnData;
+if (returnData && returnData.programId !== VESTING_PROGRAM_ADDRESS) {
+  throw new Error("Return data came from another program");
+}
+// Trailing zero bytes are dropped, so pad to the u64's 8 bytes. No return data means 0.
+const bytes = new Uint8Array(8);
+if (returnData) bytes.set(getBase64Encoder().encode(returnData.data[0]));
+const vested = getU64Decoder().decode(bytes);
+```
+
+</CodeGroup>
+
+## 移植 Cairo 合约 [#port-a-contract]
+
+本教程移植一个小型投票合约。Cairo 版本会存储所有者、候选人集合以及每位候选人的得票数。只有所有者可以添加候选人,任何人都可以投票:
+
+```cairo
+#[starknet::interface]
+pub trait IVoting<TContractState> {
+    fn add_candidate(ref self: TContractState, name: felt252);
+    fn vote(ref self: TContractState, name: felt252);
+    fn votes(self: @TContractState, name: felt252) -> u64;
+}
+
+#[starknet::contract]
+mod Voting {
+    use starknet::storage::{
+        Map, StoragePathEntry, StoragePointerReadAccess,
+        StoragePointerWriteAccess,
+    };
+    use starknet::{ContractAddress, get_caller_address};
+
+    #[storage]
+    struct Storage {
+        owner: ContractAddress,
+        is_candidate: Map<felt252, bool>,
+        votes: Map<felt252, u64>,
+    }
+
+    #[constructor]
+    fn constructor(ref self: ContractState, owner: ContractAddress) {
+        self.owner.write(owner);
+    }
+
+    #[abi(embed_v0)]
+    impl VotingImpl of super::IVoting<ContractState> {
+        fn add_candidate(ref self: ContractState, name: felt252) {
+            assert(get_caller_address() == self.owner.read(), 'Only owner');
+            self.is_candidate.entry(name).write(true);
+        }
+
+        fn vote(ref self: ContractState, name: felt252) {
+            assert(self.is_candidate.entry(name).read(), 'Unknown candidate');
+            let count = self.votes.entry(name).read();
+            self.votes.entry(name).write(count + 1);
+        }
+
+        fn votes(self: @ContractState, name: felt252) -> u64 {
+            self.votes.entry(name).read()
+        }
+    }
+}
+```
+
+<Steps>
+<Step title="将函数映射为指令">
+
+构造函数变为 `initialize`,两个外部函数变为指令。每个指令都接收一个列出其账户的上下文。`add_candidate` 的函数体为空,因为所有工作都由它的上下文完成。
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        ctx.accounts.config.owner = ctx.accounts.owner.key();
+        Ok(())
+    }
+
+    pub fn add_candidate(_ctx: Context<AddCandidate>, _name: String) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote(ctx: Context<Vote>, _name: String) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes = candidate.votes.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="定义保存状态的账户">
+
+`owner` 存储变量变为 `Config` 账户。两个映射合并为每位候选人对应一个 `Candidate` 账户。`InitSpace` 会计算每个账户所需的字节数。
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Config {
+    pub owner: Pubkey,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes: u64,
+}
+```
+
+</Step>
+<Step title="替换构造函数">
+
+`init` 在某个 PDA 上创建 config 账户,`payer` 为其 rent 押金付款。使用固定 seed 的 PDA 只能创建一次,因此 `initialize` 不能运行两次。与构造函数不同,任何人都可以抢先调用它,所以请在部署后立即调用,或者对照已知地址检查签名者。
+
+```rust
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+
+    #[account(
+        init,
+        payer = owner,
+        space = 8 + Config::INIT_SPACE,
+        seeds = [b"config"],
+        bump
+    )]
+    pub config: Account<'info, Config>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="以所有者身份添加候选人">
+
+候选人名称是 PDA 的 seed,因此每个名称都会派生出各自的账户。`has_one = owner` 取代了 `get_caller_address()` 断言:除非签名者与 config 中存储的所有者一致,否则该指令会失败。一个 seed 最多容纳 32 字节,因此较长的名称需要先做哈希。
+
+```rust
+#[derive(Accounts)]
+#[instruction(name: String)]
+pub struct AddCandidate<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+
+    #[account(seeds = [b"config"], bump, has_one = owner)]
+    pub config: Account<'info, Config>,
+
+    #[account(
+        init,
+        payer = owner,
+        space = 8 + Candidate::INIT_SPACE,
+        seeds = [b"candidate", name.as_bytes()],
+        bump
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="投票">
+
+`is_candidate` 映射已不再需要。如果候选人账户不存在,交易会在您的代码运行之前失败。此移植版本保留了原合约的行为,不限制每位投票者只能投一票。若要实现这一点,请创建一个以投票者和候选人为 seed 的 PDA。
+
+```rust
+#[derive(Accounts)]
+#[instruction(name: String)]
+pub struct Vote<'info> {
+    #[account(mut, seeds = [b"candidate", name.as_bytes()], bump)]
+    pub candidate: Account<'info, Candidate>,
+}
+```
+
+</Step>
+<Step title="构建与测试">
+
+`anchor test` 会构建程序并运行其测试。有关此程序的测试示例,请参阅[测试](#testing)。
+
+```bash
+anchor build
+anchor test
+```
+
+</Step>
+</Steps>
+
+<Note>
+
+**视图函数怎么办?**
+
+`votes` 移到了客户端。根据候选人名称派生其地址,通过 RPC 获取该账户,再使用由程序的 [IDL](/developers/docs/programs/idls) 生成的客户端对其解码。需要根据状态计算值的视图则要采用其他方法。请参阅[计算值的视图](#patterns)。
+
+</Note>
+
+## 测试 [#testing]
+
+Starknet Foundry 的测试用 Cairo 编写,并在模拟链上运行。Solana 的测试用 Rust 或 TypeScript 编写,并将编译后的程序加载到进程内虚拟机中。新的 Anchor 项目使用 [LiteSVM](/developers/docs/tools/litesvm) 进行测试。大多数 cheatcode 都有对应的功能:
+
+| Starknet Foundry | Solana | 说明 |
+| --- | --- | --- |
+| `start_cheat_caller_address` | 使用任意 keypair 签名 | 测试可以随意创建 keypair,因此无需 cheatcode 即可以其他用户的身份执行操作。 |
+| `start_cheat_block_timestamp` | LiteSVM `set_sysvar`、`warp_to_slot` | 设置时钟或跳转到指定 slot。 |
+| `store`、`load` | LiteSVM `set_account`、`get_account` | 直接写入和读取任意账户。 |
+| `mock_call` | LiteSVM `set_account` | 预先加载程序要读取的账户,例如价格源。 |
+| 部署 ERC20 mock | [litesvm-token](/developers/docs/tools/litesvm/additional-crates/testing-with-spl-tokens) | 每次调用即可创建 mint account、token account 和余额。其版本需与 `litesvm` 保持一致。 |
+| `spy_events` | 交易日志 | 交易结果中包含其日志。 |
+| `#[should_panic(expected: ...)]` | 断言错误码 | Anchor 的自定义错误码为 6000 加上变体的索引。来自被调用程序的错误会带有该程序的错误码,而创建已存在的账户会在 System Program 中失败。 |
+| 重复调用 | LiteSVM `expire_blockhash` | LiteSVM 会拒绝与已处理交易完全相同的交易。请在两次交易之间让 blockhash 过期。 |
+| 使用 `snforge_std::signature` 签名 | Ed25519 指令 | 请启用 LiteSVM 的 `precompiles` Cargo 特性(默认关闭),否则验证指令会因 `InvalidProgramForExecution` 而失败。 |
+| 分叉测试 | [Surfpool](/developers/docs/tools/surfpool) | 按需获取主网账户的本地网络。 |
+| 模糊测试 | [Trident](https://github.com/Ackee-Blockchain/trident) | 适用于 Solana 程序的模糊测试工具。 |
+| Gas 报告 | [Mollusk](/developers/docs/programs/testing/mollusk) | 对每个指令的计算单元进行基准测试。 |
+
+这两个测试针对投票合约及其移植版本检查相同的行为:所有者添加一位候选人,其他人投票,得票数为 1。
+
+<CodeGroup>
+
+```cairo title="Starknet Foundry"
+use snforge_std::{
+    ContractClassTrait, DeclareResultTrait, declare, start_cheat_caller_address,
+    stop_cheat_caller_address,
+};
+use starknet::ContractAddress;
+use voting::{IVotingDispatcher, IVotingDispatcherTrait};
+
+#[test]
+fn owner_adds_a_candidate_and_anyone_votes() {
+    let owner: ContractAddress = 'owner'.try_into().unwrap();
+    let contract = declare("Voting").unwrap().contract_class();
+    let (address, _) = contract.deploy(@array![owner.into()]).unwrap();
+    let voting = IVotingDispatcher { contract_address: address };
+
+    // Pretend the next calls come from the owner
+    start_cheat_caller_address(address, owner);
+    voting.add_candidate('alice');
+    stop_cheat_caller_address(address);
+
+    voting.vote('alice');
+    assert(voting.votes('alice') == 1, 'wrong count');
+}
+```
+
+```rust title="Rust with LiteSVM"
+use {
+    anchor_lang::{
+        prelude::*, solana_program::instruction::Instruction, system_program,
+        InstructionData, ToAccountMetas,
+    },
+    litesvm::LiteSVM,
+    solana_keypair::Keypair,
+    solana_message::{Message, VersionedMessage},
+    solana_signer::Signer,
+    solana_transaction::versioned::VersionedTransaction,
+};
+
+// Build one instruction, sign it, and send it
+fn send(svm: &mut LiteSVM, signer: &Keypair, data: Vec<u8>, accounts: Vec<AccountMeta>) {
+    let ix = Instruction::new_with_bytes(voting::id(), &data, accounts);
+    let msg = Message::new_with_blockhash(&[ix], Some(&signer.pubkey()), &svm.latest_blockhash());
+    let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[signer]).unwrap();
+    svm.send_transaction(tx).unwrap();
+}
+
+#[test]
+fn owner_adds_a_candidate_and_anyone_votes() {
+    let owner = Keypair::new();
+    let voter = Keypair::new();
+    let name = "alice".to_string();
+    let config = Pubkey::find_program_address(&[b"config"], &voting::id()).0;
+    let candidate =
+        Pubkey::find_program_address(&[b"candidate", name.as_bytes()], &voting::id()).0;
+
+    let mut svm = LiteSVM::new();
+    svm.add_program_from_file(voting::id(), "../../target/deploy/voting.so").unwrap();
+    svm.airdrop(&owner.pubkey(), 1_000_000_000).unwrap();
+    svm.airdrop(&voter.pubkey(), 1_000_000_000).unwrap();
+
+    // Any keypair can sign in a test, so no caller cheatcode is needed
+    send(
+        &mut svm,
+        &owner,
+        voting::instruction::Initialize {}.data(),
+        voting::accounts::Initialize {
+            owner: owner.pubkey(),
+            config,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    );
+    send(
+        &mut svm,
+        &owner,
+        voting::instruction::AddCandidate { _name: name.clone() }.data(),
+        voting::accounts::AddCandidate {
+            owner: owner.pubkey(),
+            config,
+            candidate,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    );
+    send(
+        &mut svm,
+        &voter,
+        voting::instruction::Vote { _name: name }.data(),
+        voting::accounts::Vote { candidate }.to_account_metas(None),
+    );
+
+    // Read the account directly: there is no view function to call
+    let account = svm.get_account(&candidate).unwrap();
+    let state = voting::Candidate::try_deserialize(&mut account.data.as_slice()).unwrap();
+    assert_eq!(state.votes, 1);
+}
+```
+
+</CodeGroup>
+
+LiteSVM 会返回交易的日志，但不会解码事件。每次 Anchor `emit!` 都会写入一行 `Program data:` 日志，因此可以用一个简短的辅助函数来解码事件，让测试像使用 `spy_events` 那样对事件进行断言。该辅助函数仅通过 discriminator 匹配事件，因此假定交易中没有其他程序发出同名事件：
+
+<CodeGroup>
+
+```cairo title="Starknet Foundry"
+use snforge_std::{EventSpyAssertionsTrait, spy_events};
+
+let mut spy = spy_events();
+vault.deposit(100);
+spy.assert_emitted(@array![
+    (vault.contract_address, Vault::Event::Deposited(Vault::Deposited { user, amount: 100 })),
+]);
+```
+
+```rust title="Rust with LiteSVM"
+use base64::Engine;
+
+// Replaces spy_events: decode Anchor events from "Program data:" log lines
+fn events<E: AnchorDeserialize + Discriminator>(meta: &TransactionMetadata) -> Vec<E> {
+    meta.logs
+        .iter()
+        .filter_map(|line| line.strip_prefix("Program data: "))
+        .filter_map(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+        .filter(|bytes| bytes.starts_with(E::DISCRIMINATOR))
+        .map(|bytes| E::deserialize(&mut &bytes[E::DISCRIMINATOR.len()..]).unwrap())
+        .collect()
+}
+
+// In a test
+let deposits: Vec<Deposited> = events(&meta);
+assert_eq!(deposits[0].amount, 100);
+```
+
+</CodeGroup>
+
+## 代币与标准 [#tokens]
+
+Starknet 代币遵循 ERC 标准，通常通过 OpenZeppelin 的 Cairo 组件实现。在 Solana 上，你无需部署代币代码：代币是 Token Program 下的一个 mint account，每个持有者都有一个 token account。以太坊指南涵盖了各项标准，并且可以原样适用于 Cairo 移植版本。
+
+<Columns cols={3}>
+<Card title="ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+以 mint 和 token account 表示的同质化代币。
+
+</Card>
+<Card title="ERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+以带有元数据的 mint 表示的 NFT。
+
+</Card>
+<Card title="ERC1155" href="/developers/docs/migrate-to-solana/ethereum/standards/erc1155">
+
+多代币合集。
+
+</Card>
+<Card title="ERC4626" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4626">
+
+带有份额 mint 的代币化金库。
+
+</Card>
+<Card title="ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Paymaster 与智能账户。
+
+</Card>
+<Card title="EIP-712" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+类型化数据签名，对应 SNIP-12。
+
+</Card>
+</Columns>
+
+### Token accounts
+
+- **合约余额转移到由 PDA 控制的 token account。** 合约原先持有的代币会转入一个 token account，其 authority 为你程序的某个 PDA。请参阅[持有代币的合约](#patterns)。
+- **接收方需要一个账户。** ERC20 余额对每个地址都存在，但 token account 必须先存在，才能接收代币。请在同一条指令中使用 `init_if_needed` 创建接收方的 associated token account。
+- **任何人都可以创建 associated token account。** 如果你的程序对其使用 `init`，第三方可能抢先创建，导致该指令失败。请使用 `init_if_needed`。
+
+<Warning>
+
+**重构你的代币数学运算**
+
+Starknet 代币通常使用 18 位小数的 `u256` 数额。Solana 的代币数额为 `u64`，大多数 mint 使用 6 或 9 位小数。请先为你的 mint 选定小数位数，然后重新缩放每个常量和舍入规则。
+
+</Warning>
+
+### 重新缩放定点数运算
+
+奖励和利息累加器是最常需要移植的数学逻辑。此处的示例从使用 18 位小数缩放的 `u256`，改为使用 `u64` 数额、`u128` 中间值和 12 位小数缩放。请检查最大的乘积（例如 `rate × elapsed × scale` 或 `balance × reward_per_token`）在你选用的小数位数下是否能放入 `u128`。如果放不下，请使用 256 位类型。
+
+更小的缩放比例也会改变舍入结果。较小的余额或较短的时间间隔可能舍入为零，从而改变各方的收益归属。检查型数学运算只能防止溢出，无法防止舍入漂移，因此请在测试中使用相同的输入，将结果与 Cairo 版本进行比较：
+
+<CodeGroup>
+
+```cairo title="Cairo"
+const PRECISION: u256 = 1_000_000_000_000_000_000; // 1e18
+
+fn reward_per_token(self: @ContractState) -> u256 {
+    let total = self.total_staked.read();
+    let stored = self.reward_per_token_stored.read();
+    if total == 0 {
+        return stored;
+    }
+    let elapsed: u256 = (get_block_timestamp() - self.last_update.read()).into();
+    stored + elapsed * self.reward_rate.read() * PRECISION / total
+}
+```
+
+```rust title="Rust"
+pub const PRECISION: u128 = 1_000_000_000_000; // 1e12
+
+pub fn reward_per_token(pool: &Pool, now: i64) -> Result<u128> {
+    if pool.total_staked == 0 {
+        return Ok(pool.reward_per_token_stored);
+    }
+    // u64 amounts, u128 intermediates, checked at every step
+    let elapsed = now.saturating_sub(pool.last_update).max(0) as u128;
+    let added = elapsed
+        .checked_mul(pool.reward_rate as u128)
+        .and_then(|x| x.checked_mul(PRECISION))
+        .and_then(|x| x.checked_div(pool.total_staked as u128))
+        .ok_or(PoolError::MathOverflow)?;
+    pool.reward_per_token_stored
+        .checked_add(added)
+        .ok_or_else(|| PoolError::MathOverflow.into())
+}
+```
+
+</CodeGroup>
+
+## 工具链 [#tooling]
+
+大多数 Starknet 工具都能在 Solana 上找到直接对应的工具。
+
+| Starknet 工具 | Solana 对应工具 | 用途 |
+| --- | --- | --- |
+| Scarb | Cargo 搭配 [Anchor CLI](/developers/docs/programs/anchor) | 构建程序并管理依赖项。 |
+| 项目结构 | `Anchor.toml`、`programs/<name>/src/lib.rs` | 取代 `Scarb.toml` 和 `src/lib.cairo`。由 `anchor init` 创建。 |
+| Starknet Foundry (snforge) | [LiteSVM](/developers/docs/tools/litesvm)、[Mollusk](/developers/docs/programs/testing/mollusk) | 程序测试。请参阅[测试](#testing)。 |
+| starknet-devnet、Katana | [Surfpool](/developers/docs/tools/surfpool)、Solana Test Validator | 本地网络。Surfpool 可以分叉主网状态，其 [`surfnet_timeTravel`](/developers/docs/tools/surfpool/rpc/cheatcodes) 方法可替代 `devnet_increaseTime`。该方法接受以毫秒为单位的时间戳。 |
+| sncast | Solana CLI | 使用 `anchor program deploy` 或 `solana program deploy` 部署程序，并发送交易。 |
+| starknet.js | [@solana/kit](https://github.com/anza-xyz/kit) | 通过 JavaScript 构建、签名并发送交易。 |
+| starknet-react、get-starknet | [Solana 前端库](/developers/docs/frontend) | 通过 Wallet Standard 连接钱包。 |
+| 合约 ABI | [IDL](/developers/docs/programs/idls)、[Codama](/developers/docs/programs/codama/clients) | 程序的 JSON 描述。Codama 可据此生成 TypeScript 和 Rust 客户端。这些客户端不会解码事件，因此请使用 IDL 中的事件 discriminator 来解码，或使用索引器。 |
+| Voyager、Starkscan | [Solana Explorer](https://explorer.solana.com/)、[Solscan](https://solscan.io/) | 查看交易、账户和程序。 |
+| 合约验证 | [可验证构建](/developers/docs/programs/verified-builds) | 证明已部署的程序与其源代码一致。 |
+
+## 生态系统对应项 [#ecosystem]
+
+大多数集成只需替换 SDK。依赖某个项目之前,请先查看其文档和审计报告。
+
+| 你之前使用的 | 在 Solana 上 | 备注 |
+| --- | --- | --- |
+| AVNU、Ekubo | [Jupiter](https://developers.jup.ag/) | 通过 API 实现兑换聚合与路由。 |
+| Vesu | [Kamino](https://kamino.com/) | 借贷市场。 |
+| Pragma | [Pyth](https://docs.pyth.network/price-feeds) | 价格数据源。 |
+| Cartridge vRNG | [MagicBlock VRF](https://docs.magicblock.gg/pages/verifiable-randomness-functions-vrfs/introduction/technical-details)、[ORAO VRF](https://github.com/orao-network/solana-vrf) | 可验证随机数。 |
+| Apibara、Torii | RPC 提供商的索引与流式 API | 订阅程序日志和账户变更。 |
+| StarkGate、L1 消息传递 | 第三方跨链桥 | USDC 可通过 [Circle CCTP](https://developers.circle.com/cctp/concepts/supported-chains-and-domains) 在两条链之间原生转移。 |
+| BTC 质押资产 | [Bitcoin on Solana](/solutions/btcfi) | cbBTC、WBTC 等封装的 BTC 资产。 |
+| Herodotus 存储证明 | 跨链消息传递或预言机 | Solana 上尚无可用的无需信任方式来读取另一条链的状态,因此请依赖经过认证的消息。 |
+
+### 使用 Dojo 构建的游戏
+
+Dojo 游戏需要重写的部分最多,因为引擎、索引器和钱包都要更换。[MagicBlock](https://docs.magicblock.gg) 是 Solana 上最接近的技术栈。其 BOLT 框架遵循相同的实体-组件-系统模型,Ephemeral Rollups 可提供快速、低成本且最终结算到 Solana 的游戏循环,会话密钥(session keys)则取代 Cartridge Controller 会话。
+
+## 隐私与密码学 [#privacy]
+
+Starknet 的每个隐私工具在 Solana 上都有对应工具,但它们隐藏的内容并不相同。签名和哈希也有所不同,因为 Starknet 的原语建立在其自有的有限域之上。
+
+<Columns cols={2}>
+<Card title="隐私与 ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+比较各工具隐藏的内容,并移植 Noir 电路。
+
+</Card>
+<Card title="签名与密码学" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+在程序中验证签名,并替换 Starknet 的哈希和曲线。
+
+</Card>
+</Columns>
+
+## 迁移你的代币和用户 [#move-token-and-users]
+
+已上线的代币及其持有者同样需要一条通往 Solana 的路径。
+
+<Steps>
+<Step title="选择代币跨链的方式">
+
+如果两条链都继续运行,请桥接代币,使供应量可以双向流动。USDC 可通过 [Circle CCTP](https://developers.circle.com/cctp/concepts/supported-chains-and-domains) 原生转移。对于你自己的代币,请使用同时支持两条链的跨链桥,例如 [Hyperlane](https://docs.hyperlane.xyz/) 或 [LayerZero](https://docs.layerzero.network/),并在投入之前确认 Starknet 到 Solana 的路线。如果你要离开 Starknet,请先做快照,再让持有者领取。
+
+</Step>
+<Step title="创建 mint">
+
+[创建 mint](/developers/docs/tokens/basics/create-mint),使用你在[代币](#tokens)中选定的小数位数,并将 mint 权限授予跨链桥或领取程序。
+
+</Step>
+<Step title="将旧账户关联到新钱包">
+
+请每位持有者用其 Starknet 账户签署一条 SNIP-12 消息,消息中写明其 Solana 地址。Starknet 账户是合约,因此无法从签名中恢复公钥。请针对该账户的 `is_valid_signature` 函数逐一验证,例如使用 starknet.js 中的 `verifyMessageInStarknet`。
+
+</Step>
+<Step title="通过 Merkle 领取进行分发">
+
+在分发程序中发布领取名单的 Merkle 根,让每位持有者自行领取代币,这样你就无需发送数千笔转账。[Jito 的分发程序](https://github.com/jito-foundation/distributor)就是一个开源示例。
+
+</Step>
+<Step title="代付首批交易">
+
+新用户没有 SOL。请运行 [Kora](/developers/docs/tools/kora) 或你自己的手续费支付方,让他们能立即领取和交易。也请让代付方支付 rent,包括一次领取所创建的 token account 和领取记录的 rent。Jito 的分发程序会向领取者收取领取记录的 rent,因此代付领取需要使用支持单独付款方的程序。参见[除手续费外也代付 rent](#accounts)。
+
+</Step>
+</Steps>
+
+## 安全检查清单 [#security]
+
+在 Solana 上,调用方控制其传入的账户和 instruction data,因此大多数审查项都与验证有关。部署移植后的程序之前,请逐项检查。
+
+- 验证每个账户的所有者、地址或 PDA seeds,以及类型。
+- 要求每个权限方都作为显式签名者。不存在隐式的 `get_caller_address()`。
+- 固定你所调用的程序 ID,以防调用方替换程序。
+- 当指令要求账户相互独立时,拒绝重复的可变账户。
+- 防止初始化指令被执行两次。
+- 使用带检查的数学运算,并确认在新的小数位数下每个金额都能放入 `u64`。
+- 替换你的设计所依赖的 Pedersen 和 Poseidon 哈希。参见[哈希](/developers/docs/migrate-to-solana/starknet/cryptography#hashes)。
+- 如果程序通过预编译指令验证签名,请确认每个偏移量的指令索引都指向验证指令本身。参见[在程序中验证签名](/developers/docs/migrate-to-solana/starknet/cryptography#verify-in-program)。
+- 请阅读[程序安全](/developers/docs/tools/security)指南,并测试账户替换和签名者欺骗。
+
+## 从 Layer 2 到 Layer 1 [#network]
+
+Starknet 是一种有效性 rollup:排序器(sequencer)负责对交易排序,证明验证通过后由以太坊最终确认交易。Solana 是 Layer 1,因此由 validator 自行执行并最终确认交易。
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- 排序器会在几秒内预确认交易。
+- 有效性证明在以太坊上完成结算后,交易才最终确定,这需要数小时。
+- 合约通过核心合约与以太坊交换消息。
+- 资产通过 StarkGate 从以太坊转入。
+
+</Card>
+<Card title="Solana">
+
+- 当前的 leader 执行交易并将其加入区块。
+- validator 进行投票,区块在生成后约 150 毫秒即最终确定。
+- 不存在需要向其传递消息的结算层。其他链通过跨链桥连接。
+- SOL 以及 USDC 等代币均为原生发行。
+
+</Card>
+</Columns>
+
+<Note>
+
+**选择确认级别**
+
+如果你目前检查的是 `ACCEPTED_ON_L2` 或 `ACCEPTED_ON_L1`,请在 RPC 调用中传入 [`commitment`](/developers/docs/core/transactions/confirmation) 级别。在释放资金或写入结算记录之前,请使用 `finalized`。
+
+</Note>
+
+## 后续步骤 [#next-steps]
+
+<Columns cols={3}>
+<Card title="隐私与 ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+移植 Tongo、STRK20 和 Garaga 集成。
+
+</Card>
+<Card title="签名与密码学" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+验证签名,并替换哈希和曲线。
+
+</Card>
+<Card title="快速入门" href="/developers/docs/quickstart" arrow>
+
+在 Solana 上发送你的第一笔交易。
+
+</Card>
+</Columns>
+
+## 开始在 Solana 上构建 [#resources]
+
+<Columns cols={2}>
+<Card title="快速入门" href="/developers/docs/quickstart" arrow>
+
+通过命令行和代码,在 Solana 上发送你的第一笔交易。
+
+</Card>
+<Card title="核心概念" href="/developers/docs/core" arrow>
+
+查阅账户、交易、费用、程序、PDA 和 CPI 的参考文档。
+
+</Card>
+<Card title="Anchor" href="/developers/docs/programs/anchor" arrow>
+
+使用 Anchor 框架编写、测试和部署程序。
+
+</Card>
+<Card title="开发者资源" href="/developers" arrow>
+
+查找文档、指南、Cookbook 示例、工具和支持渠道。
+
+</Card>
+</Columns>
