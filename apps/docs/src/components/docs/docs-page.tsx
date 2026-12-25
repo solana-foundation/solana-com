@@ -24,7 +24,7 @@ import { DocsSidebar, SidebarItems, SidebarNav } from "./docs-sidebar";
 import { DocsToc } from "./docs-toc.client";
 import { smartPunctuation, smartQuotes } from "@/lib/docs/smart-quotes.mjs";
 import { PageActions, type DocsUiStrings } from "./page-actions.client";
-import { DocsLink } from "./docs-link";
+import { DocsLink, DocsLocale } from "./docs-link";
 import { ApiExamplesWrapper, docsComponents } from "./docs-components";
 import { ChevronIcon, TocIcon } from "./docs-ui-icons";
 import { DocsRunFlag, DocsScripts } from "./docs-scripts";
@@ -166,7 +166,7 @@ export async function DocsPageView({
   ) : null;
 
   return (
-    <>
+    <DocsLocale value={locale}>
       <DocsThemePrepaint />
       <DocsRunFlag />
       <script
@@ -326,7 +326,7 @@ export async function DocsPageView({
         <DocsFooter locale={locale} developers />
         <DocsScripts />
       </div>
-    </>
+    </DocsLocale>
   );
 }
 
