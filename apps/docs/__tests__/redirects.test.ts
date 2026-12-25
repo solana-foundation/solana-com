@@ -66,6 +66,23 @@ describe("docs redirects", () => {
     );
   });
 
+  it("redirects the renamed English transaction versions page", () => {
+    expect(
+      redirect("/developers/docs/core/transactions/versioned-transactions")
+        ?.destination,
+    ).toBe("/developers/docs/core/transactions/transaction-versions");
+    expect(
+      redirect("/docs/core/transactions/versioned-transactions.md")
+        ?.destination,
+    ).toBe("/developers/docs/core/transactions/transaction-versions.md");
+
+    // Translated pages keep their existing path until their content is updated.
+    expect(
+      redirect("/es/docs/core/transactions/versioned-transactions")
+        ?.destination,
+    ).toBe("/es/developers/docs/core/transactions/versioned-transactions");
+  });
+
   it("have .md twins", () => {
     expect(redirect("/docs.md")?.destination).toBe("/developers/docs.md");
     expect(redirect("/docs/core/pda.md")?.destination).toBe(
