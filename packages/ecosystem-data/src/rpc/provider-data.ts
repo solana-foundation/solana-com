@@ -438,7 +438,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     },
     companyId: "solana-vibe-station",
   },
-    {
+  {
     id: "supanode",
     name: "Supanode",
     url: "https://supanode.xyz/services/solana/rpc",
@@ -460,6 +460,7 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
         checkedOn: "2026-12-25",
       },
     },
+    companyId: "supanode",
   },
   {
     id: "triton-rpc-pool",

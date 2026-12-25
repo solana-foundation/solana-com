@@ -146,6 +146,7 @@ import { stateStreet } from "./records/state-street";
 import { stripe } from "./records/stripe";
 import { streamflow } from "./records/streamflow";
 import { sunrise } from "./records/sunrise";
+import { supanode } from "./records/supanode";
 import { superteamUsa } from "./records/superteam-usa";
 import { switchboard } from "./records/switchboard";
 import { syndica } from "./records/syndica";
@@ -320,6 +321,7 @@ export const companies = [
   stripe,
   streamflow,
   sunrise,
+  supanode,
   superteamUsa,
   switchboard,
   syndica,
