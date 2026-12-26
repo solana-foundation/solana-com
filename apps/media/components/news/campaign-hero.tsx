@@ -17,7 +17,7 @@ interface CampaignHeroProps {
  * campaign copy in packages/i18n under `news.campaigns.<id>.imageAlt`.
  */
 const CAMPAIGN_ART: Record<string, string> = {
-  "breakpoint-2026": "/uploads/campaigns/breakpoint-2026-promo.webp",
+  "breakpoint-2027": "/uploads/campaigns/breakpoint-2027-promo.webp",
 };
 
 /**
