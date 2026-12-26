@@ -114,6 +114,7 @@ import { pipeNetwork } from "./records/pipe-network";
 import { playSolana } from "./records/play-solana";
 import { pyth } from "./records/pyth";
 import { quicknode } from "./records/quicknode";
+import { radar } from "./records/radar";
 import { raiku } from "./records/raiku";
 import { rain } from "./records/rain";
 import { ramp } from "./records/ramp";
@@ -288,6 +289,7 @@ export const companies = [
   playSolana,
   pyth,
   quicknode,
+  radar,
   raiku,
   rain,
   ramp,
