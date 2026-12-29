@@ -34,6 +34,7 @@ describe("canLinkToChart", () => {
       "network",
       "overview",
       "perps",
+      "rwa",
       "stablecoins",
     ]);
   });

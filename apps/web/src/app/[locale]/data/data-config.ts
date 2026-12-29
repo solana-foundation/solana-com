@@ -331,6 +331,7 @@ export type DashboardTab =
   | "defi"
   | "lending"
   | "perps"
+  | "rwa"
   | "rpc"
   | "grpc"
   | "senders";
@@ -1114,6 +1115,36 @@ export const chartDefinitions = [
     metrics: ["Venue Count"],
     aggregation: "avg",
     seriesField: "provider",
+  },
+  {
+    id: "rwa-total-value",
+    tab: "rwa",
+    title: "Total RWA Value",
+    valueLabel: "USD",
+    metrics: ["Total RWA Value"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: levelPeriodViews,
+  },
+  {
+    id: "rwa-holders",
+    tab: "rwa",
+    title: "RWA Holders",
+    valueLabel: "Count",
+    metrics: ["RWA Holders"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: levelPeriodViews,
+  },
+  {
+    id: "rwa-transfer-volume",
+    tab: "rwa",
+    title: "RWA Transfer Volume",
+    valueLabel: "USD",
+    metrics: ["RWA Transfer Volume"],
+    aggregation: "avg",
+    seriesField: "provider",
+    periodViews: flowPeriodViews,
   },
   {
     id: "rpc-error-rate",

@@ -22,6 +22,7 @@ const DATA_TOPIC_KEYS = [
   "defi",
   "lending",
   "perps",
+  "rwa",
   "rpc",
   "senders",
 ] as const;

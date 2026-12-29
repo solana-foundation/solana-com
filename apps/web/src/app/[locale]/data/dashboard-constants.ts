@@ -1,6 +1,7 @@
 import { Pulse as Activity } from "@boxicons/react/Pulse";
 import { ArrowLeftRight } from "@boxicons/react/ArrowLeftRight";
 import { Bank } from "@boxicons/react/Bank";
+import { Buildings } from "@boxicons/react/Buildings";
 import { Candlestick } from "@boxicons/react/Candlestick";
 import { DollarCircle as CircleDollarSign } from "@boxicons/react/DollarCircle";
 import { NetworkChart as Network } from "@boxicons/react/NetworkChart";
@@ -15,6 +16,7 @@ export const tabOptions = [
   { labelKey: "tabs.defi.label", value: "defi" },
   { labelKey: "tabs.lending.label", value: "lending" },
   { labelKey: "tabs.perps.label", value: "perps" },
+  { labelKey: "tabs.rwa.label", value: "rwa" },
   { labelKey: "tabs.rpc.label", value: "rpc" },
   { labelKey: "tabs.grpc.label", value: "grpc" },
   { labelKey: "tabs.senders.label", value: "senders" },
@@ -27,6 +29,7 @@ export const tabIcons: Record<DashboardTab, typeof Activity> = {
   defi: ArrowLeftRight,
   lending: Bank,
   perps: Candlestick,
+  rwa: Buildings,
   rpc: RadioTower,
   grpc: Activity,
   senders: Send,
