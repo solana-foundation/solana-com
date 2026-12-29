@@ -143,15 +143,8 @@ describe("RPC directory", () => {
       provider.dataProvider ? [provider.dataProvider] : [],
     );
     const keys = linked.map((name) => name.toLowerCase().replace(/\s+/g, ""));
-    // Benchmarked providers with no directory entry yet. Remove each one once
-    // it is added to the @workspace/ecosystem-data RPC registry (DAT-1092).
-    const notInDirectory = new Set<string>(["erpc"]);
 
-    expect([...keys].sort()).toEqual(
-      rpcLatencyProviders
-        .filter((provider) => !notInDirectory.has(provider))
-        .sort(),
-    );
+    expect([...keys].sort()).toEqual([...rpcLatencyProviders].sort());
     // The /data tab labels rows with normalizeProviderName, and ?providers=
     // must match that label to select the provider.
     for (const [index, key] of keys.entries()) {
