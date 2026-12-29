@@ -863,16 +863,6 @@ export const chartDefinitions = [
     periodViews: flowPeriodViews,
   },
   {
-    id: "vote-transactions",
-    tab: "overview",
-    title: "Transaction Count (Vote)",
-    valueLabel: "Count",
-    metrics: ["Transaction Count (Vote)"],
-    aggregation: "avg",
-    seriesField: "provider",
-    periodViews: flowPeriodViews,
-  },
-  {
     id: "total-stake",
     tab: "network",
     title: "Total Stake",
