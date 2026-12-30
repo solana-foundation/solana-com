@@ -116,6 +116,14 @@ export const COMMUNITY_SKILLS: CommunitySkill[] = [
     category: DEFI,
   },
   {
+    slug: "parcl-v4-skill",
+    title: "Parcl V4 Skill",
+    description:
+      "AI coding skill for Parcl V4 covering real estate and crypto perpetual futures, Ed25519 agent-key signing, L2 order books, and Solana USDC bridging.",
+    url: "https://github.com/ParclFinance/parcl-v4-examples/blob/v0.1.0/SKILL.md",
+    category: DEFI,
+  },
+  {
     slug: "pumpfun-skill",
     title: "PumpFun Skill",
     description:
