@@ -11,13 +11,26 @@ import {
   rpcProviderHost,
   searchRpcProviders,
 } from "@/app/[locale]/rpc/directory-state";
-import { normalizeProviderName } from "@/app/[locale]/data/data-config";
+import {
+  defaultRpcInfra,
+  defaultRpcRegion,
+  normalizeProviderName,
+  parseRpcRegion,
+  rpcRegionOptions,
+} from "@/app/[locale]/data/data-config";
 import {
   latestRpcLatency,
+  RPC_LATENCY_DEFAULT_REGION,
   RPC_PROVIDERS,
   rpcDataHref,
+  rpcLatencyUrl,
+  rpcRegionBadge,
+  rpcRegionLabel,
 } from "@/app/[locale]/rpc/providers";
-import { rpcLatencyProviders } from "@/lib/rpc/server";
+import {
+  parseRpcLatencyQueryOptions,
+  rpcLatencyProviders,
+} from "@/lib/rpc/server";
 
 describe("RPC directory", () => {
   it("accepts only known connection paths from the URL", () => {
@@ -184,5 +197,60 @@ describe("latestRpcLatency", () => {
     expect(latencyFor("solanavibestation")).toBe(64);
     expect(latencyFor("Triton")).toBeUndefined();
     expect(latencyFor(undefined)).toBeUndefined();
+  });
+});
+
+describe("RPC latency regions", () => {
+  const benchmarked = RPC_PROVIDERS.filter((provider) => provider.dataProvider);
+  const byId = (id: string) =>
+    RPC_PROVIDERS.find((provider) => provider.id === id)!;
+
+  it("defaults to the /data default region and labels regions like its filter", () => {
+    expect(RPC_LATENCY_DEFAULT_REGION).toBe(defaultRpcRegion);
+    for (const { label, value } of rpcRegionOptions) {
+      expect(rpcRegionLabel(value)).toBe(label);
+    }
+  });
+
+  it("names a region beside a value only when it is not the default", () => {
+    expect(rpcRegionBadge("fra")).toBeUndefined();
+    expect(rpcRegionBadge("ams")).toBe("AMS");
+  });
+
+  it("gives a region to exactly the benchmarked providers", () => {
+    for (const provider of RPC_PROVIDERS) {
+      expect(Boolean(provider.dataRegion)).toBe(Boolean(provider.dataProvider));
+    }
+    expect(byId("fluxrpc").dataRegion).toBe("ams");
+    for (const provider of benchmarked.filter(({ id }) => id !== "fluxrpc")) {
+      expect(provider.dataRegion).toBe(RPC_LATENCY_DEFAULT_REGION);
+    }
+  });
+
+  it("only uses regions the API accepts as given, never its silent fallback", () => {
+    for (const { dataRegion } of benchmarked) {
+      expect(parseRpcRegion(dataRegion, defaultRpcInfra)).toBe(dataRegion);
+    }
+  });
+
+  it("keeps the default request unchanged and names other regions", () => {
+    expect(rpcLatencyUrl("fra")).toBe("/api/rpc/data?timeframe=30m");
+    expect(rpcLatencyUrl("ams")).toBe("/api/rpc/data?timeframe=30m&region=ams");
+    const parsed = parseRpcLatencyQueryOptions(
+      new URL(rpcLatencyUrl("ams"), "https://solana.com").searchParams,
+    );
+    expect(parsed).toMatchObject({
+      region: "ams",
+      timeframe: "30m",
+      infra: defaultRpcInfra,
+    });
+  });
+
+  it("links to /data in the provider's own region", () => {
+    expect(rpcDataHref("Helius", "fra")).toBe("/data?tab=rpc&providers=Helius");
+    const href = rpcDataHref("FluxRPC", "ams");
+    expect(href).toBe("/data?tab=rpc&providers=FluxRPC&region=ams");
+    const params = new URL(href, "https://solana.com").searchParams;
+    expect(parseRpcRegion(params.get("region"), defaultRpcInfra)).toBe("ams");
   });
 });
