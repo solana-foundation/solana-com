@@ -439,6 +439,32 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     companyId: "solana-vibe-station",
   },
   {
+    id: "spectrum-nodes",
+    name: "Spectrum Nodes",
+    url: "https://spectrumnodes.com/networks/solana-rpc",
+    features: {
+      enhanced: {
+        sourceUrl: "https://spectrumnodes.com/docs/chains/solana",
+        checkedOn: "2026-12-09",
+      },
+      dedicated: {
+        sourceUrl:
+          "https://spectrumnodes.com/blog/best-solana-rpc-providers-2027#1-spectrum-nodes",
+        checkedOn: "2026-12-09",
+      },
+      regions: {
+        sourceUrl:
+          "https://spectrumnodes.com/blog/best-solana-rpc-providers-2027#1-spectrum-nodes",
+        checkedOn: "2026-12-09",
+      },
+      sla: {
+        sourceUrl: "https://spectrumnodes.com/contact",
+        checkedOn: "2026-12-09",
+      },
+    },
+    companyId: "spectrum-nodes",
+  },
+  {
     id: "triton-rpc-pool",
     name: "Triton / RPC Pool",
     url: "https://triton.one/",
