@@ -17,8 +17,19 @@ vi.mock("@@/content/navigation/ja/labels.json", () => ({
 // Every nav path is an English page titled after its last segment.
 vi.mock("@/lib/docs/source", () => ({
   docsSource: {
-    getPage(slugs: string[]) {
+    getPage(slugs: string[], locale: string) {
       const path = slugs.join("/");
+      if (
+        locale === "ja" &&
+        path === "developers/docs/core/transactions/versioned-transactions"
+      )
+        return {
+          path: `ja/${path}.mdx`,
+          url: `/ja/${path}`,
+          slugs,
+          locale: "ja",
+          data: { title: "バージョン付きトランザクション" },
+        };
       return {
         path: `en/${path}.mdx`,
         url: `/${path}`,
@@ -120,6 +131,23 @@ describe("navigation labels", () => {
       "/ja/developers/docs/payments/how-payments-work",
     );
     expect(where?.groups.map((g) => g.title)).toEqual(["支払いの基本"]);
+  });
+
+  it("uses an existing translated path when the English page was renamed", () => {
+    const ja = getDocsNavigation("ja");
+    const where = ja.byUrl.get(
+      "/ja/developers/docs/core/transactions/versioned-transactions",
+    );
+
+    expect(where?.item).toMatchObject({
+      path: "developers/docs/core/transactions/transaction-versions",
+      title: "バージョン付きトランザクション",
+      url: "/ja/developers/docs/core/transactions/versioned-transactions",
+      page: {
+        path: "ja/developers/docs/core/transactions/versioned-transactions.mdx",
+        locale: "ja",
+      },
+    });
   });
 
   it("localizes the /developers landing tabs", () => {

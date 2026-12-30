@@ -131,10 +131,16 @@ function findPage(path: string, locale: string): DocsPage | undefined {
     .find((p) => p.path.replace(/\.mdx?$/, "") === `${locale}/${path}`);
 }
 
+const localizedPagePaths: Record<string, string> = {
+  "developers/docs/core/transactions/transaction-versions":
+    "developers/docs/core/transactions/versioned-transactions",
+};
+
 function resolvePage(path: string, locale: string): DocsPage | undefined {
   const clean = path.replace(/^\/+/, "");
+  const localizedPath = localizedPagePaths[clean] ?? clean;
   return (
-    (locale !== defaultLocale ? findPage(clean, locale) : undefined) ??
+    (locale !== defaultLocale ? findPage(localizedPath, locale) : undefined) ??
     findPage(clean, defaultLocale)
   );
 }
