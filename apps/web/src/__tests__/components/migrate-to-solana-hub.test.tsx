@@ -348,6 +348,33 @@ describe("Migrate to Solana hub", () => {
     expect(row.textContent).toContain("migrate from Base to Solana");
   });
 
+  it("lists Exo Technologies for migration engineering", () => {
+    renderPage();
+    const link = screen.getByRole("link", { name: "Visit Exo Technologies" });
+    expect(link.getAttribute("href")).toBe("https://exotechnologies.xyz");
+    expect(link.querySelector("img")).not.toBeNull();
+    const row = link.closest("tr")!;
+    expect(row.textContent).toContain("Migration engineering");
+    expect(row.textContent).toContain(
+      "Solana engineering firm whose founders have built on Solana since 2020, specializing in EVM-to-Solana migrations, DeFi protocols, custom vaults, and RWA infrastructure.",
+    );
+  });
+
+  it("shows Exo's migration assessment offer and contact link", () => {
+    renderPage();
+    const row = screen
+      .getByRole("link", { name: "Visit Exo Technologies" })
+      .closest("tr")!;
+    expect(row.textContent).toContain(
+      "Free migration assessment: we review your EVM contracts and send you a high-level Solana architecture doc and effort estimate.",
+    );
+    expect(
+      within(row)
+        .getByRole("link", { name: "Request your assessment" })
+        .getAttribute("href"),
+    ).toBe("https://exotechnologies.xyz/contact");
+  });
+
   it("links QuickNode's Solana RPC page without tracking parameters", () => {
     renderPage();
     expect(

@@ -135,6 +135,19 @@ export const PARTNERS: MigrationPartner[] = [
     companyId: "squads",
   },
   {
+    id: "exo",
+    name: "Exo Technologies",
+    url: "https://exotechnologies.xyz",
+    supports: ["engineering"],
+    companyId: "exo-technologies",
+    resources: [
+      {
+        key: "exoMigrationAssessment",
+        url: "https://exotechnologies.xyz/contact",
+      },
+    ],
+  },
+  {
     id: "moonsong",
     name: "Moonsong Labs",
     url: "https://moonsonglabs.com/",
