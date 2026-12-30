@@ -665,6 +665,11 @@ export const FAQ_TOPICS: FaqTopicMeta[] = [
             labelKey: "introduction-to-durable-nonces",
             href: "/developers/guides/advanced/introduction-to-durable-nonces",
           },
+          {
+            typeKey: "upgrade",
+            labelKey: "durable-nonce-deprecation",
+            href: "/upgrades/durable-nonce-deprecation",
+          },
         ],
         terms: { t0: "durable-nonce" },
       },
@@ -675,6 +680,11 @@ export const FAQ_TOPICS: FaqTopicMeta[] = [
             typeKey: "guide",
             labelKey: "introduction-to-durable-nonces",
             href: "/developers/guides/advanced/introduction-to-durable-nonces",
+          },
+          {
+            typeKey: "upgrade",
+            labelKey: "durable-nonce-deprecation",
+            href: "/upgrades/durable-nonce-deprecation",
           },
         ],
         terms: { t0: "multisig", t1: "durable-nonce" },
@@ -721,6 +731,11 @@ export const FAQ_TOPICS: FaqTopicMeta[] = [
         key: "q0",
         refs: [
           { typeKey: "web", labelKey: "staking-on-solana", href: "/staking" },
+          {
+            typeKey: "upgrade",
+            labelKey: "slot-time-200ms",
+            href: "/200ms",
+          },
         ],
         terms: { t0: "liquid-staking" },
       },
@@ -791,6 +806,11 @@ export const FAQ_TOPICS: FaqTopicMeta[] = [
             typeKey: "docs",
             labelKey: "durable-nonces",
             href: "/developers/docs/core/transactions/durable-nonces",
+          },
+          {
+            typeKey: "upgrade",
+            labelKey: "durable-nonce-deprecation",
+            href: "/upgrades/durable-nonce-deprecation",
           },
         ],
         terms: { t0: "rpc-providers", t1: "durable-nonce" },
