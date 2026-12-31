@@ -13,6 +13,8 @@ import { docsPagePaths } from "./src/lib/docs/page-paths";
 const prefix = "/docs-assets";
 const translatedMdx = [
   "./content/docs/!(en)/**/*.mdx",
+  // A translation reads its English page's section ids (rehype-docs-compat).
+  "./content/docs/en/**/*.mdx",
   "./content/snippets/**",
 ];
 const isVercelBuild = process.env.VERCEL === "1";
@@ -187,7 +189,8 @@ const nextConfig: NextConfig = {
 
   // The social images read their backgrounds, logo and fonts from disk.
   // Translated pages (and their Markdown twins) compile from the MDX and
-  // snippets on disk on first request (source.config.ts).
+  // snippets on disk on first request (source.config.ts), and read their
+  // English page's MDX for its section ids.
   outputFileTracingIncludes: {
     "/[locale]/developers/docs/[[...slug]]": translatedMdx,
     "/api/markdown/[...slug]": translatedMdx,
