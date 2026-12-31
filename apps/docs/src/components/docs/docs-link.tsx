@@ -2,19 +2,43 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import type { AnchorHTMLAttributes } from "react";
-import { isDocsHref } from "@/lib/docs/docs-href";
+import {
+  createContext,
+  useContext,
+  type AnchorHTMLAttributes,
+  type ReactNode,
+} from "react";
+import { isDocsHref, localizeDocsHref } from "@/lib/docs/docs-href";
+
+const DocsLocaleContext = createContext<string | undefined>(undefined);
+
+/** The locale of the docs page, for the links rendered inside it. */
+export function DocsLocale({
+  value,
+  children,
+}: {
+  value: string;
+  children: ReactNode;
+}) {
+  return (
+    <DocsLocaleContext.Provider value={value}>
+      {children}
+    </DocsLocaleContext.Provider>
+  );
+}
 
 /**
  * A link that navigates client-side within the docs. Prefetches on hover or
- * focus only (a page links to dozens of others).
+ * focus only (a page links to dozens of others). Inside a translated page,
+ * docs links keep the page's locale (localizeDocsHref).
  */
 export function DocsLink({
-  href,
+  href: source,
   children,
   ...rest
 }: AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) {
   const router = useRouter();
+  const href = localizeDocsHref(source, useContext(DocsLocaleContext));
   if (!isDocsHref(href)) {
     return (
       <a href={href} {...rest}>
