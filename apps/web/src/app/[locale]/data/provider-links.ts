@@ -83,6 +83,12 @@ export const providerLinks: Record<
     Blockworks: `${blockworksSolana}/perp-dexs-solana`,
     DeFiLlama: "https://defillama.com/perps/chain/solana",
   },
+  rwa: {
+    Allium: `${alliumSolanaDocs}/rwa`,
+    Blockworks: `${blockworksSolana}/solana-rwas`,
+    DeFiLlama: "https://defillama.com/rwa/chain/solana",
+    RWA: "https://app.rwa.xyz/networks/solana",
+  },
 };
 
 /** The providers to link for a tab, in display order; RPC, gRPC, and Tx Senders have none. */

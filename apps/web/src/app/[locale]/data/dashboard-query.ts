@@ -244,6 +244,7 @@ export function parseTab(value: string | null): DashboardTab {
     value === "defi" ||
     value === "lending" ||
     value === "perps" ||
+    value === "rwa" ||
     value === "rpc" ||
     value === "grpc" ||
     value === "senders"
