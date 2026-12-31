@@ -1,0 +1,186 @@
+---
+title: ZK ElGamal Proof Program
+sidebarTitle: "ZK ElGamal Proof"
+description:
+  Reference for Solana's ZK ElGamal Proof Program, including instructions,
+  accounts, compute unit costs, the proof context account lifecycle, and how to
+  reclaim context account rent.
+type: reference
+prerequisites:
+  - /developers/docs/core/programs/builtin-programs
+related:
+  - /developers/docs/tokens/extensions/confidential-transfer
+  - /developers/docs/core/transactions/versioned-transactions
+---
+
+import ZkProofVerify from "/snippets/examples/cookbook/programs/zk-elgamal-proof/verify.mdx";
+import ZkProofRead from "/snippets/examples/cookbook/programs/zk-elgamal-proof/read.mdx";
+import ZkProofClose from "/snippets/examples/cookbook/programs/zk-elgamal-proof/close.mdx";
+
+<Info>
+  **Summary**
+
+  The ZK ElGamal Proof Program verifies zero-knowledge proofs about encrypted
+  values. It can save what a proof certified in a **context state account**, which
+  other programs read. Closing that account returns its rent.
+</Info>
+
+The ZK ElGamal Proof Program
+(`ZkE1Gama1Proof11111111111111111111111111111`) is built into the validator.
+[Confidential Balances](/developers/docs/tokens/extensions/confidential-transfer)
+uses it to check that encrypted transfers are valid without revealing amounts.
+To move tokens confidentially, start there; use this page when you build or
+debug the proof instructions yourself.
+
+<Note>
+  **Cluster status**
+
+  The program was disabled on mainnet in epoch 805 and re-enabled in epoch 982. It
+  is active on mainnet, devnet, and testnet. To check a cluster, run
+  `solana feature status zkexuyPRdyTVbZqEAREueqL2xvvoBhRgth9xGSc1tMN -um` (`-ud`
+  for devnet).
+</Note>
+
+## Instructions
+
+The first byte of the instruction data selects the instruction. Compute units
+(CUs) are a fixed cost per instruction.
+
+| Byte | Instruction                                      | CUs     | Proof data (bytes) | Context account (bytes) | Certifies                                                           |
+| ---- | ------------------------------------------------ | ------- | ------------------ | ----------------------- | ------------------------------------------------------------------- |
+| 0    | `CloseContextState`                              | 3,300   | —                  | —                       | Nothing; closes a context state account                             |
+| 1    | `VerifyZeroCiphertext`                           | 6,000   | 192                | 129                     | A ciphertext encrypts zero                                          |
+| 2    | `VerifyCiphertextCiphertextEquality`             | 8,000   | 416                | 225                     | Two ciphertexts encrypt the same value                              |
+| 3    | `VerifyCiphertextCommitmentEquality`             | 6,400   | 320                | 161                     | A ciphertext and a Pedersen commitment hold the same value          |
+| 4    | `VerifyPubkeyValidity`                           | 2,600   | 96                 | 65                      | An ElGamal public key is valid and the prover knows its secret key  |
+| 5    | `VerifyPercentageWithCap`                        | 6,500   | 360                | 137                     | Commitments satisfy a percentage relation with a cap, such as a fee |
+| 6    | `VerifyBatchedRangeProofU64`                     | 111,000 | 936                | 297                     | Committed values fit their bit lengths, which total 64              |
+| 7    | `VerifyBatchedRangeProofU128`                    | 200,000 | 1,000              | 297                     | Same, for bit lengths that total 128                                |
+| 8    | `VerifyBatchedRangeProofU256`                    | 368,000 | 1,064              | 297                     | Same, for bit lengths that total 256                                |
+| 9    | `VerifyGroupedCiphertext2HandlesValidity`        | 6,400   | 320                | 193                     | A ciphertext for two keys is well formed                            |
+| 10   | `VerifyBatchedGroupedCiphertext2HandlesValidity` | 13,000  | 416                | 289                     | Two such ciphertexts are well formed                                |
+| 11   | `VerifyGroupedCiphertext3HandlesValidity`        | 8,100   | 416                | 257                     | A ciphertext for three keys is well formed                          |
+| 12   | `VerifyBatchedGroupedCiphertext3HandlesValidity` | 16,400  | 544                | 385                     | Two such ciphertexts are well formed                                |
+
+Sources: [CU costs](https://github.com/anza-xyz/agave/blob/v4.5.2/programs/zk-elgamal-proof/src/lib.rs)
+and [instruction definitions](https://github.com/solana-program/zk-elgamal-proof/blob/main/interface/src/instruction.rs).
+
+Set a [compute unit limit](/developers/docs/core/fees/compute-budget) that covers
+the proofs in your transaction, especially range proofs.
+
+## Accounts
+
+### Verify instructions
+
+Every verify instruction takes the same accounts. Which ones you pass depends on
+where the proof is and whether you save its context:
+
+| Proof is in          | Context saved | Accounts, in order                                                         |
+| -------------------- | ------------- | -------------------------------------------------------------------------- |
+| The instruction data | No            | None                                                                       |
+| The instruction data | Yes           | Context state account (writable), context authority                        |
+| An account           | No            | Proof account                                                              |
+| An account           | Yes           | Proof account, context state account (writable), context authority         |
+
+To read the proof from an account, the instruction data must be exactly 5 bytes:
+the instruction byte, then the proof's offset in that account as a little-endian
+`u32`. The context authority doesn't sign a verify instruction.
+
+### `CloseContextState`
+
+| Index | Account               | Writable | Signer |
+| ----- | --------------------- | -------- | ------ |
+| 0     | Context state account | Yes      | No     |
+| 1     | Rent destination      | Yes      | No     |
+| 2     | Context authority     | No       | Yes    |
+
+The destination must be a different account from the one being closed.
+
+## Proof context lifecycle
+
+A proof has two parts: the proof itself, which the program checks and discards,
+and its **context**, the public values it certifies. A context state account
+stores the context so that a later instruction or transaction can rely on it:
+
+| Offset | Size     | Field                                                   |
+| ------ | -------- | ------------------------------------------------------- |
+| 0      | 32 bytes | Context authority, the only key that can close it       |
+| 32     | 1 byte   | Proof type, the same number as the instruction byte     |
+| 33     | Variable | Proof context                                           |
+
+The example uses the smallest proof, public key validity. Install the packages:
+
+```bash Terminal
+npm install @solana/kit @solana/kit-plugin-rpc @solana/kit-plugin-signer @solana-program/zk-elgamal-proof @solana/zk-sdk
+```
+
+### 1. Create the account and verify the proof
+
+<ZkProofVerify />
+
+The account must be owned by the ZK ElGamal Proof Program and have the exact size
+listed in the [instruction table](#instructions).
+
+<Warning>
+  Create and verify in the **same transaction**. The context account doesn't sign
+  the verify instruction, so if it is left uninitialized between transactions,
+  anyone can initialize it with their own proof and authority.
+</Warning>
+
+### 2. Use the context
+
+Pass the account to the program that needs the proof. A program that reads one
+must check that the account's owner is the ZK ElGamal Proof Program, that the
+proof type is the expected one, and that the context matches the values it is
+working with.
+
+<ZkProofRead />
+
+A context can be read any number of times and can't be overwritten: verifying into
+an initialized account fails with `AccountAlreadyInitialized`.
+
+### 3. Close it and reclaim the rent
+
+Context accounts are not closed automatically. Once nothing needs the context, the
+authority closes the account and all of its lamports go to the destination:
+
+<ZkProofClose />
+
+You can put the close in the same transaction as the instruction that uses the
+context. If a multi-transaction flow stops partway, close its leftover accounts:
+the rent stays locked until the authority signs. Keep that key, because the
+authority can't be changed.
+
+## Fitting proofs in a transaction
+
+Legacy and v0 transactions are limited to 1,232 bytes, which range proofs nearly
+fill. These sizes are for a transaction with one signer (two when it creates the
+account) and no other instructions:
+
+| Proof               | Verify only | Verify and save context | Create account, verify, and save |
+| ------------------- | ----------- | ----------------------- | -------------------------------- |
+| Public key validity | 268         | 302                     | 455                              |
+| Range U64           | 1,109       | 1,143                   | **1,296**                        |
+| Range U128          | 1,173       | 1,207                   | **1,360**                        |
+| Range U256          | **1,237**   | **1,271**               | **1,424**                        |
+
+Bold sizes don't fit. There are two ways around the limit:
+
+- **Use a [v1 transaction](/developers/docs/core/transactions/versioned-transactions#v1-format).**
+  Its 4,096-byte limit fits every row, so creating and verifying stay in one
+  transaction.
+- **Put the proof in an account.** Write it in chunks, for example with the
+  [Record program](https://github.com/solana-program/record), then create the
+  context account and verify from the proof account in one transaction. Close the
+  proof account afterward to reclaim its rent too.
+
+## Common errors
+
+| Error                       | Cause                                                                                                                             |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `InvalidInstructionData`    | The proof failed verification or has the wrong length, or the program is disabled on the cluster. The logs say which.               |
+| `InvalidAccountData`        | The context account's size doesn't match the proof type, or the proof offset is out of bounds.                                    |
+| `InvalidAccountOwner`       | The context account isn't owned by the program, or the signer closing it isn't its authority.                                     |
+| `AccountAlreadyInitialized` | The context account already holds a context.                                                                                      |
+| `UninitializedAccount`      | `CloseContextState` was called on an account that never stored a context.                                                         |
+| `MissingRequiredSignature`  | The context authority didn't sign `CloseContextState`.                                                                            |
