@@ -198,6 +198,14 @@ export const COMMUNITY_SKILLS: CommunitySkill[] = [
     category: INFRASTRUCTURE,
   },
   {
+    slug: "madeonsol-skill",
+    title: "MadeOnSol Skill",
+    description:
+      "Agent skill for the MadeOnSol API covering Solana token risk, holders, launch bundles, wallet P&L, token creator history, known-trader activity, and live WebSocket events.",
+    url: "https://github.com/MadeOnSol/solana-skill/tree/v1.0.0/madeonsol-solana-intelligence",
+    category: INFRASTRUCTURE,
+  },
+  {
     slug: "debridge-skill",
     title: "deBridge Skill",
     description:
