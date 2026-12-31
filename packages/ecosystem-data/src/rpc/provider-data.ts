@@ -291,6 +291,26 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     companyId: "helius",
   },
   {
+    id: "holosol",
+    name: "Holosol",
+    url: "https://holosol.xyz",
+    features: {
+      websocket: {
+        sourceUrl: "https://holosol.xyz/llms.txt",
+        checkedOn: "2026-12-13",
+      },
+      grpc: {
+        sourceUrl: "https://holosol.xyz/llms.txt",
+        checkedOn: "2026-12-13",
+      },
+      enhanced: {
+        sourceUrl: "https://holosol.xyz/llms.txt",
+        checkedOn: "2026-12-13",
+      },
+    },
+    companyId: "holosol",
+  },
+  {
     id: "nownodes",
     name: "NOWNodes",
     url: "https://nownodes.io/nodes/solana-sol",
