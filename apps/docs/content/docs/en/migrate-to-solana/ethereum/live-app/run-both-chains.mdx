@@ -1,0 +1,420 @@
+---
+title: "Run an EVM app on Solana alongside EVM"
+sidebarTitle: "Run both chains"
+description: "Runbook for forking a production EVM app onto Solana while the EVM deployment keeps running: shared identity, Solana programs, SDKs, backend and frontend forks, indexing, feature ports, a security review, and the mainnet launch."
+type: guide
+---
+
+Use this runbook when a production EVM app is moving to Solana and the EVM
+deployment keeps running while you build. It is based on a real migration, in
+the order the work happened, from decisions through mainnet launch. To retire
+the EVM side afterwards, continue with [retire
+EVM](/developers/docs/migrate-to-solana/ethereum/live-app/retire-evm).
+
+**Fork the app, keep the product.** The Solana app should do everything the EVM
+app does, with only the chain underneath changed. Most of the work is in the
+backend, the indexer, and the transaction flow, not in the programs.
+
+<Columns cols={3}>
+<Card title="Fork, don't abstract">
+
+Copy the frontend and backend and swap the chain internals. A shared
+abstraction leaks once transactions, data, and wallets all work differently.
+
+</Card>
+<Card title="Let the chain write the data">
+
+Programs emit events and a listener writes them to your database. The app reads
+the database and never writes onchain state itself.
+
+</Card>
+<Card title="Launch in an order you can repeat">
+
+Keys, programs, configs, funding, and database migrations go live in a fixed
+sequence that you script and rehearse on devnet.
+
+</Card>
+</Columns>
+
+## Before you start [#before-you-start]
+
+Inventory the EVM app before you write Solana code:
+
+- **Contracts:** every contract, its owner and roles, and every function the
+  backend or frontend calls.
+- **Offchain services:** backends, indexers, cron jobs, bots, and the hot keys
+  each one holds.
+- **Third parties:** wallets and sign-in, onramps, card checkout, oracles,
+  marketplaces, and analytics. Check each one for Solana support.
+- **Data:** every table and column that stores an address, a transaction hash,
+  or a token ID.
+
+## Phase 0: Decide the shape [#decide-the-shape]
+
+### Fork or abstract
+
+Fork the frontend and the backend into Solana copies instead of putting both
+chains behind one codebase. The transaction lifecycle, the data model, and the
+wallet flow all change, so an abstraction ends up full of chain checks.
+
+Set one rule for the fork: same product, only the chain internals change. Where
+a chain-specific piece is not ready, keep its import path and stub it with a
+placeholder that names its ticket. The two apps then stay easy to compare, and
+nothing disappears without a decision.
+
+### Classify every feature
+
+| Bucket | What happens | Examples |
+| --- | --- | --- |
+| Chain-agnostic | Ports unchanged | Profiles, points, missions, notifications, most admin pages |
+| Chain seam | Same feature, new chain internals | Sign-in wallets, balances, transfers, the marketplace, randomness, payouts |
+| Deferred or dropped | Not ported, with a written reason | Integrations with no Solana support yet |
+
+### Share identity across both chains
+
+Give each user one account that holds both an EVM wallet and a Solana wallet.
+Several embedded wallet providers create both for the same login, so a user
+signs in once and can use either app.
+
+Store each wallet with its chain type. Normalize addresses by chain: lowercase
+`0x` addresses, and keep base58 addresses exactly as they are.
+
+### Split shared and per-chain data
+
+- **Shared:** users, linked wallets, points, and blocklists. Keep these in one
+  database that both backends call.
+- **Per chain:** items, orders, activity history, and anything keyed by token
+  ID or transaction hash. These IDs collide across chains.
+
+When one backend needs the other chain's data, for example to total
+leaderboard stats or to apply a ban on both chains, call the other backend over
+HTTP instead of reading its database.
+
+### Decide what to build and what to adopt
+
+| Component | Adopt | Build |
+| --- | --- | --- |
+| NFTs | A Metaplex Core collection | Rarely needed |
+| Marketplace | An existing Solana marketplace | Your own marketplace program |
+| Randomness | A VRF oracle | Commit-reveal in your program |
+| Indexing | A provider's streams, webhooks, or indexer | A listener that decodes your program's events |
+| Wallets and sign-in | An embedded wallet provider with Solana support | Rarely worth building |
+
+## Phase 1: Write the programs [#programs]
+
+### Map contracts to programs
+
+Start from what each contract does, not from its code:
+
+| EVM contract | Solana design |
+| --- | --- |
+| ERC721 collection | A Metaplex Core collection. No custom program. |
+| Contract that uses Chainlink VRF | A program with commit-reveal and a crank |
+| Seaport orders and a bid router | A marketplace program with listing accounts and escrowed bids |
+| Airdrop contract for payouts | Plain token transfers, a few per transaction |
+
+### Randomness
+
+Pick a VRF oracle or commit-reveal before you write any logic that depends on a
+random outcome. With commit-reveal, the server first commits to a hash of a
+secret seed, the user's transaction then adds its own seed, and a crank reveals
+the server seed. The result combines both seeds, so neither side can choose it
+alone.
+
+Commit-reveal still leaves the server one choice. Once the user's seed is
+onchain, the server can work out the result before it reveals, and it can
+withhold the reveal when the result goes against it. Refunding on timeout
+returns the user's payment but does not stop this. Close the gap before
+mainnet with one of these:
+
+- Settle a commit that times out in the user's favor, so withholding a reveal
+  never helps the server.
+- Have the server post a bond that it loses to the user when it misses a
+  reveal.
+- Use a VRF oracle, so your server does not learn the result before it is
+  final.
+
+A trusted server seed is enough to start on devnet. Do not use slot hashes or
+the clock.
+
+### Failure paths
+
+Any flow that spans two transactions can stop after the first one. Write the
+instruction that handles that case when you write the first step. With
+commit-reveal, if the crank never reveals the result, the user's payment stays
+locked, so add an instruction that settles the commit after a timeout. As
+[Randomness](#randomness) explains, a plain refund still lets the server
+withhold reveals it does not like.
+
+### Rules the backend used to enforce
+
+EVM apps often enforce discounts, limits, and allowlists in the backend and
+pass a signature to the contract. On Solana the program can require a server
+key as a co-signer. Bind that key to the account it authorizes, so a signature
+for one account cannot be used on another.
+
+### Account layouts
+
+An upgrade replaces code, but existing accounts keep their old layout. Add a
+version field or spare space to accounts you expect to extend. Expect to
+redeploy to fresh program IDs during development, and keep program IDs in one
+config package so a redeploy is a one-line change.
+
+Keep each program's keypair in one known place. `anchor keys sync` rewrites
+`declare_id!` from the keypairs in `target/deploy`, which can point a program at
+an ID you never deployed.
+
+### Keys and roles
+
+| Role | Signs | Needs SOL |
+| --- | --- | --- |
+| Upgrade authority | Program upgrades | A little. Hold it in a multisig. |
+| Admin | Config changes | A little |
+| Operator | Routine admin transactions, such as setting up accounts or depositing items | Yes |
+| Crank | Reveals and scheduled jobs | Yes |
+| Co-signer | Approval of user transactions | No |
+| Collection authority | Mints and metadata updates; pays rent for each new asset | Yes |
+| Fee payer | Sponsored user transactions | Yes |
+| Treasury | Nothing; it receives revenue | No |
+
+## Phase 2: Shared packages and SDKs [#sdks]
+
+- **One config package per chain.** Program IDs, mints, collections, and wallet
+  roles per cluster, imported by every app. It replaces the EVM addresses
+  package.
+- **Generated clients.** Generate the instruction builders, account decoders,
+  and event decoders from each program's IDL, so they change whenever the
+  program does.
+- **Pinned dependencies.** SDKs and wallet libraries can require different
+  major versions of `@solana/kit` and of hashing libraries. Check the peer
+  ranges before you upgrade any of them.
+- **An admin CLI.** Script every operator instruction, such as initialize,
+  update config, fund, and withdraw, so mainnet setup is a script and not a
+  checklist of manual steps.
+
+## Phase 3: Fork the backend [#backend]
+
+### Remove the EVM pieces
+
+1. Copy the backend.
+2. Remove EVM signers, contract calls, and gas handling.
+3. Keep every route and response shape, so the frontend fork still compiles.
+4. Stub each chain seam with a clear error.
+5. Replace the stubs one feature at a time.
+
+### Addresses
+
+Remove every `.toLowerCase()` on an address. Route every comparison and every
+write through a normalize function that knows the chain. Validate base58 input,
+and reject addresses that cannot sign, such as PDAs, wherever a user wallet is
+expected.
+
+### Build, sign, broadcast
+
+Replace "the wallet signs and sends" with a three-step flow:
+
+1. The server builds the transaction, signs it as fee payer and co-signer, and
+   returns the serialized bytes.
+2. The user's wallet signs the bytes.
+3. The client posts the signed bytes to the server, which sends the transaction
+   and confirms it.
+
+The server can simulate before the user signs and retry in one place, and the
+private RPC key never reaches the browser. A blockhash expires after 150
+blocks, so rebuild the transaction if the user takes too long to sign.
+
+### Admin actions
+
+If admin pages authorize actions by signing a message with the admin's wallet,
+add a nonce and include every parameter in the signed message. Otherwise a
+captured signature can be replayed, or replayed with different parameters.
+
+### Ownership reads
+
+Read the asset account directly for any check that moves money or items. Use
+the DAS API for lists and search, where a short lag is acceptable.
+
+## Phase 4: Listener, crank, and ingest [#ingest]
+
+### One flow for every action
+
+1. The browser asks the API to build a transaction.
+2. The user signs it, and the API broadcasts it.
+3. The program emits an event.
+4. A listener decodes the event and posts it to an ingest endpoint.
+5. The ingest endpoint writes the database.
+6. The browser polls a read endpoint until the new row appears.
+
+For two-step actions such as commit-reveal, a crank sends the second
+transaction, and its event goes through the same ingest path.
+
+### Idempotent ingest
+
+- Store a cursor per transaction signature and event, so a replayed event
+  changes nothing.
+- After downtime, backfill missed transactions oldest first.
+- Code written for legacy transactions breaks on v0 transactions. A v0 message
+  lists only its static account keys; resolve the addresses loaded from lookup
+  tables as well.
+- Send events that fail to ingest to a dead-letter queue that you can replay.
+
+### The crank
+
+Run exactly one crank instance, for example as an interval inside the API
+process that an environment variable turns on in only one deployment. Fund it
+and alert when its SOL balance runs low.
+
+### Side effects at every write site
+
+EVM apps often attach side effects, such as points, missions, notifications,
+and referral credit, to one webhook. On Solana the same result can be written
+by the crank, by a user retry, or by a reconciler. Run the side effects in each
+of those paths, and make them idempotent.
+
+### Reconcile
+
+Run a scheduled job that compares ownership in the database with the asset
+accounts onchain and repairs differences. A failed mint can leave a database
+row for an asset that was never created, so check minted items against the
+chain too.
+
+### Latency
+
+The listener adds a few seconds to every action. Consider also marking an
+action as committed from the broadcast response, which takes the listener off
+the path the user waits on.
+
+## Phase 5: Fork the frontend [#frontend]
+
+- **Keep the pages.** Same routes, components, and copy. Swap only the wallet
+  and transaction hooks.
+- **Collapse the wallet paths.** An EVM app often has several ways to send a
+  transaction, such as an embedded EOA, an ERC4337 smart wallet, an EIP-5792
+  wallet with a paymaster, and a plain EOA. On Solana one path covers them all:
+  the server builds the transaction and pays the fee, and the user signs.
+- **Show pending state honestly.** After a broadcast, show the action in
+  progress until the polled row appears.
+- **Link the two apps.** With shared accounts, a chain switcher can move a
+  signed-in user between the EVM and Solana apps.
+- **Check third-party widgets.** An onramp or card checkout needs its own
+  Solana integration. A checkout that wraps your transaction in its own
+  instructions can push it past the size limit.
+
+## Phase 6: Port features one at a time [#features]
+
+| Feature | On EVM | On Solana | Watch for |
+| --- | --- | --- | --- |
+| Issue a fungible token | ERC20 contract | A mint account under the Token Program or the Token Extensions Program. Nothing to deploy. | Choose extensions when you create the mint; most cannot be added later. Each holder needs a token account, funded with a rent deposit. See the [ERC20 guide](/developers/docs/migrate-to-solana/ethereum/standards/erc20). |
+| Mint a tokenized item | ERC721 mint by the contract owner | Core asset mint by the collection authority | The authority pays rent for each asset. Failed mints can leave orphaned database rows. |
+| Read an asset price | A Chainlink price feed | A price feed account from an oracle network | Check how old the price is before you use it, and reject stale prices. |
+| Pick a random outcome | Chainlink VRF callback | Commit, then a crank reveal | 5 actions fit in a legacy transaction; 40 fit in a v0 transaction with a lookup table. |
+| List an item | Signed order | Listing account | Every listing is a transaction. |
+| Make an offer | Signed offer plus an allowance | Bid account with escrowed funds | Escrow ties up capital until the bid is cancelled. |
+| Sell an item back to the app | Signed swap order | A program instruction paid from a pool | The pool needs funding and monitoring. |
+| Swap tokens | A DEX router call, such as Uniswap | A swap instruction from a DEX aggregator, or a CPI into an AMM program | Routes through several pools list many accounts, so they often need a v0 transaction with [lookup tables](/developers/docs/core/transactions/versioned-transactions#address-lookup-tables). Set tight slippage limits against [sandwich attacks](/developers/docs/defi/mev-protection). |
+| Charge recurring payments | An ERC20 allowance the merchant pulls from each period | A token delegate, or the [Subscriptions program](/developers/docs/payments/subscriptions/overview) for limits that reset each period | A token account has one delegate at a time, and a new approval replaces the last. The Subscriptions program lets one wallet hold several arrangements for the same token. |
+| Stake tokens for rewards | A staking contract that holds deposits and accrues rewards per token | A program that holds stakes in a token account its PDA owns, with a stake account per user | A program reads only the accounts passed to it, so it cannot loop over stakers. Settle each user's rewards from a global reward-per-token value when they act. Close a stake account on full withdrawal to return its rent. |
+| Run a yield vault | ERC4626 vault | A vault program with a PDA-owned token account and a share mint | Track total assets in vault state, not the live balance, or a donation can inflate the share price. See the [ERC4626 guide](/developers/docs/migrate-to-solana/ethereum/standards/erc4626). |
+| Integrate liquid staking | A liquid staking token, such as stETH | A stake pool that issues a pool token for deposited SOL | Pool tokens grow in value rather than in balance as rewards accrue, so read the pool's exchange rate. See [stake pools](/developers/docs/references/staking/stake-program#stake-pools). |
+| Batch payouts | About 300 transfers per transaction with an airdrop contract | About 5 token transfers per transaction | Each recipient may need a token account created. |
+| Airdrop or claim tokens | A Merkle distributor contract | A claim program that stores one Merkle root and pays from a claim vault | Record each completed claim onchain so a proof cannot be used twice. See the [example Merkle token claimer](https://github.com/solana-foundation/program-examples/tree/main/tokens/merkle-tree-token-claimer). |
+| Vest tokens | A vesting contract | An existing vesting product, or your own vesting program that reads the Clock sysvar | For standard cliff-plus-linear schedules, an existing product saves running a custom program. |
+| Points, missions, referrals | Offchain | Offchain | Unchanged. Key them on the user, not the wallet. |
+
+### Escrowed bids and automated bidders
+
+On EVM, a signed offer leaves the funds in the bidder's wallet until it fills,
+so a bot can keep many offers open against the same balance. On Solana, a bid
+account takes the funds into escrow when the bid is placed, so the wallet
+balance drops with every open bid.
+
+A bot that sets its budget from the wallet balance reads that drop as spending.
+It cancels bids to get back under budget, sees the balance recover, and places
+the bids again, in a loop. Set the budget from the wallet balance plus the funds
+held in the bot's open bids, and use the wallet balance alone to check whether
+it can fund a new bid.
+
+## Phase 7: Security review [#security]
+
+Run the [program security
+checklist](/developers/docs/migrate-to-solana/ethereum/complete-guide#security)
+on every program, then check what the fork changed in the app:
+
+- **Addresses:** no lowercasing of base58 anywhere, including bulk imports and
+  admin tools.
+- **Endpoints:** routes copied from the EVM backend that return internal user
+  IDs or linked wallets without authentication, and routes that write data,
+  such as file uploads, without authentication.
+- **Signed admin actions:** a nonce, and every parameter inside the signed
+  message.
+- **Per-item RPC calls:** cap any endpoint that makes one RPC call per item in
+  the request.
+- **Keys:** every hot key in a secret store, never in the repository, with the
+  least SOL and tokens it needs.
+
+## Phase 8: Mainnet launch [#mainnet]
+
+### Launch sequence
+
+1. Deploy the programs, verify the builds, and move upgrade authorities to a
+   multisig.
+2. Create the collection and set its authority.
+3. Initialize each program's config with the role keys.
+4. Fund the hot keys with SOL and the payout pools with tokens.
+5. Apply database migrations before deploying code that reads new columns.
+6. Deploy the backend, listener, and crank with mainnet configuration.
+7. Test every action with small amounts, then open the app to users.
+
+### Operations
+
+- Have the listener call the API over private networking, so its calls skip
+  the bot protection on your public domain.
+- Build every service from the repository, for example with a Dockerfile per
+  service, rather than from settings that exist only in a hosting dashboard.
+- Alert on hot key balances, ingest lag, dead letters, and crank liveness.
+
+## Full migration checklist [#full-migration-checklist]
+
+### Decisions
+
+- Inventory contracts, services, hot keys, third parties, and address columns.
+- Classify every feature as chain-agnostic, chain seam, or deferred.
+- Set up shared accounts with a wallet per chain.
+- Decide what to build and what to adopt.
+
+### Programs and SDKs
+
+- Map each contract to a program or a Metaplex Core collection.
+- Choose randomness, make a withheld reveal cost the server, and write timeout
+  paths for every two-step flow.
+- Assign keys to roles and put upgrade authorities in a multisig.
+- Publish one config package and generated clients.
+
+### Backend, ingest, and frontend
+
+- Remove address lowercasing and widen address and hash columns.
+- Move every write to build, sign, broadcast.
+- Run the listener, ingest, crank, and reconciler with alerts.
+- Fork the frontend with one transaction path and honest pending states.
+
+### Features and launch
+
+- Port each feature and check it against the EVM app.
+- Review security for the programs and for the fork.
+- Launch in the scripted order, with migrations before code.
+- Monitor balances, lag, and failures from day one.
+
+## Learn from other teams [#learn-from-others]
+
+#### What worked
+
+- A strict parity rule kept the two apps comparable and made every gap a
+  visible decision.
+- Shared accounts across chains let users try the Solana app without signing
+  up again.
+- Having only the listener write marketplace state meant the database always
+  followed the chain.
+- Ownership checks read asset accounts directly, because the DAS API lagged by
+  minutes and still listed burned assets.
+- Running both chains first meant the Solana app had real users before the EVM
+  side was retired.
