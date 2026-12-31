@@ -8,6 +8,7 @@ export const grpcTableMetrics = [
   "P95",
   "P99",
   "Miss Rate",
+  "Win Rate",
   "Downtime",
   "Reconnects",
 ] as const;
@@ -27,6 +28,7 @@ const grpcSortParams: Record<string, GrpcSortState> = {
   p95: "P95",
   p99: "P99",
   miss: "Miss Rate",
+  win: "Win Rate",
   downtime: "Downtime",
   reconnects: "Reconnects",
 };
@@ -51,9 +53,16 @@ export function getGrpcSortParam(sort: GrpcSortState) {
     (key) => grpcSortParams[key] === sort,
   );
 }
+
+// A column sorts best first: higher is better only for the win rate.
+export function getGrpcSortDirection(key: GrpcSortKey): GrpcSortDirection {
+  return key === "Win Rate" ? "descending" : "ascending";
+}
 export type GrpcProviderItem = {
   provider: string;
   values: Record<GrpcTableMetric, number | null>;
+  // Decided comparisons behind the win rate: its sample size.
+  winSample: number | null;
   trend: SeriesPoint[];
 };
 
@@ -70,11 +79,7 @@ export function getGrpcTrendSeries(
     const date = Date.parse(row.date);
     if (
       row.metricName !==
-        (metric === "Downtime" ||
-        metric === "Reconnects" ||
-        metric === "Miss Rate"
-          ? `gRPC ${metric} Trend`
-          : `gRPC ${metric} Lag`) ||
+        (isLagMetric(metric) ? `gRPC ${metric} Lag` : `gRPC ${metric} Trend`) ||
       !selectedProviders.has(provider) ||
       !Number.isFinite(date) ||
       !Number.isFinite(row.value) ||
@@ -116,16 +121,19 @@ export function getGrpcProviderItems(
     const metric = grpcTableMetrics.find(
       (label) =>
         row.metricName ===
-        (label === "Downtime" || label === "Reconnects" || label === "Miss Rate"
-          ? `gRPC ${label}`
-          : `gRPC ${label} Lag Entire Period`),
+        (isLagMetric(label)
+          ? `gRPC ${label} Lag Entire Period`
+          : `gRPC ${label}`),
     );
-    if (!metric || !Number.isFinite(row.value) || row.value < 0) continue;
+    const sample = row.metricName === "gRPC Decided Comparisons";
+    if ((!metric && !sample) || !Number.isFinite(row.value) || row.value < 0)
+      continue;
     const provider = normalizeProviderName(row.providerName);
     const item = providers.get(provider) ?? {
       provider,
       values: {
         "Miss Rate": null,
+        "Win Rate": null,
         Avg: null,
         P50: null,
         P95: null,
@@ -133,9 +141,11 @@ export function getGrpcProviderItems(
         Downtime: null,
         Reconnects: null,
       },
+      winSample: null,
       trend: [],
     };
-    item.values[metric] = row.value;
+    if (metric) item.values[metric] = row.value;
+    else item.winSample = row.value;
     providers.set(provider, item);
   }
   const trends = new Map(
@@ -147,6 +157,10 @@ export function getGrpcProviderItems(
     ...item,
     trend: trends.get(item.provider) ?? [],
   }));
+}
+
+function isLagMetric(metric: string) {
+  return !["Downtime", "Reconnects", "Miss Rate", "Win Rate"].includes(metric);
 }
 
 export function formatGrpcDowntime(seconds: number, locale: string) {

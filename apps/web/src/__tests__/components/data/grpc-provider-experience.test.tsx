@@ -67,6 +67,27 @@ const rows: MetricRow[] = ["Helius", "Alchemy"].flatMap(
     },
     {
       providerName,
+      metricName: "gRPC Win Rate",
+      value: index ? 25 : 75,
+      date: "2026-10-26T20:10:00.000Z",
+      unit: "Percent",
+    },
+    {
+      providerName,
+      metricName: "gRPC Decided Comparisons",
+      value: index ? 3500 : 4000,
+      date: "2026-10-26T20:10:00.000Z",
+      unit: "Count",
+    },
+    {
+      providerName,
+      metricName: "gRPC Win Rate Trend",
+      value: index ? 40 : 60,
+      date: "2026-10-26T20:00:00.000Z",
+      unit: "Percent",
+    },
+    {
+      providerName,
       metricName: "gRPC Downtime",
       value: index * 90,
       date: "2026-10-26T20:10:00.000Z",
@@ -350,10 +371,55 @@ describe("gRPC provider experience", () => {
     ).toHaveAttribute("aria-pressed", "true");
   });
 
+  it("shows win rates with their sample size, sorts them best first and charts them", () => {
+    const { onSortChange } = renderExperience();
+    const table = screen.getByRole("table");
+    const winRateCell = (row: HTMLElement) =>
+      within(row).getAllByRole("cell")[6];
+    const providerRows = within(table).getAllByRole("row").slice(1);
+    expect(providerRows[0]).toHaveTextContent("Helius");
+    expect(winRateCell(providerRows[0])).toHaveTextContent(
+      /^75%of 4,000 comparisons$/,
+    );
+    expect(winRateCell(providerRows[1])).toHaveTextContent(
+      /^25%of 3,500 comparisons$/,
+    );
+    fireEvent.click(within(table).getByRole("button", { name: "Win rate" }));
+    expect(onSortChange).toHaveBeenLastCalledWith("Win Rate", "descending");
+
+    const sorted = renderExperience(undefined, undefined, {
+      key: "Win Rate",
+      direction: "descending",
+    });
+    const sortedTable = screen.getAllByRole("table")[1];
+    expect(
+      within(sortedTable).getByRole("columnheader", { name: "Win rate" }),
+    ).toHaveAttribute("aria-sort", "descending");
+    expect(within(sortedTable).getAllByRole("row")[1]).toHaveTextContent(
+      "Helius",
+    );
+    fireEvent.click(
+      within(sortedTable).getByRole("button", { name: "Win rate" }),
+    );
+    expect(sorted.onSortChange).toHaveBeenLastCalledWith(
+      "Win Rate",
+      "ascending",
+    );
+    const controls = screen.getAllByRole("group", { name: "Chart metric" })[0];
+    fireEvent.click(within(controls).getByRole("button", { name: "Win rate" }));
+    expect(
+      screen.getByRole("heading", { name: "Win rate over time" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: "Win rate over time" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Higher is better")).toBeInTheDocument();
+  });
+
   it("shows provider status bands and reconnect markers under Uptime", () => {
     renderExperience();
     const controls = screen.getByRole("group", { name: "Chart metric" });
-    expect(within(controls).getAllByRole("button")).toHaveLength(7);
+    expect(within(controls).getAllByRole("button")).toHaveLength(8);
     fireEvent.click(within(controls).getByRole("button", { name: "Uptime" }));
     expect(
       screen.getByRole("heading", { name: "Uptime timeline" }),

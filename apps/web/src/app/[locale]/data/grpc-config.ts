@@ -36,6 +36,7 @@ export const grpcChartMetrics = [
   "Avg",
   ...grpcPercentiles,
   "Miss Rate",
+  "Win Rate",
   "Uptime",
 ] as const;
 export type GrpcChartMetric = (typeof grpcChartMetrics)[number];
@@ -46,6 +47,9 @@ export const grpcMetricNames = [
   ]),
   "gRPC Miss Rate",
   "gRPC Miss Rate Trend",
+  "gRPC Win Rate",
+  "gRPC Win Rate Trend",
+  "gRPC Decided Comparisons",
   "gRPC Downtime",
   "gRPC Reconnects",
   "gRPC Downtime Trend",
