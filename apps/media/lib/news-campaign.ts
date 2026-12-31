@@ -46,7 +46,7 @@ export interface NewsCampaign {
  */
 export const NEWS_CAMPAIGNS: NewsCampaign[] = [
   {
-    id: "breakpoint-2026",
+    id: "breakpoint-2027",
     primaryCtaUrl: "https://solana.com/breakpoint/registration",
     targetSurfaces: [
       "news-front",
@@ -55,8 +55,8 @@ export const NEWS_CAMPAIGNS: NewsCampaign[] = [
       "category:ecosystem",
       "category:community",
     ],
-    startAt: "2026-01-01T00:00:00.000Z",
-    endAt: "2026-12-31T23:59:59.000Z",
+    startAt: "2026-11-17T12:39:00.000Z",
+    endAt: "2027-09-11T02:00:00.000Z",
     priority: 100,
     enabled: true,
   },
