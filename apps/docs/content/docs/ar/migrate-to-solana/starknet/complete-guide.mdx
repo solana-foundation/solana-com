@@ -1,0 +1,1271 @@
+---
+title: "دليل شامل للتطوير على سولانا لمطوري Starknet"
+sidebarTitle: "الدليل الشامل"
+description: "طابق عقود Cairo وتجريد الحساب الأصلي والرسوم والأدوات على Starknet مع نظيراتها على سولانا، وانقل عقد Cairo إلى Anchor خطوة بخطوة."
+type: guide
+---
+
+لغة Cairo تشبه Rust أصلًا، وStarknet تفصل أصلًا بين شيفرة العقد ونسخه. يربط هذا الدليل عقودك وحساباتك ورسومك وأدواتك بما يقابلها على سولانا، وينقل عقد Cairo إلى Anchor خطوة بخطوة.
+
+## نظرة سريعة [#at-a-glance]
+
+استخدم هذا الجدول مرجعًا سريعًا أثناء القراءة. يربط كل صف مفهومًا من Starknet بالقسم الذي يشرح نظيره على سولانا.
+
+| المفهوم | Starknet | سولانا |
+| --- | --- | --- |
+| [الحالة](#mental-model) | التخزين داخل كل نسخة من العقد | حسابات بيانات تملكها البرامج |
+| [الشيفرة](#programs) | فئة (class) معلنة تُنشر على شكل نسخ | برنامج يُنشر مرة واحدة ويُشارك بين الجميع |
+| [اللغة](#language) | Cairo | Rust، عادةً مع Anchor |
+| [حساب المستخدم](#accounts) | عقد حساب بمنطق تحقق خاص به | حساب keypair. المحافظ الذكية عبارة عن برامج. |
+| [الرسوم المدعومة](#accounts) | خدمة Paymaster | يمكن لأي موقِّع أن يكون دافع الرسوم |
+| [تكلفة التخزين](#state) | تُدفع عن كل عملية كتابة. يتسع التخزين بحرية. | وديعة قابلة للاسترداد لكل حساب، يُحدَّد حجمها مسبقًا |
+| [التجميع](#transactions) | Multicall عبر عقد الحساب | عدة تعليمات في معاملة واحدة |
+| [الحوسبة](#transactions) | تنفيذ مُثبَت بالإثبات، يُقاس بالغاز | حتى 1.4 مليون وحدة حوسبة لكل معاملة |
+| [الرسوم](#transactions) | حدود الموارد، وتُدفع بعملة STRK | رسوم أساسية ورسوم أولوية، تُدفع بعملة SOL |
+| [التوقيعات](/developers/docs/migrate-to-solana/starknet/cryptography) | أي شيء يتحقق منه عقد الحساب، وغالبًا ECDSA على منحنى Stark | Ed25519، مع البرامج المُدمجة (precompiles) لـ secp256k1 وsecp256r1 |
+| [الخصوصية](/developers/docs/migrate-to-solana/starknet/privacy) | Tongo وSTRK20 وGaraga | الأرصدة السرية (Confidential Balances)، والمجمّعات المحمية، وSunspot |
+| [النهائية](#network) | تصبح نهائية عند تسوية إثبات الصحة على Ethereum | نحو 150 ميلي ثانية |
+
+## النموذج الذهني: البرامج والحسابات [#mental-model]
+
+يمثّل نموذج الحسابات التغيير الأكبر. تحتفظ نسخة عقد Starknet بتخزينها في عنوانها الخاص. أما برنامج سولانا فلا يحتفظ بحالة: فهو لا يخزّن شيئًا بنفسه، وتمرّر كل تعليمة الحسابات التي تقرأها وتكتب فيها.
+
+ولأن كل معاملة تصرّح بحساباتها مسبقًا، ينفّذ وقت التشغيل المعاملات التي تكتب في حسابات مختلفة بالتوازي.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+**عقد العدّاد**: عنوان واحد يحتفظ بتجزئة الفئة (class hash) والتخزين.
+
+- **الفئة**: `increment()`
+- **التخزين**: `count`
+
+</Card>
+<Card title="سولانا">
+
+**برنامج العدّاد**: تعليمة `increment`، بلا حالة
+
+يملك:
+
+- **حساب العدّاد**: `count`: 3
+- **حساب العدّاد**: `count`: 12
+- **حساب العدّاد**: `count`: 40
+
+</Card>
+</Columns>
+
+<p className="sol-caption">العدّاد نفسه على السلسلتين. يخدم برنامج واحد على سولانا أي عدد من حسابات العدّاد.</p>
+
+<CodeGroup>
+
+```cairo title="Cairo"
+#[starknet::interface]
+trait ICounter<TContractState> {
+    fn increment(ref self: TContractState);
+    fn get(self: @TContractState) -> u128;
+}
+
+#[starknet::contract]
+mod Counter {
+    use starknet::storage::{
+        StoragePointerReadAccess, StoragePointerWriteAccess,
+    };
+
+    #[storage]
+    struct Storage {
+        count: u128,
+    }
+
+    #[abi(embed_v0)]
+    impl CounterImpl of super::ICounter<ContractState> {
+        fn increment(ref self: ContractState) {
+            self.count.write(self.count.read() + 1);
+        }
+        fn get(self: @ContractState) -> u128 {
+            self.count.read()
+        }
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+</CodeGroup>
+
+<Note>
+
+**أنت تفصل بالفعل بين الشيفرة والنسخ**
+
+على Starknet تعلن فئة مرة واحدة ثم تنشر منها نسخًا عديدة. تذهب سولانا بهذا الفصل خطوة أبعد: تنشر البرنامج مرة واحدة، وتكون كل نسخة حساب بيانات يملكه البرنامج. إنشاء نسخة جديدة معاملة وليس عملية نشر.
+
+</Note>
+
+## من Cairo إلى Rust [#language]
+
+تستعير Cairo الكثير من صياغتها ونموذج الملكية فيها من Rust، لذا فاللغة هي أصغر جزء في الانتقال. تُكتب معظم برامج سولانا بلغة Rust مع [Anchor](https://www.anchor-lang.com/)، الذي يولّد شيفرة التحقق من الحسابات والتسلسل.
+
+<Columns cols={2}>
+<Card title="ما ينتقل معك">
+
+- السمات (traits) والأنواع العامة (generics) و`Option` و`Result` ومطابقة الأنماط.
+- الملكية ونقلها. تضيف Rust مدقّق استعارة (borrow checker) كاملًا وفترات حياة (lifetimes).
+- ماكروهات السمات: يصبح `#[starknet::contract]` هو `#[program]`.
+
+</Card>
+<Card title="ما يتغير">
+
+- لا يوجد `felt252`. استخدم أعدادًا صحيحة ثابتة العرض ومصفوفات بايت.
+- لا توجد بنية `#[storage]`. أنت تعرّف أنواع الحسابات وتسردها لكل تعليمة.
+- لا توجد مكوّنات (components). شارك الشيفرة بوصفها حزم Rust (crates)، أو استدعِ برنامجًا منشورًا.
+- التنفيذ غير مُثبَت بالإثبات. تُقاس الحوسبة بوحدات الحوسبة وتُحدَّد بسقف لكل معاملة.
+
+</Card>
+</Columns>
+
+| Cairo | Rust على سولانا | ملاحظات |
+| --- | --- | --- |
+| `felt252` | `u64`، `[u8; 32]` | اختر نوع العدد الصحيح أو البايتات الذي تحتاجه القيمة. |
+| `u256` | `u64` لكميات الرموز | كميات الرموز من النوع `u64`. راجع [الرموز](#tokens). |
+| `ContractAddress` | `Pubkey` | عنوان من 32 بايت. |
+| `ByteArray` | `String` | مساحة الحساب ثابتة، لذا حدّد حدًا أقصى للطول. |
+
+## الحسابات والمحافظ [#accounts]
+
+كل حساب على Starknet هو عقد ينفّذ `__validate__` و`__execute__`. أما على سولانا، فالمحفظة هي keypair توقّع باستخدام Ed25519، ويغطي تنسيق المعاملات التجميع ورعاية الرسوم. أما قواعد التوقيع المخصصة، مثل مفاتيح الجلسة ومفاتيح المرور، فتوجد في [برنامج المحفظة الذكية](/developers/docs/migrate-to-solana/ethereum/standards/erc4337).
+
+| على Starknet | على سولانا | ملاحظات |
+| --- | --- | --- |
+| Multicall | عدة تعليمات في معاملة واحدة | ذرّية، دون تدخل أي عقد حساب. |
+| Paymaster (SNIP-29) | [دافع الرسوم](/developers/docs/core/fees/fee-sponsorship) | يمكن لأي موقّع الدفع. تدير [Kora](/developers/docs/tools/kora) الرعاية كخدمة وتقبل الرسوم برموز SPL. |
+| التنفيذ الخارجي (SNIP-9) | [التوقيع الجزئي](/developers/docs/core/transactions/partial-signing) | يوقّع المستخدم، ثم يضيف المُرحِّل توقيع دافع الرسوم ويرسل المعاملة قبل انتهاء صلاحية blockhash. |
+| مفاتيح الجلسة | محفظة ذكية أو برنامج جلسات | يوفّر [Swig](https://build.onswig.com) صلاحيات للجلسات. تحصر [مفاتيح جلسة MagicBlock](https://docs.magicblock.gg/pages/tools/session-keys/introduction) نطاق مفتاح مؤقت في برنامجك. |
+| مفاتيح المرور | [البرنامج المدمج secp256r1](/developers/docs/core/programs/precompiles) | يتحقق برنامج المحفظة من توقيع مفتاح المرور على السلسلة. |
+| التوقيع المتعدد والأوصياء | برنامج توقيع متعدد | [Squads](https://developers.squads.so) هو الخيار الشائع. |
+| نشر الحساب | لا يوجد | يمكن لـ keypair جديد التوقيع فورًا. ولا يحتاج إلى SOL إلا لدفع رسومه الخاصة أو rent. |
+| توقيع البيانات المهيكلة (SNIP-12) | توقيع الرسائل خارج السلسلة | راجع [دليل EIP-712](/developers/docs/migrate-to-solana/ethereum/standards/eip712) للاطلاع على النمط. |
+
+### تجميع الاستدعاءات ورعاية الرسوم
+
+يؤدي هذا المثال ما يؤديه multicall عبر paymaster على Starknet: يدفع `feePayer`، وتحمل معاملة واحدة تعليمتين. وهو مقتطع من مثال [رعاية الرسوم](/developers/docs/core/fees/fee-sponsorship)، الذي يعرض الاستيرادات والإعداد.
+
+```typescript
+// The fee payer signs and pays for every transaction this client sends
+const client = await createClient()
+  .use(payer(feePayer))
+  .use(solanaRpc({ rpcUrl, rpcSubscriptionsUrl }))
+  .use(tokenProgram());
+
+// Two instructions in one atomic transaction: create a mint, then mint to the sender
+const createMintIx = await client.token.instructions.createMint({
+  newMint: mint,
+  decimals: 2,
+  mintAuthority: sender.address,
+});
+const mintToSenderIx = await client.token.instructions.mintToATA({
+  mint: mint.address,
+  owner: sender.address,
+  mintAuthority: sender,
+  amount: 100n,
+  decimals: 2,
+});
+
+await client.sendTransaction([createMintIx, mintToSenderIx]);
+```
+
+### رعاية rent إضافة إلى الرسوم
+
+يغطي paymaster في Starknet المعاملة بالكامل. أما دافع الرسوم في سولانا فيغطي رسوم المعاملة فقط. ويأتي rent الحساب الذي تنشئه تعليمة من الحساب المحدد في `payer = …`. وإذا كان ذلك الحساب هو المستخدم، فلن يستطيع مستخدم لا يملك SOL استدعاء التعليمة. في البرنامج، امنح التعليمة حساب payer منفصلًا ليتمكن الراعي من التوقيع عنها:
+
+```rust
+#[derive(Accounts)]
+pub struct OpenPosition<'info> {
+    // Pays rent for the accounts this instruction creates. A sponsor can sign here.
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    // The position belongs to the user, who signs but pays nothing
+    pub user: Signer<'info>,
+
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + Position::INIT_SPACE,
+        seeds = [b"position", user.key().as_ref()],
+        bump
+    )]
+    pub position: Account<'info, Position>,
+
+    pub system_program: Program<'info, System>,
+}
+```
+
+### الإجراءات المُرحَّلة والموقّعة مسبقًا
+
+في Starknet يتصرف المُرحِّل نيابةً عن المستخدم عبر التنفيذ الخارجي، أو يرسل رسالة SNIP-12 يتحقق منها عقد. وفي سولانا، اختر بحسب ما يوقّعه المستخدم: معاملة محددة بدقة، أو نيّة يتحقق منها برنامجك.
+
+| على Starknet | على سولانا | ما يوقّعه المستخدم |
+| --- | --- | --- |
+| التنفيذ الخارجي، مع اتصال المستخدم بالإنترنت | [التوقيع الجزئي](/developers/docs/core/transactions/partial-signing) | المعاملة نفسها بالضبط. ينتهي التوقيع بانتهاء blockhash، بعد نحو 30 ثانية. |
+| معاملة تُوقَّع الآن وتُرسل لاحقًا | [الـ nonces الدائمة](/developers/docs/core/transactions/durable-nonces) | المعاملة نفسها بالضبط. تظل صالحة إلى أن يتقدّم حساب nonce. |
+| رسالة SNIP-12 يتحقق منها عقد، مثل permit أو أمر | [البرنامج المدمج Ed25519](/developers/docs/migrate-to-solana/starknet/cryptography#verify-in-program) | نيّة، وليست معاملة. يبني المُرحِّل المعاملة، ويتحقق برنامجك من الرسالة ومن مهلة الانتهاء ومن nonce أو سجل يمنع إعادة الإرسال. |
+
+<Warning>
+
+**المفاتيح والعناوين لا تنتقل كما هي**
+
+تُشتق عناوين Starknet من class hash، ومحافظ سولانا هي keypair من نوع Ed25519. سيحتاج مستخدموك إلى محافظ جديدة، لذا خطّط لكيفية مطالبتهم برصيدهم. راجع [نقل رمزك ومستخدميك](#move-token-and-users).
+
+</Warning>
+
+## البرامج والنشر [#programs]
+
+[البرنامج](/developers/docs/core/programs) هو حساب يحتفظ بشيفرة قابلة للتنفيذ. ليس له مُنشئ ولا تخزين. تحدد كل تعليمة الحسابات التي تقرأها وتكتب فيها، وتمررها بيئة التشغيل:
+
+<Steps>
+<Step title="وصول التعليمة">
+
+تحدد معرّف البرنامج وقائمة بالحسابات ومصفوفة بايتات من instruction data.
+
+</Step>
+<Step title="تحميل بيئة التشغيل للحسابات">
+
+تتحقق بيئة التشغيل من التوقيعات وتحمّل كل حساب تدرجه التعليمة.
+
+</Step>
+<Step title="تنفيذ البرنامج">
+
+تتلقى نقطة دخول واحدة معرّف البرنامج والحسابات وinstruction data.
+
+</Step>
+<Step title="تثبيت التغييرات">
+
+لا تحتفظ بيئة التشغيل بتغييرات الحسابات إلا إذا نجحت كل التعليمات.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">كيف تنفّذ بيئة التشغيل تعليمة.</p>
+
+### النشر
+
+في Starknet تعلن عن class ثم تنشر نسخة منها. وفي سولانا تنشر البرنامج مرة واحدة وتحصل على معرّف البرنامج. اختبر على validator محلي أو Devnet قبل النشر على Mainnet.
+
+يتطلب النشر keypair ممولًا، لأن sncast يحتاج إلى حساب. أنشئ واحدًا بالأمر `solana-keygen new`، ومولّه على Devnet من [صنبور سولانا](https://faucet.solana.com). راجع [نشر البرامج](/developers/docs/programs/deploying).
+
+<CodeGroup>
+
+```bash title="Starknet"
+scarb build
+
+# Declare the class, then deploy an instance of it
+sncast --account my_account declare \
+  --network sepolia \
+  --contract-name Counter
+sncast --account my_account deploy \
+  --network sepolia \
+  --class-hash <CLASS_HASH>
+```
+
+```bash title="Solana"
+anchor build
+
+# Deploy the program once
+anchor program deploy --provider.cluster devnet
+```
+
+</CodeGroup>
+
+### الترقية
+
+يرقّي عقد Starknet نفسه باستدعاء `replace_class`. أما برنامج سولانا فله صلاحية ترقية، وهي عنوان مسموح له بنشر شيفرة جديدة تحت معرّف البرنامج نفسه. أعد النشر للترقية. لا تتأثر بيانات الحساب، لذا خطّط لكيفية ترحيل الحسابات الحالية إذا تغيّر التخطيط.
+
+تغيّر الترقية الشيفرة لكل حساب يملكه البرنامج. إذا كانت نسخ Starknet لديك تُرقّى بشكل مستقل، فحدّد من يملك الصلاحية.
+
+لجعل البرنامج غير قابل للتعديل، أزل الصلاحية:
+
+```bash
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+### المصانع
+
+يستدعي مصنع Cairo الدالة `deploy_syscall` أو Universal Deployer لإنشاء عقد لكل مجمّع سيولة أو سوق أو مستخدم. في سولانا يتحول ذلك إلى تعليمة تنشئ حسابًا عند PDA. يُشتق العنوان من seeds، فيمكنك حسابه قبل وجود الحساب، كما تفعل مع عنوان counterfactual في Starknet.
+
+يصبح المصنع والعقد الذي ينشره عادةً برنامجًا واحدًا. أبقِ العقود في برامج منفصلة عندما تحتاج إلى صلاحيات ترقية مختلفة.
+
+تجنّب سجلًا أو عدّادًا مشتركًا تكتب إليه كل عملية إنشاء. المعاملات التي تكتب إلى الحساب نفسه تعمل واحدة تلو الأخرى، لذا فحساب واحد قابل للكتابة يجعل كل عمليات الإنشاء تتسلسل. يمكن للعملاء بدلًا من ذلك سرد النسخ باستخدام `getProgramAccounts` أو مفهرس.
+
+## الحالة والتخزين [#state]
+
+تخزين Starknet هو خريطة مفتاح-قيمة تنمو كلما كتبت إليها. أما حالة سولانا فتعيش في حسابات، وأنت تختار حجم كل حساب عند إنشائه.
+
+<Columns cols={2}>
+<Card title="تخزين Starknet">
+
+- ينمو كلما كتب عقد في slot جديد.
+- تُدفع تكلفة كل عملية كتابة ضمن رسوم المعاملة.
+- يبقى على السلسلة دون وديعة ودون أي طريقة لاسترداد التكلفة.
+- يوفّر `StorePacking` الرسوم بملاءمة القيم في عدد أقل من slots.
+
+</Card>
+<Card title="حسابات سولانا">
+
+- لها حجم ثابت يُحدد عند الإنشاء ولا يتغير إلا بتغيير حجم صريح.
+- تحتفظ بوديعة [rent](/developers/docs/core/rent) تتناسب مع حجمها.
+- تعيد الوديعة إليك عندما يغلقها البرنامج.
+- لا يمكن الكتابة إليها إلا من البرنامج الذي يملكها.
+
+</Card>
+</Columns>
+
+<Columns cols={3}>
+<Card title="الحد الأقصى لحجم الحساب">
+
+**10 MiB.** لكل حساب. يمكن للبرنامج أن يملك أي عدد من الحسابات.
+
+</Card>
+<Card title="النمو لكل تعليمة">
+
+**10٬240 بايت.** هو أقصى ما يمكن أن ينمو به الحساب في تعليمة واحدة.
+
+</Card>
+<Card title="الوديعة">
+
+**قابلة للاسترداد.** يدفعها الحساب الذي تسمّيه التعليمة بصفته الدافع، وغالبًا ما يكون المستخدم.
+
+</Card>
+</Columns>
+
+### تصميم الحسابات
+
+- **حساب واحد لكل مستخدم أو مركز.** المعاملات التي تكتب إلى حسابات مختلفة تعمل بالتوازي.
+- **لا مجموعات غير محدودة.** القائمة التي تنمو إلى ما لا نهاية لا تتسع في حساب واحد. أعطِ كل عنصر حسابه الخاص.
+- **حدّد من يدفع.** دافع التعليمة يموّل الوديعة للحسابات التي ينشئها. أما دافع الرسوم فلا يفعل ذلك، لذا يحتاج المستخدم المدعوم إلى أن يكون الراعي هو الدافع. راجع [رعاية rent إضافةً إلى الرسوم](#accounts).
+- **أغلق ما لم تعد بحاجة إليه.** إغلاق الحساب يعيد وديعته.
+- **استخدم zero-copy للتخطيطات الكبيرة.** تقرأ [حسابات zero-copy](https://www.anchor-lang.com/docs/features/zero-copy) في Anchor الحسابات الكبيرة دون إلغاء تسلسلها.
+
+## المعاملات والرسوم والحدود [#transactions]
+
+تجمع [المعاملة](/developers/docs/core/transactions) في سولانا تعليمة واحدة أو أكثر مع التوقيعات التي تصرّح بها. تستدعي كل تعليمة برنامجًا واحدًا وتسرد الحسابات التي تقرؤها وتكتب إليها.
+
+<Columns cols={2}>
+<Card title="معاملة Starknet">
+
+- تعمل عبر عقد حساب المرسل.
+- يحدد ترتيبها nonce التسلسلي للحساب.
+- تحدد حدود الموارد لـ L1 gas وL2 gas وL1 data gas.
+- تدفع الرسوم بـ STRK. تحتاج الرموز الأخرى إلى paymaster.
+
+</Card>
+<Card title="معاملة سولانا">
+
+- تحمل عدة تعليمات وعدة موقّعين.
+- تستخدم blockhash حديثًا وتنتهي صلاحيتها بعد 150 كتلة، أي نحو 30 ثانية.
+- تسرد كل حساب تقرؤه أو تكتب إليه قبل التنفيذ.
+- تدفع الرسوم بـ SOL. لا يلزم أن يكون دافع الرسوم هو المستخدم.
+
+</Card>
+</Columns>
+
+<Columns cols={3}>
+<Card title="الرسوم الأساسية">
+
+**5٬000 lamport.** تُحتسب لكل توقيع. 1 SOL يساوي 1٬000٬000٬000 lamport.
+
+</Card>
+<Card title="رسوم الأولوية">
+
+**اختيارية.** حد وحدات الحوسبة مضروبًا في السعر الذي تحدده. وهي تؤدي دور البقشيش.
+
+</Card>
+<Card title="Rent">
+
+**وديعة قابلة للاسترداد.** تُدفع عندما تنشئ تعليمة حسابًا. راجع [الحالة والتخزين](#state).
+
+</Card>
+</Columns>
+
+### حدود يجب مراعاتها في التصميم
+
+تضع سولانا حدًّا أقصى لكل معاملة من حيث البايتات ووحدات الحوسبة. تأكد من القيم الحالية في مرجع [ميزانية الحوسبة](/developers/docs/core/fees/compute-budget).
+
+<Columns cols={3}>
+<Card title="حجم المعاملة">
+
+**1,232 بايت.** و4,096 بايت مع صيغة المعاملات v1.
+
+</Card>
+<Card title="الحوسبة لكل معاملة">
+
+**1.4 مليون وحدة حوسبة.** القيمة الافتراضية 200,000 لكل تعليمة إلى أن تطلب المزيد.
+
+</Card>
+<Card title="عمق مكدس التعليمات">
+
+**5.** التعليمة ذات المستوى الأعلى بالإضافة إلى أربعة استدعاءات متداخلة لبرامج أخرى. يصبح الحد 9 مع [SIMD-0268](/developers/docs/core/cpi/cpi-execution).
+
+</Card>
+</Columns>
+
+### الحوسبة الثقيلة
+
+يجعل التنفيذ المثبت بالإثباتات العمليات الحسابية الطويلة ميسورة التكلفة على Starknet، لذا غالبًا ما تعمل حسابات AMM ومنطق الألعاب بالكامل على السلسلة. افحص أثقل دالة لديك مقابل حد الحوسبة مبكرًا:
+
+- **قِسها.** تعرض سجلات المعاملات وحدات الحوسبة المستخدمة، وتقيسها [Mollusk](/developers/docs/programs/testing/mollusk) في الاختبارات.
+- **قسّم العمل.** وزّع حلقة تكرارية طويلة على عدة معاملات واحفظ التقدم في حساب.
+- **احسب خارج السلسلة وتحقق على السلسلة.** تحقق من توقيع أو إثبات Merkle أو إثبات المعرفة الصفرية بدلًا من تكرار الحساب.
+- **استخدم الحساب بالأعداد الصحيحة.** تُحاكى الأعداد العشرية العائمة برمجيًا، لذا استخدم أعدادًا صحيحة ذات فاصلة ثابتة. للقيم الأكبر من `u128`، استخدم نوع عدد صحيح بحجم 256 بت من crate مثل [spl-math](https://docs.rs/spl-math).
+
+راجع [قيود البرامج](/developers/docs/programs/limitations) للاطلاع على القائمة الكاملة.
+
+## أنماط Cairo على سولانا [#patterns]
+
+لمعظم تعابير Cairo ما يقابلها في سولانا. استخدم هذه الخريطة عند قراءة عقد تنوي نقله.
+
+| Cairo | سولانا | كيف تتم المقابلة |
+| --- | --- | --- |
+| `Map<K, V>` | Program Derived Addresses | اشتق عنوان حساب واحدًا لكل مفتاح من seeds، وخزّن القيمة في ذلك الحساب. يُقرأ المفتاح المفقود على أنه صفر، لكن يجب أن يكون الـ PDA موجودًا قبل الكتابة إليه. أنشئه باستخدام `init`، أو `init_if_needed` مع التحقق من أن الحساب جديد قبل كتابة الحالة الأولية. راجع [حسابات PDA](/developers/docs/core/pda/pda-accounts). |
+| `Vec` للتخزين | قائمة محدودة، أو صفحات، أو حساب واحد لكل عنصر | لا يمكن لحساب أن ينمو دون حد. احتفظ بقائمة ذات طول أقصى ثابت في حساب واحد، أو قسّمها على حسابات صفحات، أو وسّع الحساب باستخدام `realloc` من Anchor، أو امنح كل عنصر PDA خاصًا به. يسرد العملاء الحسابات الخاصة بكل عنصر باستخدام [`getProgramAccounts`](/developers/docs/rpc/http/getprogramaccounts)، التي تعيدها بترتيب غير محدد، لذا خزّن فهرسًا في كل حساب إذا كان الترتيب مهمًا. |
+| `StorePacking` | أنواع حقول بحجم يناسب كل قيمة | يكتب تسلسل Borsh الافتراضي في Anchor حقول الحساب الواحد تلو الآخر دون حشو، فلا توجد slots لتعبئتها. تستخدم حسابات zero-copy تخطيطًا بأسلوب C قد يضيف حشوًا للمحاذاة. يحدد حجم الحساب وديعة rent، لذا اختر أصغر نوع يناسب كل قيمة. |
+| `get_caller_address()` | حسابات `Signer` | أدرج كل موقّع مطلوب كحساب وتحقق منه. يمكن أن يكون للمعاملة الواحدة عدة موقّعين. |
+| `#[constructor]` | تعليمة initialize | أنشئ حسابات البرنامج واملأها في تعليمة مخصصة، وامنع تشغيلها مرتين. |
+| `OwnableComponent` | فحوص الموقّع والعنوان | خزّن عنوان الجهة المخوّلة في حساب واشترط أن يوقّع ذلك العنوان. |
+| المُرسِلات (Dispatchers) | Cross-Program Invocations | استدعِ برنامجًا آخر مع الحسابات التي يحتاجها. يجب أن تسردها المعاملة كلها. يمكن للبرنامج أن يوقّع نيابةً عن حسابات PDA الخاصة به، وبهذه الطريقة ينقل الرموز المميزة التي يحتفظ بها. |
+| `replace_class` | صلاحية الترقية | انشر شيفرة جديدة على معرّف البرنامج نفسه، أو أزل الصلاحية لجعل البرنامج غير قابل للتغيير. جهة صلاحية واحدة ترقّي الشيفرة لكل حساب يملكه البرنامج. |
+| `self.emit(...)` | `emit!` من Anchor | تُكتب [الأحداث](/developers/docs/programs/anchor-events) في سجلات المعاملات وليس فيها حقول `#[key]` مفهرسة. لا يوجد استعلام على السلسلة بحسب المفتاح، لذا افهرس السجلات أو اقرأ حالة الحساب. |
+| دوال العرض | قراءات الحسابات من جهة العميل | بيانات الحساب عامة. اجلبها وفكّ ترميزها عبر RPC دون استدعاء البرنامج. للقيمة المحسوبة من الحالة والوقت، كرّر الحساب في العميل أو حاكِ تعليمة تعيدها. |
+| حواجز إعادة الدخول | التحقق من الحسابات و CPI | يمنع وقت التشغيل إعادة دخول برنامج ما عبر برنامج آخر. تحقّق من الحسابات ومعرّفات البرامج التي تُمرَّر إليك. |
+| `assert(cond, 'msg')` | `require!` و`#[error_code]` | عرّف تعداد (enum) أخطاء وأرجِع متغيراته. فشل أي تعليمة يعيد المعاملة بأكملها إلى حالتها السابقة. |
+| `get_block_timestamp()` | حساب النظام (sysvar) المسمى `Clock` | اقرأ الوقت عبر `Clock::get()?.unix_timestamp`، واقرأ الـ slot من البنية نفسها. الطابع الزمني من النوع `i64`، بينما هو `u64` في Cairo. |
+| `deploy_syscall` | تعليمة تنشئ PDA | أنشئ حساباً لكل مجمّع سيولة أو سوق بدلاً من إنشاء عقد. |
+| استدعاءات المكتبات | حزمة Rust (crate) مشتركة | يعمل CPI دائماً في سياق البرنامج المُستدعى. لإعادة استخدام المنطق على حالتك الخاصة، ضمّنه في برنامجك عند البناء. |
+| استكشاف الواجهات عبر SRC5 | فحوصات معرّف البرنامج والمالك | لا تُعلن البرامج عن واجهاتها. تحقّق من معرّف البرنامج الذي تستدعيه ومن مالك كل حساب. |
+| `#[l1_handler]` | برنامج جسر أو مراسلة | سولانا شبكة من الطبقة الأولى (layer 1)، فلا توجد شبكة L1 لإرسال الرسائل إليها. تمر الاستدعاءات عبر السلاسل من خلال بروتوكول مراسلة. |
+
+### تتحول Map إلى PDAs
+
+يوفّر لك [Program Derived Address (PDA)](/developers/docs/core/pda) عملية البحث من المفتاح إلى القيمة التي يوفّرها `Map`. تمثّل الـ seeds المفتاح، ويحتفظ الحساب الموجود عند العنوان المشتق بالقيمة.
+
+يؤثر اختيار الـ seed أيضاً في العميل الذي يستدعي البرنامج. فعميل TypeScript المُنشأ باستخدام [Codama](/developers/docs/programs/codama/clients) يشتق عنوان PDA نيابةً عن المستدعي عندما تأتي كل seed من حسابات التعليمة أو وسائطها. أما إذا كانت إحدى الـ seeds تقرأ حقلاً مخزناً في حساب، فيشتق المستدعي العنوان في شيفرته الخاصة، لأن العميل المُنشأ لا يجلب بيانات الحساب.
+
+<CodeGroup>
+
+```cairo title="Cairo"
+#[storage]
+struct Storage {
+    balances: Map<ContractAddress, u256>,
+}
+
+// write
+self.balances.entry(get_caller_address()).write(amount);
+// read
+self.balances.entry(address).read()
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+</CodeGroup>
+
+### تتحول الـ dispatchers إلى CPIs
+
+[Cross-Program Invocation (CPI)](/developers/docs/core/cpi) هو استدعاء برنامج لبرنامج آخر. هنا يمر تحويل الرمز عبر Token Program بدلاً من dispatcher الخاص بـ ERC20.
+
+<CodeGroup>
+
+```cairo title="Cairo"
+let token = IERC20Dispatcher { contract_address: token_address };
+token.transfer_from(get_caller_address(), recipient, amount);
+```
+
+```rust title="Rust with Anchor"
+let cpi_accounts = TransferChecked {
+    from: ctx.accounts.from.to_account_info(),
+    mint: ctx.accounts.mint.to_account_info(),
+    to: ctx.accounts.to.to_account_info(),
+    authority: ctx.accounts.owner.to_account_info(),
+};
+let cpi_ctx = CpiContext::new(ctx.accounts.token_program.key(), cpi_accounts);
+token_interface::transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+```
+
+</CodeGroup>
+
+### العقود التي تحتفظ بالرموز
+
+يحتفظ عقد Cairo بالرموز كرصيد ERC20 عند عنوانه الخاص. أما في سولانا فتوجد رموز البرنامج في token account سلطته (authority) هي PDA. يملك Token Program كل token account، وتحدد السلطة من يستطيع نقل الرصيد. ولإرسال الرموز إلى الخارج يوقّع البرنامج عن الـ PDA بتمرير الـ seeds الخاصة به إلى `CpiContext::new_with_signer`. راجع [CPIs مع موقّعي PDA](/developers/docs/core/cpi/cpi-with-pda).
+
+<CodeGroup>
+
+```cairo title="Cairo"
+// The contract holds tokens at its own address and sends them out
+let token = IERC20Dispatcher { contract_address: self.token.read() };
+assert(token.transfer(recipient, amount), 'Transfer failed');
+```
+
+```rust title="Rust with Anchor"
+// Same transfer as above, but the vault PDA is the authority and the program signs for it
+let mint_key = ctx.accounts.mint.key();
+let signer_seeds: &[&[&[u8]]] = &[&[b"vault", mint_key.as_ref(), &[ctx.accounts.vault.bump]]];
+let cpi_accounts = TransferChecked {
+    from: ctx.accounts.vault_tokens.to_account_info(),
+    mint: ctx.accounts.mint.to_account_info(),
+    to: ctx.accounts.recipient_tokens.to_account_info(),
+    authority: ctx.accounts.vault.to_account_info(), // the PDA, not a user
+};
+let cpi_ctx = CpiContext::new_with_signer(
+    ctx.accounts.token_program.key(),
+    cpi_accounts,
+    signer_seeds, // the PDA's seeds stand in for its signature
+);
+token_interface::transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+```
+
+</CodeGroup>
+
+من يبني المعاملة هو من يختار الحسابات التي يمررها، لذلك تتحقق بنية حسابات التعليمة من كل حساب. هنا يجب أن يقع الـ vault عند عنوانه المشتق وأن يعود إلى الموقّع، ويجب أن يكون token account هو الخاص بالـ vault لتلك العملة (mint). تحقّق من الوجهة بالطريقة نفسها، مثلاً باستخدام `token::mint`. راجع [قيود الحسابات](https://www.anchor-lang.com/docs/references/account-constraints) في Anchor.
+
+```rust
+#[derive(Accounts)]
+pub struct Withdraw<'info> {
+    pub authority: Signer<'info>,
+
+    // The vault sits at the address its seeds derive, and only its authority can withdraw
+    #[account(
+        seeds = [b"vault", mint.key().as_ref()],
+        bump = vault.bump,
+        has_one = authority,
+        has_one = mint,
+    )]
+    pub vault: Account<'info, Vault>,
+
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    // The vault's own token account for this mint
+    #[account(
+        mut,
+        associated_token::mint = mint,
+        associated_token::authority = vault,
+        associated_token::token_program = token_program,
+    )]
+    pub vault_tokens: InterfaceAccount<'info, TokenAccount>,
+
+    // The destination token account and the token program follow
+}
+```
+
+### دوال العرض التي تحسب قيمة
+
+في Starknet، يقرأ العميل أي دالة عرض (view) عبر `starknet_call`: تنفّذ العقدة الدالة على الحالة الحالية دون معاملة. لا يوجد ما يعادل ذلك في سولانا. بيانات الحساب عامة، لذا لا تحتاج قراءة قيمة مخزنة إلى استدعاء برنامج، لكن البرنامج لا يعمل إلا كتعليمة داخل معاملة. أما القيمة المشتقة من الحالة والوقت الحالي، مثل المبلغ المستحق (vested)، فلا تُحدَّث باستمرار في أي حساب، ولذلك أمامك خياران:
+
+- **أعد الحساب في العميل.** اجلب الحسابات واحسب القيمة. يتطلب ذلك قراءة حساب واحد، لكن يجب أن يحافظ البرنامج والعميل على الصيغة نفسها.
+- **حاكِ تعليمة تُرجع القيمة.** يبقى المنطق في البرنامج. يضع العميل التعليمة في معاملة ويحاكيها، وهذا لا يفرض أي رسوم ولا يغيّر أي حالة ويتجاوز التحقق من التوقيعات، لذا لا يحتاج العميل إلى التوقيع.
+
+تعرض الأمثلة الخيار الثاني. في البرنامج، تؤدي تعليمة ما عمل دالة العرض في Cairo وتُرجع القيمة. وفي العميل، تحل المحاكاة محل `starknet_call`. افحص النتيجة بحثاً عن خطأ قبل فك ترميز بيانات الإرجاع. يحذف وقت التشغيل البايتات الصفرية الأخيرة من بيانات الإرجاع، ويُسقطها كلياً عندما تكون كل البايتات أصفاراً، لذا أعِد حشوها لتصل إلى طولها الكامل:
+
+<CodeGroup>
+
+```cairo title="Cairo"
+// A view: self is a read-only snapshot, and clients call it with starknet_call
+fn vested_amount(self: @ContractState) -> u256 {
+    let now = get_block_timestamp();
+    let start = self.start.read();
+    let duration = self.duration.read();
+    let elapsed = if now <= start { 0 } else { core::cmp::min(now - start, duration) };
+    self.total.read() * elapsed.into() / duration.into()
+}
+```
+
+```rust title="Rust with Anchor"
+// Anchor returns the value as the transaction's return data
+pub fn vested_amount(ctx: Context<VestedAmount>) -> Result<u64> {
+    let schedule = &ctx.accounts.schedule;
+    let now = Clock::get()?.unix_timestamp;
+    let elapsed = now.saturating_sub(schedule.start).clamp(0, schedule.duration);
+    let vested = (schedule.total as u128)
+        .checked_mul(elapsed as u128)
+        .and_then(|x| x.checked_div(schedule.duration as u128))
+        .ok_or(VestingError::MathOverflow)?;
+    Ok(vested as u64)
+}
+```
+
+</CodeGroup>
+
+<CodeGroup>
+
+```typescript title="starknet.js"
+// starknet_call runs the view without a transaction or a signature
+const vesting = new Contract({ abi, address: vestingAddress, providerOrAccount: provider });
+const vested = await vesting.call("vested_amount");
+```
+
+```typescript title="TypeScript with Kit"
+// Simulation skips signature checks, so compile the message without signing it.
+// Use any funded address as the fee payer. A simulation charges nothing.
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayer(feePayerAddress, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([vestedAmountInstruction], m),
+);
+const { value } = await rpc
+  .simulateTransaction(getBase64EncodedWireTransaction(compileTransaction(message)), {
+    encoding: "base64",
+  })
+  .send();
+if (value.err) {
+  throw new Error("Simulation failed: " + JSON.stringify(value.err));
+}
+const returnData = value.returnData;
+if (returnData && returnData.programId !== VESTING_PROGRAM_ADDRESS) {
+  throw new Error("Return data came from another program");
+}
+// Trailing zero bytes are dropped, so pad to the u64's 8 bytes. No return data means 0.
+const bytes = new Uint8Array(8);
+if (returnData) bytes.set(getBase64Encoder().encode(returnData.data[0]));
+const vested = getU64Decoder().decode(bytes);
+```
+
+</CodeGroup>
+
+## نقل عقد Cairo [#port-a-contract]
+
+يوضح هذا الشرح خطوة بخطوة نقل عقد تصويت صغير. تخزّن نسخة Cairo المالك ومجموعة من المرشحين وعدد الأصوات لكل مرشح. يمكن للمالك وحده إضافة مرشحين، ويمكن لأي شخص التصويت:
+
+```cairo
+#[starknet::interface]
+pub trait IVoting<TContractState> {
+    fn add_candidate(ref self: TContractState, name: felt252);
+    fn vote(ref self: TContractState, name: felt252);
+    fn votes(self: @TContractState, name: felt252) -> u64;
+}
+
+#[starknet::contract]
+mod Voting {
+    use starknet::storage::{
+        Map, StoragePathEntry, StoragePointerReadAccess,
+        StoragePointerWriteAccess,
+    };
+    use starknet::{ContractAddress, get_caller_address};
+
+    #[storage]
+    struct Storage {
+        owner: ContractAddress,
+        is_candidate: Map<felt252, bool>,
+        votes: Map<felt252, u64>,
+    }
+
+    #[constructor]
+    fn constructor(ref self: ContractState, owner: ContractAddress) {
+        self.owner.write(owner);
+    }
+
+    #[abi(embed_v0)]
+    impl VotingImpl of super::IVoting<ContractState> {
+        fn add_candidate(ref self: ContractState, name: felt252) {
+            assert(get_caller_address() == self.owner.read(), 'Only owner');
+            self.is_candidate.entry(name).write(true);
+        }
+
+        fn vote(ref self: ContractState, name: felt252) {
+            assert(self.is_candidate.entry(name).read(), 'Unknown candidate');
+            let count = self.votes.entry(name).read();
+            self.votes.entry(name).write(count + 1);
+        }
+
+        fn votes(self: @ContractState, name: felt252) -> u64 {
+            self.votes.entry(name).read()
+        }
+    }
+}
+```
+
+<Steps>
+<Step title="ربط الدوال بالتعليمات">
+
+تتحول الدالة البانية إلى `initialize`، وتصبح الدالتان الخارجيتان تعليمات. تأخذ كل تعليمة سياقًا يسرد حساباتها. جسم `add_candidate` فارغ لأن سياقها يقوم بكل العمل.
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        ctx.accounts.config.owner = ctx.accounts.owner.key();
+        Ok(())
+    }
+
+    pub fn add_candidate(_ctx: Context<AddCandidate>, _name: String) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote(ctx: Context<Vote>, _name: String) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes = candidate.votes.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="تعريف الحسابات التي تحتفظ بالحالة">
+
+يتحول متغير التخزين `owner` إلى حساب `Config`. وتُدمج الخريطتان في حساب `Candidate` واحد لكل مرشح. يحسب `InitSpace` عدد البايتات التي يحتاجها كل حساب.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Config {
+    pub owner: Pubkey,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes: u64,
+}
+```
+
+</Step>
+<Step title="استبدال الدالة البانية">
+
+ينشئ `init` حساب الإعدادات عند PDA، ويموّل `payer` وديعة rent الخاصة به. لا يمكن إنشاء PDA ذي seeds ثابتة إلا مرة واحدة، لذا لا يمكن تشغيل `initialize` مرتين. وخلافًا للدالة البانية، يمكن لأي شخص استدعاؤها أولًا، فاستدعِها فور النشر، أو تحقق من الموقّع مقابل عنوان معروف.
+
+```rust
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+
+    #[account(
+        init,
+        payer = owner,
+        space = 8 + Config::INIT_SPACE,
+        seeds = [b"config"],
+        bump
+    )]
+    pub config: Account<'info, Config>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="إضافة المرشحين بصفتك المالك">
+
+اسم المرشح هو seed لـ PDA، لذا يشتق كل اسم حسابه الخاص. يحلّ `has_one = owner` محل التحقق من `get_caller_address()`: تفشل التعليمة ما لم يطابق الموقّع المالك المخزَّن في الإعدادات. يتسع الـ seed الواحد لـ 32 بايت كحد أقصى، لذا قم بتجزئة الأسماء الأطول.
+
+```rust
+#[derive(Accounts)]
+#[instruction(name: String)]
+pub struct AddCandidate<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+
+    #[account(seeds = [b"config"], bump, has_one = owner)]
+    pub config: Account<'info, Config>,
+
+    #[account(
+        init,
+        payer = owner,
+        space = 8 + Candidate::INIT_SPACE,
+        seeds = [b"candidate", name.as_bytes()],
+        bump
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="التصويت">
+
+اختفت الخريطة `is_candidate`. إذا لم يكن حساب المرشح موجودًا، تفشل المعاملة قبل تشغيل شيفرتك. يحافظ هذا النقل على سلوك الأصل ولا يقصر كل مصوّت على صوت واحد. لإضافة ذلك، أنشئ PDA تكون seeds الخاصة به المصوّت والمرشح.
+
+```rust
+#[derive(Accounts)]
+#[instruction(name: String)]
+pub struct Vote<'info> {
+    #[account(mut, seeds = [b"candidate", name.as_bytes()], bump)]
+    pub candidate: Account<'info, Candidate>,
+}
+```
+
+</Step>
+<Step title="البناء والاختبار">
+
+يبني `anchor test` البرنامج ويشغّل اختباراته. راجع [الاختبار](#testing) للاطلاع على اختبار لهذا البرنامج.
+
+```bash
+anchor build
+anchor test
+```
+
+</Step>
+</Steps>
+
+<Note>
+
+**ماذا حدث لدالة العرض؟**
+
+تنتقل `votes` إلى العميل. اشتق عنوان المرشح من اسمه، واجلب الحساب عبر RPC، وفك ترميزه باستخدام العميل المولَّد من [IDL](/developers/docs/programs/idls) الخاص بالبرنامج. أما دالة العرض التي تحسب قيمة من الحالة فتحتاج إلى نهج آخر. راجع [دوال العرض التي تحسب قيمة](#patterns).
+
+</Note>
+
+## الاختبار [#testing]
+
+تُكتب اختبارات Starknet Foundry بلغة Cairo وتُشغَّل على سلسلة محاكاة. أما اختبارات سولانا فتُكتب بلغة Rust أو TypeScript وتحمّل البرنامج المترجَم في آلة افتراضية داخل العملية نفسها. تُختبر مشاريع Anchor الجديدة باستخدام [LiteSVM](/developers/docs/tools/litesvm). ولمعظم الـ cheatcodes ما يقابلها:
+
+| Starknet Foundry | سولانا | ملاحظات |
+| --- | --- | --- |
+| `start_cheat_caller_address` | التوقيع بأي keypair | ينشئ الاختبار keypairs بحرية، فلا يحتاج إلى cheatcode ليتصرف كمستخدم آخر. |
+| `start_cheat_block_timestamp` | LiteSVM `set_sysvar`، `warp_to_slot` | اضبط الساعة أو انتقل إلى slot معيّن. |
+| `store`، `load` | LiteSVM `set_account`، `get_account` | اكتب أي حساب واقرأه مباشرةً. |
+| `mock_call` | LiteSVM `set_account` | حمّل مسبقًا الحساب الذي يقرؤه برنامجك، مثل مصدر الأسعار. |
+| نشر نموذج ERC20 وهمي | [litesvm-token](/developers/docs/tools/litesvm/additional-crates/testing-with-spl-tokens) | ينشئ mint accounts وtoken accounts والأرصدة، كلًّا منها باستدعاء واحد. اجعل إصداره مطابقًا لإصدار `litesvm`. |
+| `spy_events` | سجلات المعاملة | تتضمن نتيجة المعاملة سجلاتها. |
+| `#[should_panic(expected: ...)]` | تحقق من رمز الخطأ | أخطاء Anchor المخصصة هي 6000 مضافًا إليها ترتيب الـ variant. الأخطاء الصادرة عن برنامج تستدعيه تحمل رمز ذلك البرنامج، وإنشاء حساب موجود بالفعل يفشل في System Program. |
+| تكرار استدعاء | LiteSVM `expire_blockhash` | يرفض LiteSVM معاملة مطابقة لمعاملة عالجها من قبل. أنهِ صلاحية blockhash بينهما. |
+| التوقيع باستخدام `snforge_std::signature` | تعليمات Ed25519 | فعّل ميزة Cargo المسماة `precompiles` في LiteSVM، وهي معطّلة افتراضيًا، وإلا فشلت تعليمات التحقق مع `InvalidProgramForExecution`. |
+| اختبار fork | [Surfpool](/developers/docs/tools/surfpool) | شبكة محلية تجلب حسابات mainnet عند الطلب. |
+| اختبار fuzzing | [Trident](https://github.com/Ackee-Blockchain/trident) | أداة fuzzer لبرامج سولانا. |
+| تقارير الغاز | [Mollusk](/developers/docs/programs/testing/mollusk) | تقيس وحدات الحوسبة لكل تعليمة. |
+
+يتحقق هذان الاختباران من السلوك نفسه في عقد التصويت ونسخته المنقولة. يضيف المالك مرشحًا، ثم يصوّت شخص آخر، فيصبح العدد 1.
+
+<CodeGroup>
+
+```cairo title="Starknet Foundry"
+use snforge_std::{
+    ContractClassTrait, DeclareResultTrait, declare, start_cheat_caller_address,
+    stop_cheat_caller_address,
+};
+use starknet::ContractAddress;
+use voting::{IVotingDispatcher, IVotingDispatcherTrait};
+
+#[test]
+fn owner_adds_a_candidate_and_anyone_votes() {
+    let owner: ContractAddress = 'owner'.try_into().unwrap();
+    let contract = declare("Voting").unwrap().contract_class();
+    let (address, _) = contract.deploy(@array![owner.into()]).unwrap();
+    let voting = IVotingDispatcher { contract_address: address };
+
+    // Pretend the next calls come from the owner
+    start_cheat_caller_address(address, owner);
+    voting.add_candidate('alice');
+    stop_cheat_caller_address(address);
+
+    voting.vote('alice');
+    assert(voting.votes('alice') == 1, 'wrong count');
+}
+```
+
+```rust title="Rust with LiteSVM"
+use {
+    anchor_lang::{
+        prelude::*, solana_program::instruction::Instruction, system_program,
+        InstructionData, ToAccountMetas,
+    },
+    litesvm::LiteSVM,
+    solana_keypair::Keypair,
+    solana_message::{Message, VersionedMessage},
+    solana_signer::Signer,
+    solana_transaction::versioned::VersionedTransaction,
+};
+
+// Build one instruction, sign it, and send it
+fn send(svm: &mut LiteSVM, signer: &Keypair, data: Vec<u8>, accounts: Vec<AccountMeta>) {
+    let ix = Instruction::new_with_bytes(voting::id(), &data, accounts);
+    let msg = Message::new_with_blockhash(&[ix], Some(&signer.pubkey()), &svm.latest_blockhash());
+    let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[signer]).unwrap();
+    svm.send_transaction(tx).unwrap();
+}
+
+#[test]
+fn owner_adds_a_candidate_and_anyone_votes() {
+    let owner = Keypair::new();
+    let voter = Keypair::new();
+    let name = "alice".to_string();
+    let config = Pubkey::find_program_address(&[b"config"], &voting::id()).0;
+    let candidate =
+        Pubkey::find_program_address(&[b"candidate", name.as_bytes()], &voting::id()).0;
+
+    let mut svm = LiteSVM::new();
+    svm.add_program_from_file(voting::id(), "../../target/deploy/voting.so").unwrap();
+    svm.airdrop(&owner.pubkey(), 1_000_000_000).unwrap();
+    svm.airdrop(&voter.pubkey(), 1_000_000_000).unwrap();
+
+    // Any keypair can sign in a test, so no caller cheatcode is needed
+    send(
+        &mut svm,
+        &owner,
+        voting::instruction::Initialize {}.data(),
+        voting::accounts::Initialize {
+            owner: owner.pubkey(),
+            config,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    );
+    send(
+        &mut svm,
+        &owner,
+        voting::instruction::AddCandidate { _name: name.clone() }.data(),
+        voting::accounts::AddCandidate {
+            owner: owner.pubkey(),
+            config,
+            candidate,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    );
+    send(
+        &mut svm,
+        &voter,
+        voting::instruction::Vote { _name: name }.data(),
+        voting::accounts::Vote { candidate }.to_account_metas(None),
+    );
+
+    // Read the account directly: there is no view function to call
+    let account = svm.get_account(&candidate).unwrap();
+    let state = voting::Candidate::try_deserialize(&mut account.data.as_slice()).unwrap();
+    assert_eq!(state.votes, 1);
+}
+```
+
+</CodeGroup>
+
+يعيد LiteSVM سجلات المعاملة لكنه لا يفك ترميز الأحداث. يكتب كل `emit!` في Anchor سطر سجل `Program data:`، لذا يمكن لدالة مساعدة قصيرة أن تفك ترميز الأحداث وتتيح للاختبار التحقق منها كما يفعل مع `spy_events`. تطابق الدالة المساعدة الأحداث بحسب المُميِّز (discriminator) فقط، لذا تفترض أنه لا يوجد برنامج آخر في المعاملة يصدر حدثًا بالاسم نفسه:
+
+<CodeGroup>
+
+```cairo title="Starknet Foundry"
+use snforge_std::{EventSpyAssertionsTrait, spy_events};
+
+let mut spy = spy_events();
+vault.deposit(100);
+spy.assert_emitted(@array![
+    (vault.contract_address, Vault::Event::Deposited(Vault::Deposited { user, amount: 100 })),
+]);
+```
+
+```rust title="Rust with LiteSVM"
+use base64::Engine;
+
+// Replaces spy_events: decode Anchor events from "Program data:" log lines
+fn events<E: AnchorDeserialize + Discriminator>(meta: &TransactionMetadata) -> Vec<E> {
+    meta.logs
+        .iter()
+        .filter_map(|line| line.strip_prefix("Program data: "))
+        .filter_map(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+        .filter(|bytes| bytes.starts_with(E::DISCRIMINATOR))
+        .map(|bytes| E::deserialize(&mut &bytes[E::DISCRIMINATOR.len()..]).unwrap())
+        .collect()
+}
+
+// In a test
+let deposits: Vec<Deposited> = events(&meta);
+assert_eq!(deposits[0].amount, 100);
+```
+
+</CodeGroup>
+
+## الرموز المميزة والمعايير [#tokens]
+
+تتبع رموز Starknet المميزة معايير ERC، عادةً عبر مكونات Cairo من OpenZeppelin. في سولانا لا تنشر شيفرة الرمز المميز: فالرمز المميز هو mint account ضمن Token Program، ولكل حامل token account. تغطي أدلة Ethereum كل معيار وتنطبق على نسخة Cairo دون تغيير.
+
+<Columns cols={3}>
+<Card title="ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+رموز قابلة للاستبدال على هيئة mints وtoken accounts.
+
+</Card>
+<Card title="ERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+رموز NFT على هيئة mints مع بيانات وصفية.
+
+</Card>
+<Card title="ERC1155" href="/developers/docs/migrate-to-solana/ethereum/standards/erc1155">
+
+مجموعات متعددة الرموز.
+
+</Card>
+<Card title="ERC4626" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4626">
+
+خزائن مُرمَّزة مع mint للحصص.
+
+</Card>
+<Card title="ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Paymasters والحسابات الذكية.
+
+</Card>
+<Card title="EIP-712" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+توقيع البيانات المُنمَّطة، ونظيره SNIP-12.
+
+</Card>
+</Columns>
+
+### Token accounts
+
+- **تنتقل أرصدة العقود إلى token accounts يتحكم بها PDA.** تنتقل الرموز التي كان يحتفظ بها العقد إلى token account تكون سلطتها أحد PDAs الخاصة ببرنامجك. راجع [العقود التي تحتفظ بالرموز](#patterns).
+- **يحتاج المستلمون إلى حساب.** يوجد رصيد ERC20 لكل عنوان، لكن يجب أن يوجد token account قبل أن يستلم الرموز. أنشئ associated token account الخاص بالمستلم في التعليمة نفسها باستخدام `init_if_needed`.
+- **يمكن لأي شخص إنشاء associated token account.** إذا استخدم برنامجك `init` لإنشاء واحد، فيمكن لطرف ثالث إنشاءه أولًا فتفشل التعليمة. استخدم `init_if_needed`.
+
+<Warning>
+
+**أعد صياغة حسابات الرموز**
+
+تستخدم رموز Starknet عادةً كميات `u256` بـ 18 خانة عشرية. أما كميات الرموز في سولانا فهي `u64`، وتستخدم معظم mints ‏6 أو 9 خانات عشرية. اختر عدد الخانات العشرية لـ mint أولًا، ثم أعد تحجيم كل ثابت وكل قاعدة تقريب.
+
+</Warning>
+
+### إعادة تحجيم الحسابات ذات الفاصلة الثابتة
+
+تُعد مُراكِمات المكافآت والفوائد أكثر العمليات الحسابية شيوعًا عند النقل. ينتقل هذا المثال من `u256` بمقياس 18 خانة عشرية إلى كميات `u64` مع نتائج وسيطة `u128` ومقياس 12 خانة عشرية. تحقق من أن أكبر حاصل ضرب، مثل `rate × elapsed × scale` أو `balance × reward_per_token`، يتسع في `u128` لعدد الخانات العشرية لديك. وإن لم يتسع، فاستخدم نوعًا بحجم 256 بت.
+
+كما أن المقياس الأصغر يغيّر التقريب. فقد تُقرَّب الأرصدة الصغيرة أو الفترات القصيرة إلى الصفر، مما يغيّر من يكسب ماذا. الحسابات المفحوصة (checked math) تمنع تجاوز السعة لكنها لا تمنع انحراف التقريب، لذا قارن في اختباراتك النتائج مع نسخة Cairo على المدخلات نفسها:
+
+<CodeGroup>
+
+```cairo title="Cairo"
+const PRECISION: u256 = 1_000_000_000_000_000_000; // 1e18
+
+fn reward_per_token(self: @ContractState) -> u256 {
+    let total = self.total_staked.read();
+    let stored = self.reward_per_token_stored.read();
+    if total == 0 {
+        return stored;
+    }
+    let elapsed: u256 = (get_block_timestamp() - self.last_update.read()).into();
+    stored + elapsed * self.reward_rate.read() * PRECISION / total
+}
+```
+
+```rust title="Rust"
+pub const PRECISION: u128 = 1_000_000_000_000; // 1e12
+
+pub fn reward_per_token(pool: &Pool, now: i64) -> Result<u128> {
+    if pool.total_staked == 0 {
+        return Ok(pool.reward_per_token_stored);
+    }
+    // u64 amounts, u128 intermediates, checked at every step
+    let elapsed = now.saturating_sub(pool.last_update).max(0) as u128;
+    let added = elapsed
+        .checked_mul(pool.reward_rate as u128)
+        .and_then(|x| x.checked_mul(PRECISION))
+        .and_then(|x| x.checked_div(pool.total_staked as u128))
+        .ok_or(PoolError::MathOverflow)?;
+    pool.reward_per_token_stored
+        .checked_add(added)
+        .ok_or_else(|| PoolError::MathOverflow.into())
+}
+```
+
+</CodeGroup>
+
+## الأدوات [#tooling]
+
+لمعظم أدوات Starknet مقابل مباشر في سولانا.
+
+| أداة Starknet | المقابل في سولانا | الاستخدام |
+| --- | --- | --- |
+| Scarb | Cargo مع [Anchor CLI](/developers/docs/programs/anchor) | بناء البرامج وإدارة الاعتماديات. |
+| هيكل المشروع | `Anchor.toml`, `programs/<name>/src/lib.rs` | بدلًا من `Scarb.toml` و`src/lib.cairo`. ينشئه الأمر `anchor init`. |
+| Starknet Foundry (snforge) | [LiteSVM](/developers/docs/tools/litesvm), [Mollusk](/developers/docs/programs/testing/mollusk) | اختبارات البرامج. راجع [الاختبار](#testing). |
+| starknet-devnet, Katana | [Surfpool](/developers/docs/tools/surfpool)، سولانا Test Validator | شبكة محلية. يستطيع Surfpool استنساخ (fork) حالة mainnet، وتحل طريقته [`surfnet_timeTravel`](/developers/docs/tools/surfpool/rpc/cheatcodes) محل `devnet_increaseTime`. وهي تقبل الطوابع الزمنية بالميلي ثانية. |
+| sncast | سولانا CLI | نشر البرامج باستخدام `anchor program deploy` أو `solana program deploy`، وإرسال المعاملات. |
+| starknet.js | [@solana/kit](https://github.com/anza-xyz/kit) | بناء المعاملات وتوقيعها وإرسالها من JavaScript. |
+| starknet-react, get-starknet | [مكتبات الواجهة الأمامية لسولانا](/developers/docs/frontend) | ربط المحافظ عبر Wallet Standard. |
+| ABI العقد | [IDL](/developers/docs/programs/idls), [Codama](/developers/docs/programs/codama/clients) | وصف JSON للبرنامج. يولّد Codama منه عملاء TypeScript وRust. لا يفك هؤلاء العملاء ترميز الأحداث، لذا فُكّ ترميزها باستخدام مُميِّزات الأحداث في IDL، أو استخدم مفهرسًا (indexer). |
+| Voyager, Starkscan | [سولانا Explorer](https://explorer.solana.com/)، [Solscan](https://solscan.io/) | فحص المعاملات والحسابات والبرامج. |
+| التحقق من العقود | [عمليات البناء الموثّقة](/developers/docs/programs/verified-builds) | إثبات أن البرنامج المنشور يطابق شيفرته المصدرية. |
+
+## المقابلات في المنظومة [#ecosystem]
+
+معظم عمليات الدمج تقتصر على استبدال SDK. راجع وثائق كل مشروع وعمليات التدقيق الخاصة به قبل أن تعتمد عليه.
+
+| ما كنت تستخدمه | على سولانا | ملاحظات |
+| --- | --- | --- |
+| AVNU، Ekubo | [Jupiter](https://developers.jup.ag/) | تجميع عمليات المبادلة وتوجيهها عبر واجهة API. |
+| Vesu | [Kamino](https://kamino.com/) | أسواق الإقراض. |
+| Pragma | [Pyth](https://docs.pyth.network/price-feeds) | مصادر الأسعار. |
+| Cartridge vRNG | [MagicBlock VRF](https://docs.magicblock.gg/pages/verifiable-randomness-functions-vrfs/introduction/technical-details)، [ORAO VRF](https://github.com/orao-network/solana-vrf) | عشوائية قابلة للتحقق. |
+| Apibara، Torii | واجهات فهرسة وبث من مزوّد RPC | اشترك في سجلات البرامج وتغييرات الحسابات. |
+| StarkGate، المراسلة عبر L1 | جسور تابعة لجهات خارجية | ينتقل USDC أصلياً بين السلسلتين عبر [Circle CCTP](https://developers.circle.com/cctp/concepts/supported-chains-and-domains). |
+| أصول رهن BTC | [بيتكوين على سولانا](/solutions/btcfi) | أصول BTC المغلّفة مثل cbBTC وWBTC. |
+| إثباتات التخزين من Herodotus | مراسلة عبر السلاسل أو أوراكل | لا تتوفر حالياً على سولانا طريقة بلا ثقة لقراءة حالة سلسلة أخرى، لذا اعتمد على الرسائل الموثّقة. |
+
+### ألعاب مبنية باستخدام Dojo
+
+تُعد ألعاب Dojo الأكبر من حيث إعادة الكتابة، لأن المحرك والمفهرس والمحفظة كلها تتغير. [MagicBlock](https://docs.magicblock.gg) هي الحزمة الأقرب على سولانا. يتبع إطار BOLT الخاص بها نموذج الكيان والمكوّن والنظام نفسه، وتمنحك Ephemeral Rollups حلقات لعب سريعة ومنخفضة التكلفة تُسوّى على سولانا، وتحل مفاتيح الجلسة محل جلسات Cartridge Controller.
+
+## الخصوصية والتشفير [#privacy]
+
+لكل أداة خصوصية في Starknet نظير على سولانا، لكنها لا تُخفي الأشياء نفسها. كما تختلف التوقيعات ودوال التجزئة، لأن الأوليات في Starknet مبنية على حقلها الخاص.
+
+<Columns cols={2}>
+<Card title="الخصوصية وإثباتات ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+قارن ما تُخفيه كل أداة وانقل دائرة Noir.
+
+</Card>
+<Card title="التوقيعات والتشفير" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+تحقق من التوقيعات داخل برنامج، واستبدل دوال التجزئة والمنحنيات الخاصة بـ Starknet.
+
+</Card>
+</Columns>
+
+## انقل رمزك ومستخدميك [#move-token-and-users]
+
+الرمز المباشر وحاملوه يحتاجون إلى مسار نحو سولانا أيضاً.
+
+<Steps>
+<Step title="اختر طريقة عبور الرمز">
+
+إذا بقيت السلسلتان تعملان، فاربط الرمز عبر جسر ليتمكن المعروض من الانتقال في الاتجاهين. ينتقل USDC أصلياً عبر [Circle CCTP](https://developers.circle.com/cctp/concepts/supported-chains-and-domains). أما لرمزك الخاص، فاستخدم جسراً يدعم السلسلتين، مثل [Hyperlane](https://docs.hyperlane.xyz/) أو [LayerZero](https://docs.layerzero.network/)، وتأكد من مسار Starknet إلى سولانا قبل الالتزام. وإذا كنت ستغادر Starknet، فالتقط لقطة (snapshot) واترك الحاملين يطالبون برموزهم.
+
+</Step>
+<Step title="أنشئ الـ mint">
+
+[أنشئ الـ mint](/developers/docs/tokens/basics/create-mint) بعدد الخانات العشرية الذي اخترته في [الرموز](#tokens)، وامنح صلاحية الـ mint للجسر أو لبرنامج المطالبة.
+
+</Step>
+<Step title="اربط الحسابات القديمة بالمحافظ الجديدة">
+
+اطلب من كل حامل أن يوقّع رسالة SNIP-12 من حسابه على Starknet تذكر عنوانه على سولانا. حسابات Starknet هي عقود، لذلك لا يمكنك استرجاع المفتاح العام من التوقيع. تحقق من كل توقيع عبر دالة `is_valid_signature` في الحساب، مثلاً باستخدام `verifyMessageInStarknet` في starknet.js.
+
+</Step>
+<Step title="وزّع عبر مطالبة Merkle">
+
+انشر جذر Merkle لقائمة المطالبات في برنامج موزِّع، ليطالب كل حامل برموزه بنفسه فلا تضطر إلى إرسال آلاف التحويلات. [موزِّع Jito](https://github.com/jito-foundation/distributor) مثال مفتوح المصدر.
+
+</Step>
+<Step title="موّل المعاملات الأولى">
+
+لا يملك المستخدمون الجدد أي SOL. شغّل [Kora](/developers/docs/tools/kora) أو دافع رسوم خاصاً بك ليتمكنوا من المطالبة والتعامل فوراً. اجعل الراعي هو دافع rent أيضاً، عن token account وسجل المطالبة اللذين تنشئهما المطالبة. يحمّل موزِّع Jito قيمة rent الخاصة بسجل المطالبة على المطالِب، لذا تحتاج المطالبة المموَّلة إلى برنامج يقبل دافعاً منفصلاً. راجع [تحمّل rent إلى جانب الرسوم](#accounts).
+
+</Step>
+</Steps>
+
+## قائمة التحقق الأمنية [#security]
+
+على سولانا، يتحكم المستدعون في الحسابات وinstruction data التي يمرّرونها، لذا فإن معظم بنود المراجعة تتعلق بالتحقق من الصحة. افحص كل بند قبل نشر برنامج منقول.
+
+- تحقق من مالك كل حساب، ومن عنوانه أو seeds الخاصة بـ PDA، ومن نوعه.
+- اشترط أن تكون كل جهة صلاحية موقِّعاً صريحاً. لا توجد دالة ضمنية `get_caller_address()`.
+- ثبّت معرّفات البرامج التي تستدعيها، حتى لا يتمكن المستدعي من استبدال برنامج آخر بها.
+- ارفض الحسابات القابلة للتعديل المكررة حيث تتوقع التعليمة حسابات منفصلة.
+- احمِ تعليمات التهيئة من التنفيذ مرتين.
+- استخدم عمليات حسابية مدقّقة (checked math)، وتأكد أن كل مقدار يتسع في `u64` مع الخانات العشرية الجديدة.
+- استبدل دوال التجزئة Pedersen وPoseidon التي يعتمد عليها تصميمك. راجع [دوال التجزئة](/developers/docs/migrate-to-solana/starknet/cryptography#hashes).
+- عند التحقق من توقيع باستخدام precompile، تأكد من أن فهرس التعليمة في كل إزاحة (offset) يشير إلى تعليمة التحقق نفسها. راجع [التحقق من توقيع في برنامج](/developers/docs/migrate-to-solana/starknet/cryptography#verify-in-program).
+- اقرأ إرشادات [أمان البرامج](/developers/docs/tools/security)، واختبر استبدال الحسابات وانتحال المُوقِّع.
+
+## من الطبقة الثانية إلى الطبقة الأولى [#network]
+
+Starknet هي validity rollup: يرتّب المُرتِّب (sequencer) المعاملات، وتُنهيها Ethereum بعد التحقق من الإثبات. أما سولانا فهي شبكة من الطبقة الأولى، لذا تنفّذ الـ validators المعاملات وتُنهيها بنفسها.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- يؤكد المُرتِّب (sequencer) المعاملة مبدئيًا خلال ثوانٍ.
+- تصبح المعاملة نهائية بمجرد تسوية إثبات الصلاحية على Ethereum، وهو ما يستغرق ساعات.
+- تتبادل العقود الرسائل مع Ethereum عبر العقد الأساسي.
+- تصل الأصول من Ethereum عبر StarkGate.
+
+</Card>
+<Card title="سولانا">
+
+- ينفّذ القائد الحالي المعاملة ويضيفها إلى كتلة.
+- تصوّت الـ validators، وتصبح الكتلة نهائية بعد نحو 150 ميلي ثانية من إنتاجها.
+- لا توجد طبقة تسوية لإرسال الرسائل إليها. تتم الإتاحة إلى الشبكات الأخرى عبر الجسور.
+- يُصدَر SOL والرموز مثل USDC بشكل أصلي.
+
+</Card>
+</Columns>
+
+<Note>
+
+**اختر مستوى التأكيد**
+
+حيث تتحقق اليوم من `ACCEPTED_ON_L2` أو `ACCEPTED_ON_L1`، مرّر مستوى [`commitment`](/developers/docs/core/transactions/confirmation) إلى استدعاءات RPC. استخدم `finalized` قبل تحرير الأموال أو كتابة سجلات التسوية.
+
+</Note>
+
+## الخطوات التالية [#next-steps]
+
+<Columns cols={3}>
+<Card title="الخصوصية وZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+انقل تكاملات Tongo وSTRK20 وGaraga.
+
+</Card>
+<Card title="التوقيعات والتشفير" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+تحقق من التوقيعات واستبدل دوال التجزئة والمنحنيات.
+
+</Card>
+<Card title="البدء السريع" href="/developers/docs/quickstart" arrow>
+
+أرسل أولى معاملاتك على سولانا.
+
+</Card>
+</Columns>
+
+## ابدأ البناء على سولانا [#resources]
+
+<Columns cols={2}>
+<Card title="البدء السريع" href="/developers/docs/quickstart" arrow>
+
+أرسل أولى معاملاتك على سولانا من سطر الأوامر ومن الشيفرة.
+
+</Card>
+<Card title="المفاهيم الأساسية" href="/developers/docs/core" arrow>
+
+اقرأ المرجع الخاص بالحسابات والمعاملات والرسوم والبرامج وPDAs وCPIs.
+
+</Card>
+<Card title="Anchor" href="/developers/docs/programs/anchor" arrow>
+
+اكتب البرامج واختبرها وانشرها باستخدام إطار عمل Anchor.
+
+</Card>
+<Card title="موارد المطورين" href="/developers" arrow>
+
+اعثر على الوثائق والأدلة وكتاب الوصفات والأدوات وقنوات الدعم.
+
+</Card>
+</Columns>

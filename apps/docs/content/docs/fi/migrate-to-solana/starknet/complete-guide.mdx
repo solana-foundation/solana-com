@@ -1,0 +1,1271 @@
+---
+title: "Täydellinen opas Solana-kehitykseen Starknet-kehittäjille"
+sidebarTitle: "Täydellinen opas"
+description: "Vastaa Starknetin Cairo-sopimuksia, natiivia tiliabstraktiota, maksuja ja työkaluja Solanan vastineisiin ja siirrä Cairo-sopimus Anchor-kehykseen vaihe vaiheelta."
+type: guide
+---
+
+Cairo näyttää jo Rustilta, ja Starknet erottaa jo sopimuksen koodin sen instansseista. Tämä opas vastaa sopimuksesi, tilisi, maksusi ja työkalusi Solanan vastineisiin ja siirtää Cairo-sopimuksen Anchor-kehykseen vaihe vaiheelta.
+
+## Pähkinänkuoressa [#at-a-glance]
+
+Käytä tätä taulukkoa hakuapuna lukiessasi. Jokainen rivi linkittää Starknet-käsitteen osioon, jossa käsitellään sen Solana-vastinetta.
+
+| Käsite | Starknet | Solana |
+| --- | --- | --- |
+| [Tila](#mental-model) | Tallennustila kunkin sopimusinstanssin sisällä | Ohjelmien omistamat datatilit |
+| [Koodi](#programs) | Deklaroitu luokka, joka otetaan käyttöön instansseina | Ohjelma, joka otetaan käyttöön kerran ja jaetaan |
+| [Kieli](#language) | Cairo | Rust, yleensä Anchor-kehyksellä |
+| [Käyttäjätili](#accounts) | Tilisopimus, jolla on oma validointilogiikkansa | Keypair-tili. Älykkäät lompakot ovat ohjelmia. |
+| [Sponsoroidut maksut](#accounts) | Paymaster-palvelu | Mikä tahansa allekirjoittaja voi olla maksujen maksaja |
+| [Tallennuskustannus](#state) | Maksetaan kirjoitusta kohden. Tallennustila kasvaa vapaasti. | Palautettava talletus tiliä kohden, mitoitetaan etukäteen |
+| [Niputus](#transactions) | Multicall tilisopimuksen kautta | Useita käskyjä yhdessä transaktiossa |
+| [Laskenta](#transactions) | Todistettu suoritus, mitataan gasilla | Enintään 1,4 miljoonaa laskentayksikköä transaktiota kohden |
+| [Maksut](#transactions) | Resurssirajat, maksetaan STRK-tokeneilla | Perusmaksu ja prioriteettimaksu, maksetaan SOL-tokeneilla |
+| [Allekirjoitukset](/developers/docs/migrate-to-solana/starknet/cryptography) | Mitä tahansa tilisopimus varmentaa, yleensä Stark-käyrän ECDSA | Ed25519, sekä precompile-ohjelmat secp256k1:lle ja secp256r1:lle |
+| [Yksityisyys](/developers/docs/migrate-to-solana/starknet/privacy) | Tongo, STRK20, Garaga | Confidential Balances, shielded pools, Sunspot |
+| [Lopullisuus](#network) | Lopullinen, kun validiteettitodiste vahvistetaan Ethereumissa | Noin 150 millisekuntia |
+
+## Ajattelumalli: ohjelmat ja tilit [#mental-model]
+
+Tilimalli on suurin muutos. Starknet-sopimusinstanssi säilyttää tallennustilansa omassa osoitteessaan. Solana-ohjelma on tilaton: se ei tallenna itse mitään, ja jokainen käsky saa parametreinaan tilit, joista se lukee ja joihin se kirjoittaa.
+
+Koska jokainen transaktio ilmoittaa tilinsä etukäteen, ajoympäristö suorittaa rinnakkain ne transaktiot, jotka kirjoittavat eri tileihin.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+**Counter-sopimus**: Yksi osoite sisältää luokan tiivisteen ja tallennustilan.
+
+- **Luokka**: `increment()`
+- **Tallennustila**: `count`
+
+</Card>
+<Card title="Solana">
+
+**Counter-ohjelma**: `increment`-käsky, ei tilaa
+
+omistaa:
+
+- **Counter-tili**: `count`: 3
+- **Counter-tili**: `count`: 12
+- **Counter-tili**: `count`: 40
+
+</Card>
+</Columns>
+
+<p className="sol-caption">Sama laskuri kummassakin ketjussa. Yksi Solana-ohjelma palvelee mitä tahansa määrää laskuritilejä.</p>
+
+<CodeGroup>
+
+```cairo title="Cairo"
+#[starknet::interface]
+trait ICounter<TContractState> {
+    fn increment(ref self: TContractState);
+    fn get(self: @TContractState) -> u128;
+}
+
+#[starknet::contract]
+mod Counter {
+    use starknet::storage::{
+        StoragePointerReadAccess, StoragePointerWriteAccess,
+    };
+
+    #[storage]
+    struct Storage {
+        count: u128,
+    }
+
+    #[abi(embed_v0)]
+    impl CounterImpl of super::ICounter<ContractState> {
+        fn increment(ref self: ContractState) {
+            self.count.write(self.count.read() + 1);
+        }
+        fn get(self: @ContractState) -> u128 {
+            self.count.read()
+        }
+    }
+}
+```
+
+```rust title="Rust with Anchor"
+#[program]
+pub mod counter {
+    use super::*;
+
+    pub fn increment(ctx: Context<Increment>) -> Result<()> {
+        let counter = &mut ctx.accounts.counter;
+        counter.count = counter.count.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+
+#[derive(Accounts)]
+pub struct Increment<'info> {
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+}
+
+#[account]
+pub struct Counter {
+    pub count: u64,
+}
+```
+
+</CodeGroup>
+
+<Note>
+
+**Erotat koodin ja instanssit jo nyt**
+
+Starknetissa deklaroit luokan kerran ja otat siitä käyttöön useita instansseja. Solana vie jaon askeleen pidemmälle: otat ohjelman käyttöön kerran, ja jokainen instanssi on ohjelman omistama datatili. Uuden instanssin luominen on transaktio, ei käyttöönotto.
+
+</Note>
+
+## Cairosta Rustiin [#language]
+
+Cairo lainaa suuren osan syntaksistaan ja omistusmallistaan Rustilta, joten kieli on siirtymän pienin osa. Useimmat Solana-ohjelmat kirjoitetaan Rustilla [Anchor](https://www.anchor-lang.com/)-kehyksellä, joka generoi tilien validointi- ja serialisointikoodin.
+
+<Columns cols={2}>
+<Card title="Mikä säilyy">
+
+- Traitit, geneerit, `Option`, `Result` ja hahmonsovitus.
+- Omistajuus ja siirrot. Rust lisää täyden lainantarkastimen (borrow checker) ja elinajat.
+- Attribuuttimakrot: `#[starknet::contract]` muuttuu muotoon `#[program]`.
+
+</Card>
+<Card title="Mikä muuttuu">
+
+- Ei `felt252`-tyyppiä. Käytä kiinteänlevyisiä kokonaislukuja ja tavutaulukoita.
+- Ei `#[storage]`-structia. Määrität tilityypit ja listaat ne käskykohtaisesti.
+- Ei komponentteja. Jaa koodia Rust-crateina tai kutsu käyttöön otettua ohjelmaa.
+- Suoritusta ei todisteta. Laskenta mitataan laskentayksiköissä ja rajoitetaan transaktiokohtaisesti.
+
+</Card>
+</Columns>
+
+| Cairo | Rust Solanassa | Huomautukset |
+| --- | --- | --- |
+| `felt252` | `u64`, `[u8; 32]` | Valitse arvolle sopiva kokonaisluku- tai tavutyyppi. |
+| `u256` | `u64` token-määrille | Token-määrät ovat `u64`-tyyppiä. Katso [tokenit](#tokens). |
+| `ContractAddress` | `Pubkey` | 32 tavun osoite. |
+| `ByteArray` | `String` | Tilin koko on kiinteä, joten rajoita pituus. |
+
+## Tilit ja lompakot [#accounts]
+
+Jokainen Starknet-tili on sopimus (contract), joka suorittaa `__validate__`- ja `__execute__`-funktiot. Solanassa lompakko on keypair, joka allekirjoittaa Ed25519:llä, ja transaktioformaatti kattaa eräajon ja kulujen sponsoroinnin. Mukautetut allekirjoitussäännöt, kuten session keyt ja passkeyt, sijaitsevat [älylompakko-ohjelmassa](/developers/docs/migrate-to-solana/ethereum/standards/erc4337).
+
+| Starknetissa | Solanassa | Huomioita |
+| --- | --- | --- |
+| Multicall | Useita instructioneja yhdessä transaktiossa | Atominen, eikä tilisopimusta tarvita. |
+| Paymaster (SNIP-29) | [Fee payer](/developers/docs/core/fees/fee-sponsorship) | Kuka tahansa allekirjoittaja voi maksaa. [Kora](/developers/docs/tools/kora) tarjoaa sponsoroinnin palveluna ja hyväksyy kulut SPL-tokeneina. |
+| Outside execution (SNIP-9) | [Osittainen allekirjoitus](/developers/docs/core/transactions/partial-signing) | Käyttäjä allekirjoittaa, ja relayer lisää fee payerin allekirjoituksen ja lähettää transaktion ennen kuin blockhash vanhenee. |
+| Session keyt | Älylompakko tai session-ohjelma | [Swigissä](https://build.onswig.com) on session authorityt. [MagicBlockin session keyt](https://docs.magicblock.gg/pages/tools/session-keys/introduction) rajaavat väliaikaisen avaimen ohjelmaasi. |
+| Passkeyt | [secp256r1-precompile](/developers/docs/core/programs/precompiles) | Lompakko-ohjelma varmentaa passkey-allekirjoituksen onchain. |
+| Multisig ja guardianit | Multisig-ohjelma | [Squads](https://developers.squads.so) on yleinen valinta. |
+| Tilin käyttöönotto | Ei mitään | Uusi keypair voi allekirjoittaa heti. Se tarvitsee SOL-tokeneita vain omien kulujensa tai rent-maksun maksamiseen. |
+| Typed data signing (SNIP-12) | Offchain-viestin allekirjoitus | Katso mallia [EIP-712-oppaasta](/developers/docs/migrate-to-solana/ethereum/standards/eip712). |
+
+### Kutsujen eräajo ja kulujen sponsorointi
+
+Tämä esimerkki tekee saman kuin multicall paymasterin kautta Starknetissa: `feePayer` maksaa, ja yksi transaktio sisältää kaksi instructionia. Se on lyhennetty [kulujen sponsorointi -esimerkistä](/developers/docs/core/fees/fee-sponsorship), jossa näkyvät importit ja asetukset.
+
+```typescript
+// The fee payer signs and pays for every transaction this client sends
+const client = await createClient()
+  .use(payer(feePayer))
+  .use(solanaRpc({ rpcUrl, rpcSubscriptionsUrl }))
+  .use(tokenProgram());
+
+// Two instructions in one atomic transaction: create a mint, then mint to the sender
+const createMintIx = await client.token.instructions.createMint({
+  newMint: mint,
+  decimals: 2,
+  mintAuthority: sender.address,
+});
+const mintToSenderIx = await client.token.instructions.mintToATA({
+  mint: mint.address,
+  owner: sender.address,
+  mintAuthority: sender,
+  amount: 100n,
+  decimals: 2,
+});
+
+await client.sendTransaction([createMintIx, mintToSenderIx]);
+```
+
+### Sponsoroi rent kulujen lisäksi
+
+Starknetin paymaster kattaa koko transaktion. Solanan fee payer kattaa vain transaktiokulun. Instructionin luoman tilin rent maksetaan `payer = …` -kohdassa nimetystä tilistä. Jos kyseinen tili on käyttäjä, käyttäjä, jolla ei ole yhtään SOL-tokenia, ei voi kutsua instructionia. Anna ohjelmassa instructionille erillinen payer-tili, jotta sponsori voi allekirjoittaa sen puolesta:
+
+```rust
+#[derive(Accounts)]
+pub struct OpenPosition<'info> {
+    // Pays rent for the accounts this instruction creates. A sponsor can sign here.
+    #[account(mut)]
+    pub payer: Signer<'info>,
+
+    // The position belongs to the user, who signs but pays nothing
+    pub user: Signer<'info>,
+
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + Position::INIT_SPACE,
+        seeds = [b"position", user.key().as_ref()],
+        bump
+    )]
+    pub position: Account<'info, Position>,
+
+    pub system_program: Program<'info, System>,
+}
+```
+
+### Välitetyt ja esiallekirjoitetut toiminnot
+
+Starknetissa relayer toimii käyttäjän puolesta outside executionin kautta tai lähettää SNIP-12-viestin, jonka sopimus tarkistaa. Solanassa valitse sen mukaan, mitä käyttäjä allekirjoittaa: tarkan transaktion vai aikomuksen (intent), jonka ohjelmasi tarkistaa.
+
+| Starknetissa | Solanassa | Mitä käyttäjä allekirjoittaa |
+| --- | --- | --- |
+| Outside execution, kun käyttäjä on online-tilassa | [Osittainen allekirjoitus](/developers/docs/core/transactions/partial-signing) | Tarkka transaktio. Allekirjoitus vanhenee blockhashin mukana noin 30 sekunnissa. |
+| Nyt allekirjoitettu ja myöhemmin lähetetty transaktio | [Durable nonce -arvot](/developers/docs/core/transactions/durable-nonces) | Tarkka transaktio. Se pysyy voimassa, kunnes nonce-tili etenee. |
+| SNIP-12-viesti, jonka sopimus tarkistaa, kuten permit tai tilaus | [Ed25519-precompile](/developers/docs/migrate-to-solana/starknet/cryptography#verify-in-program) | Aikomus, ei transaktio. Relayer rakentaa transaktion, ja ohjelmasi tarkistaa viestin, vanhenemisajan sekä noncen tai tietueen, joka estää uudelleentoiston. |
+
+<Warning>
+
+**Avaimet ja osoitteet eivät siirry mukana**
+
+Starknet-osoitteet johdetaan class hashista, ja Solanassa lompakko on Ed25519-keypair. Käyttäjäsi tarvitsevat uudet lompakot, joten suunnittele, miten he lunastavat saldonsa. Katso [tokenin ja käyttäjien siirtäminen](#move-token-and-users).
+
+</Warning>
+
+## Ohjelmat ja käyttöönotto [#programs]
+
+[Ohjelma](/developers/docs/core/programs) on tili, joka sisältää suoritettavaa koodia. Sillä ei ole konstruktoria eikä tallennustilaa. Jokainen instruction nimeää tilit, joita se lukee ja joihin se kirjoittaa, ja runtime välittää ne ohjelmalle:
+
+<Steps>
+<Step title="Instruction saapuu">
+
+Se nimeää program ID:n, luettelon tileistä ja instruction data -tavutaulukon.
+
+</Step>
+<Step title="Runtime lataa tilit">
+
+Runtime tarkistaa allekirjoitukset ja lataa jokaisen tilin, jonka instruction luettelee.
+
+</Step>
+<Step title="Ohjelma suoritetaan">
+
+Yksi entrypoint saa parametreinaan program ID:n, tilit ja instruction data -tiedon.
+
+</Step>
+<Step title="Muutokset kirjataan">
+
+Runtime säilyttää tilimuutokset vain, jos kaikki instructionit onnistuvat.
+
+</Step>
+</Steps>
+
+<p className="sol-caption">Näin runtime suorittaa instructionin.</p>
+
+### Käyttöönotto
+
+Starknetissa ilmoitat luokan (class) ja otat sitten käyttöön instanssin. Solanassa otat ohjelman käyttöön kerran ja saat program ID:n. Testaa paikallisella validator-solmulla tai Devnetissä, ennen kuin otat ohjelman käyttöön Mainnetissä.
+
+Käyttöönotto vaatii rahoitetun keypairin, koska sncast tarvitsee tilin. Luo sellainen komennolla `solana-keygen new` ja hanki sille varoja Devnetissä [Solana Faucetista](https://faucet.solana.com). Katso [ohjelmien käyttöönotto](/developers/docs/programs/deploying).
+
+<CodeGroup>
+
+```bash title="Starknet"
+scarb build
+
+# Declare the class, then deploy an instance of it
+sncast --account my_account declare \
+  --network sepolia \
+  --contract-name Counter
+sncast --account my_account deploy \
+  --network sepolia \
+  --class-hash <CLASS_HASH>
+```
+
+```bash title="Solana"
+anchor build
+
+# Deploy the program once
+anchor program deploy --provider.cluster devnet
+```
+
+</CodeGroup>
+
+### Päivittäminen
+
+Starknet-sopimus päivittää itsensä kutsumalla `replace_class`. Solana-ohjelmalla on päivitysvaltuus, eli osoite, jolla on oikeus ottaa uutta koodia käyttöön samalle ohjelma-ID:lle. Päivitä ottamalla ohjelma uudelleen käyttöön. Tilien data ei muutu, joten suunnittele, miten olemassa olevat tilit migroidaan, jos rakenne muuttuu.
+
+Päivitys muuttaa koodin kaikille tileille, jotka ohjelma omistaa. Jos Starknet-instanssisi päivittyivät toisistaan riippumatta, päätä, kuka hallitsee valtuutta.
+
+Voit tehdä ohjelmasta muuttumattoman poistamalla valtuuden:
+
+```bash
+solana program set-upgrade-authority <PROGRAM_ADDRESS> --final
+```
+
+### Factoryt
+
+Cairo-factory luo sopimuksen kutakin poolia, markkinaa tai käyttäjää varten kutsumalla `deploy_syscall` tai Universal Deployeria. Solanassa tämä muuttuu instruktioksi, joka luo tilin PDA-osoitteeseen. Osoite johdetaan seed-arvoista, joten voit laskea sen ennen kuin tiliä on olemassa, aivan kuten counterfactual-osoitteen Starknetissa.
+
+Factory ja sen käyttöön ottama sopimus yhdistyvät yleensä yhdeksi ohjelmaksi. Pidä sopimukset erillisissä ohjelmissa, kun ne tarvitsevat eri päivitysvaltuudet.
+
+Vältä jaettua rekisteriä tai laskuria, johon jokainen luonti kirjoittaa. Transaktiot, jotka kirjoittavat samalle tilille, suoritetaan peräkkäin, joten yksi kirjoitettava tili sarjallistaa kaikki luonnit. Clientit voivat sen sijaan listata instanssit kutsulla `getProgramAccounts` tai indexerillä.
+
+## Tila ja tallennus [#state]
+
+Starknetin tallennus on avain-arvo-map, joka kasvaa, kun siihen kirjoitetaan. Solanan tila sijaitsee tileillä, ja valitset kunkin tilin koon sitä luodessasi.
+
+<Columns cols={2}>
+<Card title="Starknetin tallennus">
+
+- Kasvaa aina, kun sopimus kirjoittaa uuteen tallennuspaikkaan.
+- Jokaisesta kirjoituksesta maksetaan transaktiomaksussa.
+- Pysyy onchainissa ilman talletusta, eikä kustannusta voi periä takaisin.
+- `StorePacking` säästää maksuja sovittamalla arvot vähempiin tallennuspaikkoihin.
+
+</Card>
+<Card title="Solana-tilit">
+
+- Koko on kiinteä: se asetetaan luotaessa ja muuttuu vain nimenomaisella koon muutoksella.
+- Sisältävät kokoonsa suhteutetun [rent](/developers/docs/core/rent)-talletuksen.
+- Talletus palautetaan sinulle, kun ohjelma sulkee tilin.
+- Vain tilin omistava ohjelma voi kirjoittaa siihen.
+
+</Card>
+</Columns>
+
+<Columns cols={3}>
+<Card title="Tilin enimmäiskoko">
+
+**10 MiB.** Tiliä kohden. Ohjelma voi omistaa minkä tahansa määrän tilejä.
+
+</Card>
+<Card title="Kasvu instruktiota kohden">
+
+**10 240 tavua.** Enimmäismäärä, jonka tili voi kasvaa yhdessä instruktiossa.
+
+</Card>
+<Card title="Talletus">
+
+**Palautettava.** Sen maksaa tili, jonka instruktio nimeää maksajaksi, usein käyttäjä.
+
+</Card>
+</Columns>
+
+### Tilien suunnittelu
+
+- **Yksi tili käyttäjää tai positiota kohden.** Eri tileille kirjoittavat transaktiot suoritetaan rinnakkain.
+- **Ei rajaamattomia kokoelmia.** Ikuisesti kasvava lista ei mahdu yhteen tiliin. Anna jokaiselle alkiolle oma tilinsä.
+- **Päätä, kuka maksaa.** Instruktion maksaja rahoittaa luomiensa tilien talletukset. Transaktiomaksun maksaja ei tee sitä, joten sponsoroitu käyttäjä tarvitsee sponsorin maksajaksi. Katso [rentin sponsorointi maksujen lisäksi](#accounts).
+- **Sulje tilit, joita et enää tarvitse.** Tilin sulkeminen palauttaa sen talletuksen.
+- **Käytä zero-copyä suurissa rakenteissa.** Anchorin [zero-copy-tilit](https://www.anchor-lang.com/docs/features/zero-copy) lukevat suuria tilejä ilman deserialisointia.
+
+## Transaktiot, maksut ja rajat [#transactions]
+
+Solana-[transaktio](/developers/docs/core/transactions) niputtaa yhteen yhden tai useamman instruktion ja ne valtuuttavat allekirjoitukset. Kukin instruktio kutsuu yhtä ohjelmaa ja listaa tilit, joita se lukee ja joihin se kirjoittaa.
+
+<Columns cols={2}>
+<Card title="Starknet-transaktio">
+
+- Suoritetaan lähettäjän tilisopimuksen kautta.
+- Järjestys määräytyy tilin juoksevan noncen mukaan.
+- Asettaa resurssirajat L1-gasille, L2-gasille ja L1-datagasille.
+- Maksut maksetaan STRK:lla. Muut tokenit vaativat paymasterin.
+
+</Card>
+<Card title="Solana-transaktio">
+
+- Sisältää useita instruktioita ja useita allekirjoittajia.
+- Käyttää tuoretta blockhashia ja vanhenee 150 lohkon jälkeen, noin 30 sekunnissa.
+- Listaa kaikki tilit, joita se lukee tai joihin se kirjoittaa, ennen suoritusta.
+- Maksut maksetaan SOLilla. Maksujen maksajan ei tarvitse olla käyttäjä.
+
+</Card>
+</Columns>
+
+<Columns cols={3}>
+<Card title="Perusmaksu">
+
+**5 000 lamportia.** Veloitetaan allekirjoitusta kohden. 1 SOL on 1 000 000 000 lamportia.
+
+</Card>
+<Card title="Prioriteettimaksu">
+
+**Valinnainen.** Laskentayksikköraja kerrottuna asettamallasi hinnalla. Se toimii tippinä.
+
+</Card>
+<Card title="Rent">
+
+**Palautettava talletus.** Maksetaan, kun instruktio luo tilin. Katso [tila ja tallennus](#state).
+
+</Card>
+</Columns>
+
+### Rajat, jotka suunnittelussa on otettava huomioon
+
+Solana rajoittaa jokaisen transaktion kokoa tavuina ja laskentayksikköinä. Tarkista nykyiset arvot [laskentabudjetin](/developers/docs/core/fees/compute-budget) viitteestä.
+
+<Columns cols={3}>
+<Card title="Transaktion koko">
+
+**1 232 tavua.** 4 096 tavua v1-transaktioformaatilla.
+
+</Card>
+<Card title="Laskenta per transaktio">
+
+**1,4 M laskentayksikköä.** Oletus on 200 000 per instruktio, kunnes pyydät lisää.
+
+</Card>
+<Card title="Instruktioiden pinosyvyys">
+
+**5.** Ylimmän tason instruktio sekä neljä sisäkkäistä kutsua muihin ohjelmiin. Raja on 9, kun käytössä on [SIMD-0268](/developers/docs/core/cpi/cpi-execution).
+
+</Card>
+</Columns>
+
+### Raskas laskenta
+
+Todistettu suoritus tekee pitkistä laskennoista edullisia Starknetissa, joten AMM-matematiikka ja pelilogiikka toimivat usein kokonaan ketjussa. Tarkista raskain funktiosi laskentarajaa vasten ajoissa:
+
+- **Mittaa se.** Transaktiolokit raportoivat käytetyt laskentayksiköt, ja [Mollusk](/developers/docs/programs/testing/mollusk) vertailumittaa ne testeissä.
+- **Jaa työ osiin.** Levitä pitkä silmukka usealle transaktiolle ja tallenna edistyminen tilille.
+- **Laske ketjun ulkopuolella, vahvista ketjussa.** Tarkista allekirjoitus, Merkle-todiste tai nollatietotodiste sen sijaan, että toistat laskennan.
+- **Käytä kokonaislukulaskentaa.** Liukuluvut emuloidaan ohjelmallisesti, joten käytä kiintopisteisiä kokonaislukuja. Jos arvot ovat leveämpiä kuin `u128`, käytä 256-bittistä kokonaislukutyyppiä crate-kirjastosta, kuten [spl-math](https://docs.rs/spl-math).
+
+Katso täydellinen luettelo kohdasta [ohjelmien rajoitukset](/developers/docs/programs/limitations).
+
+## Cairo-mallit Solanassa [#patterns]
+
+Useimmille Cairo-idiomeille on Solanassa vastine. Käytä tätä vastaavuustaulukkoa, kun luet sopimusta, jonka aiot siirtää.
+
+| Cairo | Solana | Vastaavuus |
+| --- | --- | --- |
+| `Map<K, V>` | Program Derived Address -osoitteet | Johda jokaiselle avaimelle oma tilin osoite seed-arvoista ja tallenna arvo kyseiseen tiliin. Puuttuva avain luetaan nollana, mutta PDA:n on oltava olemassa ennen kuin siihen kirjoitetaan. Luo se `init`-määreellä tai `init_if_needed`-määreellä ja tarkista, että tili on uusi, ennen kuin kirjoitat alkutilan. Katso [PDA-tilit](/developers/docs/core/pda/pda-accounts). |
+| Tallennustilan `Vec` | Rajattu lista, sivut tai yksi tili per kohde | Tili ei voi kasvaa rajattomasti. Pidä kiinteän enimmäispituuden lista yhdessä tilissä, jaa se sivutileille, kasvata tiliä Anchorin `realloc`-toiminnolla tai anna jokaiselle kohteelle oma PDA. Asiakkaat listaavat kohdekohtaiset tilit funktiolla [`getProgramAccounts`](/developers/docs/rpc/http/getprogramaccounts), joka palauttaa ne määräämättömässä järjestyksessä, joten tallenna jokaiseen tiliin indeksi, jos järjestyksellä on väliä. |
+| `StorePacking` | Kullekin arvolle mitoitetut kenttätyypit | Anchorin oletusarvoinen Borsh-serialisointi kirjoittaa tilin kentät peräkkäin ilman täytettä, joten pakattavia tallennuspaikkoja ei ole. Zero-copy-tilit käyttävät C-asettelua, joka voi lisätä tasaustäytettä. Tilin koko määrää rent-talletuksen, joten valitse pienin tyyppi, johon kukin arvo mahtuu. |
+| `get_caller_address()` | `Signer`-tilit | Luettele jokainen vaadittu allekirjoittaja tilinä ja tarkista se. Transaktiossa voi olla useita. |
+| `#[constructor]` | Alustusinstruktio | Luo ja täytä ohjelman tilit erillisessä instruktiossa ja estä sen suorittaminen kahdesti. |
+| `OwnableComponent` | Allekirjoittaja- ja osoitetarkistukset | Tallenna valtuutetun osoite tilille ja vaadi, että kyseinen osoite allekirjoittaa. |
+| Dispatcherit | Cross Program Invocation -kutsut | Kutsu toista ohjelmaa sen tarvitsemilla tileillä. Transaktion on listattava ne kaikki. Ohjelma voi allekirjoittaa PDA-osoitteidensa puolesta, minkä avulla se siirtää hallussaan olevia tokeneita. |
+| `replace_class` | Päivitysvaltuus | Julkaise uusi koodi samaan ohjelmatunnukseen tai poista valtuus, jolloin ohjelmasta tulee muuttumaton. Yksi valtuus päivittää koodin kaikille tileille, jotka ohjelma omistaa. |
+| `self.emit(...)` | Anchorin `emit!` | [Tapahtumat](/developers/docs/programs/anchor-events) kirjoitetaan transaktiolokeihin, eikä niissä ole indeksoituja `#[key]`-kenttiä. Ketjussa ei voi kysellä avaimella, joten indeksoi lokit tai lue tilin tila. |
+| View-funktiot | Asiakaspuolen tilinlukemat | Tilin data on julkista. Hae ja pura se RPC:n kautta kutsumatta ohjelmaa. Jos arvo lasketaan tilasta ja ajasta, toista laskenta asiakkaassa tai simuloi instruktio, joka palauttaa sen. |
+| Reentrancy-suojat | Tili- ja CPI-validointi | Ajonaika estää ohjelman kutsumisen uudelleen toisen ohjelman kautta. Validoi saamasi tilit ja ohjelmien ID-tunnukset. |
+| `assert(cond, 'msg')` | `require!` ja `#[error_code]` | Määrittele virheiden enum ja palauta sen variantit. Epäonnistunut instruktio peruu koko transaktion. |
+| `get_block_timestamp()` | `Clock`-sysvar | Lue aika lausekkeella `Clock::get()?.unix_timestamp` ja slot samasta structista. Aikaleima on `i64`, kun Cairossa se on `u64`. |
+| `deploy_syscall` | Instruktio, joka luo PDA:n | Luo sopimuksen sijaan yksi tili kutakin poolia tai markkinaa kohti. |
+| Kirjastokutsut | Jaettu Rust-crate | CPI suoritetaan aina kutsutun ohjelman kontekstissa. Jos haluat käyttää logiikkaa oman tilasi kanssa, käännä se mukaan ohjelmaasi. |
+| SRC5-introspektio | Program ID- ja omistajatarkistukset | Ohjelmat eivät ilmoita rajapintojaan. Tarkista kutsumasi ohjelman ID ja kunkin tilin omistaja. |
+| `#[l1_handler]` | Silta- tai viestintäohjelma | Solana on layer 1 -ketju, joten viestittävää L1-ketjua ei ole. Ketjujen väliset kutsut kulkevat viestintäprotokollan kautta. |
+
+### Mapeista tulee PDA:ita
+
+[Program Derived Address (PDA)](/developers/docs/core/pda) tarjoaa avain–arvo-haun, jonka `Map` antaa. Seed-arvot muodostavat avaimen, ja johdetussa osoitteessa oleva tili sisältää arvon.
+
+Seed-arvojen valinta vaikuttaa myös ohjelmaa kutsuvaan clientiin. [Codama](/developers/docs/programs/codama/clients)-työkalulla generoitu TypeScript-client johtaa PDA:n osoitteen kutsujan puolesta, kun jokainen seed-arvo tulee instruktion tileistä tai argumenteista. Jos seed-arvo lukee tilille tallennetun kentän, kutsuja johtaa osoitteen omassa koodissaan, koska generoitu client ei hae tilien dataa.
+
+<CodeGroup>
+
+```cairo title="Cairo"
+#[storage]
+struct Storage {
+    balances: Map<ContractAddress, u256>,
+}
+
+// write
+self.balances.entry(get_caller_address()).write(amount);
+// read
+self.balances.entry(address).read()
+```
+
+```rust title="Rust with Anchor"
+#[account(
+    init,
+    payer = signer,
+    space = 8 + Balance::INIT_SPACE,
+    seeds = [b"balance", signer.key().as_ref()],
+    bump
+)]
+pub balance: Account<'info, Balance>,
+```
+
+</CodeGroup>
+
+### Dispatchereista tulee CPI:itä
+
+[Cross-Program Invocation (CPI)](/developers/docs/core/cpi) tarkoittaa, että yksi ohjelma kutsuu toista. Tässä tokenien siirto kulkee ERC20-dispatcherin sijaan Token Program -ohjelman kautta.
+
+<CodeGroup>
+
+```cairo title="Cairo"
+let token = IERC20Dispatcher { contract_address: token_address };
+token.transfer_from(get_caller_address(), recipient, amount);
+```
+
+```rust title="Rust with Anchor"
+let cpi_accounts = TransferChecked {
+    from: ctx.accounts.from.to_account_info(),
+    mint: ctx.accounts.mint.to_account_info(),
+    to: ctx.accounts.to.to_account_info(),
+    authority: ctx.accounts.owner.to_account_info(),
+};
+let cpi_ctx = CpiContext::new(ctx.accounts.token_program.key(), cpi_accounts);
+token_interface::transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+```
+
+</CodeGroup>
+
+### Tokeneita säilyttävät sopimukset
+
+Cairo-sopimus pitää tokeneita ERC20-saldona omassa osoitteessaan. Solanassa ohjelman tokenit ovat token account -tilillä, jonka authority on PDA. Token Program omistaa jokaisen token account -tilin, ja authority päättää, kuka saldoa voi siirtää. Tokenien lähettämiseksi ohjelma allekirjoittaa PDA:n puolesta välittämällä sen seed-arvot funktiolle `CpiContext::new_with_signer`. Katso [CPI:t PDA-allekirjoittajilla](/developers/docs/core/cpi/cpi-with-pda).
+
+<CodeGroup>
+
+```cairo title="Cairo"
+// The contract holds tokens at its own address and sends them out
+let token = IERC20Dispatcher { contract_address: self.token.read() };
+assert(token.transfer(recipient, amount), 'Transfer failed');
+```
+
+```rust title="Rust with Anchor"
+// Same transfer as above, but the vault PDA is the authority and the program signs for it
+let mint_key = ctx.accounts.mint.key();
+let signer_seeds: &[&[&[u8]]] = &[&[b"vault", mint_key.as_ref(), &[ctx.accounts.vault.bump]]];
+let cpi_accounts = TransferChecked {
+    from: ctx.accounts.vault_tokens.to_account_info(),
+    mint: ctx.accounts.mint.to_account_info(),
+    to: ctx.accounts.recipient_tokens.to_account_info(),
+    authority: ctx.accounts.vault.to_account_info(), // the PDA, not a user
+};
+let cpi_ctx = CpiContext::new_with_signer(
+    ctx.accounts.token_program.key(),
+    cpi_accounts,
+    signer_seeds, // the PDA's seeds stand in for its signature
+);
+token_interface::transfer_checked(cpi_ctx, amount, ctx.accounts.mint.decimals)?;
+```
+
+</CodeGroup>
+
+Se, joka rakentaa transaktion, valitsee, mitkä tilit välitetään, joten instruktion tilirakenne tarkistaa jokaisen niistä. Tässä vaultin on sijaittava johdetussa osoitteessaan ja kuuluttava allekirjoittajalle, ja token account -tilin on oltava vaultin oma kyseiselle mintille. Tarkista kohde samalla tavalla, esimerkiksi `token::mint`-ehdolla. Katso Anchor-kehyksen [tilirajoitteet](https://www.anchor-lang.com/docs/references/account-constraints).
+
+```rust
+#[derive(Accounts)]
+pub struct Withdraw<'info> {
+    pub authority: Signer<'info>,
+
+    // The vault sits at the address its seeds derive, and only its authority can withdraw
+    #[account(
+        seeds = [b"vault", mint.key().as_ref()],
+        bump = vault.bump,
+        has_one = authority,
+        has_one = mint,
+    )]
+    pub vault: Account<'info, Vault>,
+
+    pub mint: InterfaceAccount<'info, Mint>,
+
+    // The vault's own token account for this mint
+    #[account(
+        mut,
+        associated_token::mint = mint,
+        associated_token::authority = vault,
+        associated_token::token_program = token_program,
+    )]
+    pub vault_tokens: InterfaceAccount<'info, TokenAccount>,
+
+    // The destination token account and the token program follow
+}
+```
+
+### Arvon laskevat view-funktiot
+
+Starknetissa client lukee minkä tahansa view-funktion kutsulla `starknet_call`: node suorittaa funktion nykytilaa vasten ilman transaktiota. Solanassa vastaavaa ei ole. Tilin data on julkista, joten tallennetun arvon lukeminen ei vaadi ohjelmakutsua, mutta ohjelma suoritetaan vain instruktiona transaktion sisällä. Tilasta ja nykyhetkestä johdettua arvoa, kuten vestattua määrää, ei pidetä ajan tasalla missään tilissä, joten vaihtoehtoja on kaksi:
+
+- **Toista laskenta clientissa.** Hae tilit ja laske arvo. Se vaatii yhden tilin luvun, mutta ohjelman ja clientin on käytettävä samaa kaavaa.
+- **Simuloi arvon palauttava instruktio.** Logiikka pysyy ohjelmassa. Client kietoo instruktion transaktioon ja simuloi sen, mikä ei veloita maksua, ei muuta tilaa eikä tarkista allekirjoituksia, joten clientin ei tarvitse allekirjoittaa.
+
+Esimerkeissä näytetään jälkimmäinen vaihtoehto. Ohjelmassa instruktio tekee saman kuin Cairon view-funktio ja palauttaa arvon. Clientissa simulaatio korvaa kutsun `starknet_call`. Tarkista tuloksesta virheet, ennen kuin dekoodaat palautusdatan. Ajonaika pudottaa palautusdatan loppunollatavut ja jättää datan kokonaan pois, jos kaikki tavut ovat nollia, joten täydennä data nollilla takaisin täyteen pituuteen:
+
+<CodeGroup>
+
+```cairo title="Cairo"
+// A view: self is a read-only snapshot, and clients call it with starknet_call
+fn vested_amount(self: @ContractState) -> u256 {
+    let now = get_block_timestamp();
+    let start = self.start.read();
+    let duration = self.duration.read();
+    let elapsed = if now <= start { 0 } else { core::cmp::min(now - start, duration) };
+    self.total.read() * elapsed.into() / duration.into()
+}
+```
+
+```rust title="Rust with Anchor"
+// Anchor returns the value as the transaction's return data
+pub fn vested_amount(ctx: Context<VestedAmount>) -> Result<u64> {
+    let schedule = &ctx.accounts.schedule;
+    let now = Clock::get()?.unix_timestamp;
+    let elapsed = now.saturating_sub(schedule.start).clamp(0, schedule.duration);
+    let vested = (schedule.total as u128)
+        .checked_mul(elapsed as u128)
+        .and_then(|x| x.checked_div(schedule.duration as u128))
+        .ok_or(VestingError::MathOverflow)?;
+    Ok(vested as u64)
+}
+```
+
+</CodeGroup>
+
+<CodeGroup>
+
+```typescript title="starknet.js"
+// starknet_call runs the view without a transaction or a signature
+const vesting = new Contract({ abi, address: vestingAddress, providerOrAccount: provider });
+const vested = await vesting.call("vested_amount");
+```
+
+```typescript title="TypeScript with Kit"
+// Simulation skips signature checks, so compile the message without signing it.
+// Use any funded address as the fee payer. A simulation charges nothing.
+const message = pipe(
+  createTransactionMessage({ version: 0 }),
+  (m) => setTransactionMessageFeePayer(feePayerAddress, m),
+  (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
+  (m) => appendTransactionMessageInstructions([vestedAmountInstruction], m),
+);
+const { value } = await rpc
+  .simulateTransaction(getBase64EncodedWireTransaction(compileTransaction(message)), {
+    encoding: "base64",
+  })
+  .send();
+if (value.err) {
+  throw new Error("Simulation failed: " + JSON.stringify(value.err));
+}
+const returnData = value.returnData;
+if (returnData && returnData.programId !== VESTING_PROGRAM_ADDRESS) {
+  throw new Error("Return data came from another program");
+}
+// Trailing zero bytes are dropped, so pad to the u64's 8 bytes. No return data means 0.
+const bytes = new Uint8Array(8);
+if (returnData) bytes.set(getBase64Encoder().encode(returnData.data[0]));
+const vested = getU64Decoder().decode(bytes);
+```
+
+</CodeGroup>
+
+## Cairo-sopimuksen portaus [#port-a-contract]
+
+Tämä läpikäynti portaa pienen äänestyssopimuksen. Cairo-versio tallentaa omistajan, ehdokasjoukon ja kunkin ehdokkaan äänimäärän. Vain omistaja voi lisätä ehdokkaita, ja kuka tahansa voi äänestää:
+
+```cairo
+#[starknet::interface]
+pub trait IVoting<TContractState> {
+    fn add_candidate(ref self: TContractState, name: felt252);
+    fn vote(ref self: TContractState, name: felt252);
+    fn votes(self: @TContractState, name: felt252) -> u64;
+}
+
+#[starknet::contract]
+mod Voting {
+    use starknet::storage::{
+        Map, StoragePathEntry, StoragePointerReadAccess,
+        StoragePointerWriteAccess,
+    };
+    use starknet::{ContractAddress, get_caller_address};
+
+    #[storage]
+    struct Storage {
+        owner: ContractAddress,
+        is_candidate: Map<felt252, bool>,
+        votes: Map<felt252, u64>,
+    }
+
+    #[constructor]
+    fn constructor(ref self: ContractState, owner: ContractAddress) {
+        self.owner.write(owner);
+    }
+
+    #[abi(embed_v0)]
+    impl VotingImpl of super::IVoting<ContractState> {
+        fn add_candidate(ref self: ContractState, name: felt252) {
+            assert(get_caller_address() == self.owner.read(), 'Only owner');
+            self.is_candidate.entry(name).write(true);
+        }
+
+        fn vote(ref self: ContractState, name: felt252) {
+            assert(self.is_candidate.entry(name).read(), 'Unknown candidate');
+            let count = self.votes.entry(name).read();
+            self.votes.entry(name).write(count + 1);
+        }
+
+        fn votes(self: @ContractState, name: felt252) -> u64 {
+            self.votes.entry(name).read()
+        }
+    }
+}
+```
+
+<Steps>
+<Step title="Kuvaa funktiot instruktioiksi">
+
+Konstruktorista tulee `initialize`, ja kaksi ulkoista funktiota muuttuvat instruktioiksi. Kukin niistä saa kontekstin, joka luettelee sen tilit. Funktion `add_candidate` runko on tyhjä, koska kaiken työn tekee sen konteksti.
+
+```rust
+#[program]
+pub mod voting {
+    use super::*;
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        ctx.accounts.config.owner = ctx.accounts.owner.key();
+        Ok(())
+    }
+
+    pub fn add_candidate(_ctx: Context<AddCandidate>, _name: String) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn vote(ctx: Context<Vote>, _name: String) -> Result<()> {
+        let candidate = &mut ctx.accounts.candidate;
+        candidate.votes = candidate.votes.checked_add(1).unwrap();
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="Määritä tilaa tallentavat tilit">
+
+Tallennusmuuttuja `owner` muuttuu `Config`-tiliksi. Kaksi map-rakennetta tiivistyy yhdeksi `Candidate`-tiliksi ehdokasta kohden. `InitSpace` laskee, montako tavua kukin tili tarvitsee.
+
+```rust
+#[account]
+#[derive(InitSpace)]
+pub struct Config {
+    pub owner: Pubkey,
+}
+
+#[account]
+#[derive(InitSpace)]
+pub struct Candidate {
+    pub votes: u64,
+}
+```
+
+</Step>
+<Step title="Korvaa konstruktori">
+
+`init` luo config-tilin PDA-osoitteeseen, ja `payer` maksaa sen rent-talletuksen. PDA, jonka seed-arvot ovat kiinteät, voidaan luoda vain kerran, joten `initialize` ei voi suorittua kahdesti. Toisin kuin konstruktorin, sen voi kutsua ensimmäisenä kuka tahansa, joten kutsu se heti käyttöönoton jälkeen tai tarkista allekirjoittaja tunnettua osoitetta vasten.
+
+```rust
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+
+    #[account(
+        init,
+        payer = owner,
+        space = 8 + Config::INIT_SPACE,
+        seeds = [b"config"],
+        bump
+    )]
+    pub config: Account<'info, Config>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Lisää ehdokkaita omistajana">
+
+Ehdokkaan nimi on PDA:n seed, joten jokainen nimi johtaa omaan tiliinsä. `has_one = owner` korvaa `get_caller_address()`-tarkistuksen: instruktio epäonnistuu, ellei allekirjoittaja vastaa configiin tallennettua omistajaa. Yksi seed voi sisältää enintään 32 tavua, joten tiivistä pidemmät nimet hash-funktiolla.
+
+```rust
+#[derive(Accounts)]
+#[instruction(name: String)]
+pub struct AddCandidate<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+
+    #[account(seeds = [b"config"], bump, has_one = owner)]
+    pub config: Account<'info, Config>,
+
+    #[account(
+        init,
+        payer = owner,
+        space = 8 + Candidate::INIT_SPACE,
+        seeds = [b"candidate", name.as_bytes()],
+        bump
+    )]
+    pub candidate: Account<'info, Candidate>,
+    pub system_program: Program<'info, System>,
+}
+```
+
+</Step>
+<Step title="Äänestä">
+
+Map-rakenne `is_candidate` poistuu. Jos ehdokkaan tiliä ei ole, transaktio epäonnistuu ennen kuin koodisi suoritetaan. Tämä portti säilyttää alkuperäisen toiminnan eikä rajoita äänestäjiä yhteen ääneen. Voit lisätä rajoituksen luomalla PDA:n, jonka seed-arvot ovat äänestäjä ja ehdokas.
+
+```rust
+#[derive(Accounts)]
+#[instruction(name: String)]
+pub struct Vote<'info> {
+    #[account(mut, seeds = [b"candidate", name.as_bytes()], bump)]
+    pub candidate: Account<'info, Candidate>,
+}
+```
+
+</Step>
+<Step title="Rakenna ja testaa">
+
+`anchor test` rakentaa ohjelman ja suorittaa sen testit. Katso tämän ohjelman testi kohdasta [testaus](#testing).
+
+```bash
+anchor build
+anchor test
+```
+
+</Step>
+</Steps>
+
+<Note>
+
+**Mitä näkymäfunktiolle tapahtui?**
+
+`votes` siirtyy asiakkaalle. Johda ehdokkaan osoite sen nimestä, hae tili RPC:n kautta ja pura se ohjelman [IDL](/developers/docs/programs/idls)-tiedostosta luodulla asiakkaalla. Näkymä, joka laskee arvon tilasta, vaatii toisenlaisen lähestymistavan. Katso [arvon laskevat näkymät](#patterns).
+
+</Note>
+
+## Testaus [#testing]
+
+Starknet Foundry -testit kirjoitetaan Cairolla ja ajetaan simuloidussa ketjussa. Solana-testit kirjoitetaan Rustilla tai TypeScriptillä, ja ne lataavat käännetyn ohjelman prosessin sisäiseen virtuaalikoneeseen. Uusissa Anchor-projekteissa testaukseen käytetään [LiteSVM](/developers/docs/tools/litesvm)-kirjastoa. Useimmille cheatcodeille on vastine:
+
+| Starknet Foundry | Solana | Huomautukset |
+| --- | --- | --- |
+| `start_cheat_caller_address` | Allekirjoita millä tahansa keypairilla | Testi luo keypairit vapaasti, joten se ei tarvitse cheatcodea toimiakseen toisena käyttäjänä. |
+| `start_cheat_block_timestamp` | LiteSVM `set_sysvar`, `warp_to_slot` | Aseta kello tai hyppää johonkin slotiin. |
+| `store`, `load` | LiteSVM `set_account`, `get_account` | Kirjoita ja lue mitä tahansa tiliä suoraan. |
+| `mock_call` | LiteSVM `set_account` | Esilataa tili, jota ohjelmasi lukee, esimerkiksi hintasyöte. |
+| ERC20-mockin käyttöönotto | [litesvm-token](/developers/docs/tools/litesvm/additional-crates/testing-with-spl-tokens) | Luo mint accountit, token accountit ja saldot yhdellä kutsulla kutakin. Sovita sen versio `litesvm`-kirjaston versioon. |
+| `spy_events` | Transaktiolokit | Transaktion tulos sisältää sen lokit. |
+| `#[should_panic(expected: ...)]` | Varmista virhekoodi | Anchorin omat virheet ovat 6000 plus variantin indeksi. Kutsumasi ohjelman virheet sisältävät kyseisen ohjelman koodin, ja jo olemassa olevan tilin luonti epäonnistuu System Programissa. |
+| Kutsun toistaminen | LiteSVM `expire_blockhash` | LiteSVM hylkää transaktion, joka on identtinen jo käsitellyn transaktion kanssa. Vanhenna blockhash niiden välillä. |
+| Allekirjoitus käyttäen `snforge_std::signature`-moduulia | Ed25519-instruktiot | Ota käyttöön LiteSVM:n `precompiles`-Cargo-ominaisuus, joka on oletuksena pois päältä, tai varmennusinstruktiot epäonnistuvat virheeseen `InvalidProgramForExecution`. |
+| Fork-testaus | [Surfpool](/developers/docs/tools/surfpool) | Paikallinen verkko, joka hakee mainnetin tilit tarvittaessa. |
+| Fuzzaus | [Trident](https://github.com/Ackee-Blockchain/trident) | Fuzzeri Solana-ohjelmille. |
+| Gas-raportit | [Mollusk](/developers/docs/programs/testing/mollusk) | Mittaa compute unitit instruktiota kohden. |
+
+Nämä kaksi testiä tarkistavat saman toiminnan äänestyssopimuksesta ja sen portista. Omistaja lisää ehdokkaan, joku muu äänestää, ja äänimäärä on 1.
+
+<CodeGroup>
+
+```cairo title="Starknet Foundry"
+use snforge_std::{
+    ContractClassTrait, DeclareResultTrait, declare, start_cheat_caller_address,
+    stop_cheat_caller_address,
+};
+use starknet::ContractAddress;
+use voting::{IVotingDispatcher, IVotingDispatcherTrait};
+
+#[test]
+fn owner_adds_a_candidate_and_anyone_votes() {
+    let owner: ContractAddress = 'owner'.try_into().unwrap();
+    let contract = declare("Voting").unwrap().contract_class();
+    let (address, _) = contract.deploy(@array![owner.into()]).unwrap();
+    let voting = IVotingDispatcher { contract_address: address };
+
+    // Pretend the next calls come from the owner
+    start_cheat_caller_address(address, owner);
+    voting.add_candidate('alice');
+    stop_cheat_caller_address(address);
+
+    voting.vote('alice');
+    assert(voting.votes('alice') == 1, 'wrong count');
+}
+```
+
+```rust title="Rust with LiteSVM"
+use {
+    anchor_lang::{
+        prelude::*, solana_program::instruction::Instruction, system_program,
+        InstructionData, ToAccountMetas,
+    },
+    litesvm::LiteSVM,
+    solana_keypair::Keypair,
+    solana_message::{Message, VersionedMessage},
+    solana_signer::Signer,
+    solana_transaction::versioned::VersionedTransaction,
+};
+
+// Build one instruction, sign it, and send it
+fn send(svm: &mut LiteSVM, signer: &Keypair, data: Vec<u8>, accounts: Vec<AccountMeta>) {
+    let ix = Instruction::new_with_bytes(voting::id(), &data, accounts);
+    let msg = Message::new_with_blockhash(&[ix], Some(&signer.pubkey()), &svm.latest_blockhash());
+    let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[signer]).unwrap();
+    svm.send_transaction(tx).unwrap();
+}
+
+#[test]
+fn owner_adds_a_candidate_and_anyone_votes() {
+    let owner = Keypair::new();
+    let voter = Keypair::new();
+    let name = "alice".to_string();
+    let config = Pubkey::find_program_address(&[b"config"], &voting::id()).0;
+    let candidate =
+        Pubkey::find_program_address(&[b"candidate", name.as_bytes()], &voting::id()).0;
+
+    let mut svm = LiteSVM::new();
+    svm.add_program_from_file(voting::id(), "../../target/deploy/voting.so").unwrap();
+    svm.airdrop(&owner.pubkey(), 1_000_000_000).unwrap();
+    svm.airdrop(&voter.pubkey(), 1_000_000_000).unwrap();
+
+    // Any keypair can sign in a test, so no caller cheatcode is needed
+    send(
+        &mut svm,
+        &owner,
+        voting::instruction::Initialize {}.data(),
+        voting::accounts::Initialize {
+            owner: owner.pubkey(),
+            config,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    );
+    send(
+        &mut svm,
+        &owner,
+        voting::instruction::AddCandidate { _name: name.clone() }.data(),
+        voting::accounts::AddCandidate {
+            owner: owner.pubkey(),
+            config,
+            candidate,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+    );
+    send(
+        &mut svm,
+        &voter,
+        voting::instruction::Vote { _name: name }.data(),
+        voting::accounts::Vote { candidate }.to_account_metas(None),
+    );
+
+    // Read the account directly: there is no view function to call
+    let account = svm.get_account(&candidate).unwrap();
+    let state = voting::Candidate::try_deserialize(&mut account.data.as_slice()).unwrap();
+    assert_eq!(state.votes, 1);
+}
+```
+
+</CodeGroup>
+
+LiteSVM palauttaa transaktion lokit, mutta ei dekoodaa tapahtumia (events). Jokainen Anchor-kehyksen `emit!` kirjoittaa `Program data:` -lokirivin, joten lyhyen apufunktion avulla tapahtumat voi dekoodata ja testissä voi tehdä niistä väitteitä samoin kuin `spy_events`-funktiolla. Apufunktio yhdistää tapahtumat pelkän discriminatorin perusteella, joten se olettaa, ettei mikään muu transaktion ohjelma emittoi samannimistä tapahtumaa:
+
+<CodeGroup>
+
+```cairo title="Starknet Foundry"
+use snforge_std::{EventSpyAssertionsTrait, spy_events};
+
+let mut spy = spy_events();
+vault.deposit(100);
+spy.assert_emitted(@array![
+    (vault.contract_address, Vault::Event::Deposited(Vault::Deposited { user, amount: 100 })),
+]);
+```
+
+```rust title="Rust with LiteSVM"
+use base64::Engine;
+
+// Replaces spy_events: decode Anchor events from "Program data:" log lines
+fn events<E: AnchorDeserialize + Discriminator>(meta: &TransactionMetadata) -> Vec<E> {
+    meta.logs
+        .iter()
+        .filter_map(|line| line.strip_prefix("Program data: "))
+        .filter_map(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+        .filter(|bytes| bytes.starts_with(E::DISCRIMINATOR))
+        .map(|bytes| E::deserialize(&mut &bytes[E::DISCRIMINATOR.len()..]).unwrap())
+        .collect()
+}
+
+// In a test
+let deposits: Vec<Deposited> = events(&meta);
+assert_eq!(deposits[0].amount, 100);
+```
+
+</CodeGroup>
+
+## Tokenit ja standardit [#tokens]
+
+Starknetin tokenit noudattavat ERC-standardeja, yleensä OpenZeppelinin Cairo-komponenttien kautta. Solanassa token-koodia ei julkaista: token on Token Program -ohjelman alainen mint account, ja jokaisella haltijalla on token account. Ethereum-oppaat käsittelevät kunkin standardin, ja ne pätevät Cairo-porttaukseen sellaisenaan.
+
+<Columns cols={3}>
+<Card title="ERC20" href="/developers/docs/migrate-to-solana/ethereum/standards/erc20">
+
+Vaihdettavat tokenit mint account- ja token account -tileinä.
+
+</Card>
+<Card title="ERC721" href="/developers/docs/migrate-to-solana/ethereum/standards/erc721">
+
+NFT:t metadatalla varustettuina mint account -tileinä.
+
+</Card>
+<Card title="ERC1155" href="/developers/docs/migrate-to-solana/ethereum/standards/erc1155">
+
+Usean tokenin kokoelmat.
+
+</Card>
+<Card title="ERC4626" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4626">
+
+Tokenisoidut vaultit, joissa on osuuksien mint.
+
+</Card>
+<Card title="ERC4337" href="/developers/docs/migrate-to-solana/ethereum/standards/erc4337">
+
+Paymasterit ja älytilit.
+
+</Card>
+<Card title="EIP-712" href="/developers/docs/migrate-to-solana/ethereum/standards/eip712">
+
+Tyypitetyn datan allekirjoitus, SNIP-12:n vastine.
+
+</Card>
+</Columns>
+
+### Token account -tilit
+
+- **Sopimusten saldot siirtyvät PDA:n hallitsemille token account -tileille.** Tokenit, jotka sopimus piti hallussaan, siirretään token account -tilille, jonka valtuutettu (authority) on jokin ohjelmasi PDA:ista. Katso [tokeneita hallussaan pitävät sopimukset](#patterns).
+- **Vastaanottajalla on oltava tili.** ERC20-saldo on olemassa jokaiselle osoitteelle, mutta token account on luotava ennen kuin se voi vastaanottaa tokeneita. Luo vastaanottajan associated token account -tili samassa instruktiossa `init_if_needed`-määreellä.
+- **Kuka tahansa voi luoda associated token account -tilin.** Jos ohjelmasi käyttää sille `init`-määrettä, kolmas osapuoli voi luoda tilin ensin ja saada instruktion epäonnistumaan. Käytä `init_if_needed`-määrettä.
+
+<Warning>
+
+**Muokkaa token-laskentasi uusiksi**
+
+Starknetin tokenit käyttävät tyypillisesti `u256`-määriä 18 desimaalilla. Solanan token-määrät ovat tyyppiä `u64`, ja useimmat mintit käyttävät 6 tai 9 desimaalia. Valitse ensin mintillesi desimaalit ja skaalaa sitten kaikki vakiot ja pyöristyssäännöt uudelleen.
+
+</Warning>
+
+### Skaalaa kiinteän pilkun laskenta uudelleen
+
+Palkkio- ja korkokertymälaskurit ovat yleisimmin portattavaa laskentaa. Tämä esimerkki siirtyy `u256`-tyypistä 18 desimaalin skaalalla `u64`-määriin, joissa välitulokset ovat `u128`-tyyppiä ja skaala on 12 desimaalia. Tarkista, että suurin tulo, kuten `rate × elapsed × scale` tai `balance × reward_per_token`, mahtuu desimaaleillasi `u128`-tyyppiin. Jos ei mahdu, käytä 256-bittistä tyyppiä.
+
+Pienempi skaala vaikuttaa myös pyöristykseen. Pienet saldot tai lyhyet aikavälit voivat pyöristyä nollaan, mikä muuttaa sen, kuka ansaitsee mitä. Tarkistettu laskenta (checked math) estää ylivuodon mutta ei pyöristyksen kertymäharhaa, joten vertaa testeissäsi tuloksia Cairo-versioon samoilla syötteillä:
+
+<CodeGroup>
+
+```cairo title="Cairo"
+const PRECISION: u256 = 1_000_000_000_000_000_000; // 1e18
+
+fn reward_per_token(self: @ContractState) -> u256 {
+    let total = self.total_staked.read();
+    let stored = self.reward_per_token_stored.read();
+    if total == 0 {
+        return stored;
+    }
+    let elapsed: u256 = (get_block_timestamp() - self.last_update.read()).into();
+    stored + elapsed * self.reward_rate.read() * PRECISION / total
+}
+```
+
+```rust title="Rust"
+pub const PRECISION: u128 = 1_000_000_000_000; // 1e12
+
+pub fn reward_per_token(pool: &Pool, now: i64) -> Result<u128> {
+    if pool.total_staked == 0 {
+        return Ok(pool.reward_per_token_stored);
+    }
+    // u64 amounts, u128 intermediates, checked at every step
+    let elapsed = now.saturating_sub(pool.last_update).max(0) as u128;
+    let added = elapsed
+        .checked_mul(pool.reward_rate as u128)
+        .and_then(|x| x.checked_mul(PRECISION))
+        .and_then(|x| x.checked_div(pool.total_staked as u128))
+        .ok_or(PoolError::MathOverflow)?;
+    pool.reward_per_token_stored
+        .checked_add(added)
+        .ok_or_else(|| PoolError::MathOverflow.into())
+}
+```
+
+</CodeGroup>
+
+## Työkalut [#tooling]
+
+Useimmille Starknet-työkaluille on suora vastine Solanassa.
+
+| Starknet-työkalu | Solana-vastine | Käyttötarkoitus |
+| --- | --- | --- |
+| Scarb | Cargo ja [Anchor CLI](/developers/docs/programs/anchor) | Ohjelmien rakentaminen ja riippuvuuksien hallinta. |
+| Projektin rakenne | `Anchor.toml`, `programs/<name>/src/lib.rs` | Korvaa tiedostot `Scarb.toml` ja `src/lib.cairo`. `anchor init` luo rakenteen. |
+| Starknet Foundry (snforge) | [LiteSVM](/developers/docs/tools/litesvm), [Mollusk](/developers/docs/programs/testing/mollusk) | Ohjelmatestit. Katso [testaus](#testing). |
+| starknet-devnet, Katana | [Surfpool](/developers/docs/tools/surfpool), Solana Test Validator | Paikallinen verkko. Surfpool voi forkata mainnetin tilan, ja sen [`surfnet_timeTravel`](/developers/docs/tools/surfpool/rpc/cheatcodes)-metodi korvaa `devnet_increaseTime`-metodin. Se ottaa aikaleimat millisekunteina. |
+| sncast | Solana CLI | Ohjelmien julkaiseminen komennolla `anchor program deploy` tai `solana program deploy` sekä transaktioiden lähettäminen. |
+| starknet.js | [@solana/kit](https://github.com/anza-xyz/kit) | Transaktioiden rakentaminen, allekirjoittaminen ja lähettäminen JavaScriptistä. |
+| starknet-react, get-starknet | [Solanan frontend-kirjastot](/developers/docs/frontend) | Lompakoiden yhdistäminen Wallet Standardin kautta. |
+| Sopimuksen ABI | [IDL](/developers/docs/programs/idls), [Codama](/developers/docs/programs/codama/clients) | JSON-kuvaus ohjelmasta. Codama generoi siitä TypeScript- ja Rust-asiakasohjelmat. Asiakasohjelmat eivät dekoodaa tapahtumia, joten dekoodaa ne IDL:n tapahtumien discriminatoreilla tai käytä indeksoijaa. |
+| Voyager, Starkscan | [Solana Explorer](https://explorer.solana.com/), [Solscan](https://solscan.io/) | Transaktioiden, tilien ja ohjelmien tarkastelu. |
+| Sopimuksen varmennus | [Varmennetut buildit](/developers/docs/programs/verified-builds) | Todistaa, että julkaistu ohjelma vastaa lähdekoodiaan. |
+
+## Ekosysteemin vastineet [#ecosystem]
+
+Useimmat integraatiot ovat SDK:n vaihto. Tarkista kunkin projektin dokumentaatio ja auditoinnit, ennen kuin otat sen käyttöösi.
+
+| Käytit | Solanassa | Huomioita |
+| --- | --- | --- |
+| AVNU, Ekubo | [Jupiter](https://developers.jup.ag/) | Swap-aggregointi ja reititys API:n kautta. |
+| Vesu | [Kamino](https://kamino.com/) | Lainamarkkinat. |
+| Pragma | [Pyth](https://docs.pyth.network/price-feeds) | Hintasyötteet. |
+| Cartridge vRNG | [MagicBlock VRF](https://docs.magicblock.gg/pages/verifiable-randomness-functions-vrfs/introduction/technical-details), [ORAO VRF](https://github.com/orao-network/solana-vrf) | Todennettava satunnaisuus. |
+| Apibara, Torii | RPC-palveluntarjoajan indeksointi- ja suoratoisto-API:t | Tilaa ohjelmien lokit ja tilien muutokset. |
+| StarkGate, L1-viestintä | Kolmannen osapuolen sillat | USDC siirtyy natiivisti ketjujen välillä [Circle CCTP](https://developers.circle.com/cctp/concepts/supported-chains-and-domains) -protokollalla. |
+| BTC-staking-omaisuuserät | [Bitcoin on Solana](/solutions/btcfi) | Wrapped BTC -omaisuuserät, kuten cbBTC ja WBTC. |
+| Herodotus storage proofit | Ketjujen välinen viestintä tai oraakkeli | Solanassa ei ole käytössä luottamuksetonta tapaa lukea toisen ketjun tilaa, joten tukeudu attestoituihin viesteihin. |
+
+### Dojolla rakennetut pelit
+
+Dojo-pelit ovat suurin uudelleenkirjoitus, koska moottori, indeksoija ja lompakko vaihtuvat kaikki. [MagicBlock](https://docs.magicblock.gg) on lähin vastine Solanassa. Sen BOLT-kehys noudattaa samaa entity-component-system-mallia, Ephemeral Rollups tarjoaa nopeat ja edulliset pelisilmukat, jotka selvitetään Solanaan, ja istuntoavaimet (session keys) korvaavat Cartridge Controller -istunnot.
+
+## Yksityisyys ja kryptografia [#privacy]
+
+Jokaiselle Starknetin yksityisyystyökalulle on Solana-vastine, mutta ne eivät piilota samoja asioita. Myös allekirjoitukset ja tiivisteet eroavat, koska Starknetin primitiivit on rakennettu sen omalle äärelliselle kunnalle.
+
+<Columns cols={2}>
+<Card title="Yksityisyys ja ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Vertaile, mitä kukin työkalu piilottaa, ja portaa Noir-piiri.
+
+</Card>
+<Card title="Allekirjoitukset ja kryptografia" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+Varmenna allekirjoitukset ohjelmassa ja korvaa Starknetin tiivisteet ja käyrät.
+
+</Card>
+</Columns>
+
+## Siirrä tokenisi ja käyttäjäsi [#move-token-and-users]
+
+Toimivalle tokenille ja sen haltijoille tarvitaan myös reitti Solanaan.
+
+<Steps>
+<Step title="Valitse, miten token siirtyy ketjusta toiseen">
+
+Jos molemmat ketjut pysyvät käytössä, siltaa token niin, että tarjontaa voi siirtää kumpaankin suuntaan. USDC siirtyy natiivisti [Circle CCTP](https://developers.circle.com/cctp/concepts/supported-chains-and-domains) -protokollalla. Omalle tokenille käytä siltaa, joka tukee molempia ketjuja, kuten [Hyperlane](https://docs.hyperlane.xyz/) tai [LayerZero](https://docs.layerzero.network/), ja varmista reitti Starknetista Solanaan ennen sitoutumista. Jos jätät Starknetin, ota tilannevedos ja anna haltijoiden lunastaa tokenit.
+
+</Step>
+<Step title="Luo mint">
+
+[Luo mint](/developers/docs/tokens/basics/create-mint) desimaaleilla, jotka valitsit kohdassa [tokenit](#tokens), ja anna mint authority sillalle tai claim-ohjelmalle.
+
+</Step>
+<Step title="Yhdistä vanhat tilit uusiin lompakoihin">
+
+Pyydä jokaista haltijaa allekirjoittamaan SNIP-12-viesti Starknet-tililtään niin, että viestissä mainitaan hänen Solana-osoitteensa. Starknet-tilit ovat kontrakteja, joten julkista avainta ei voi palauttaa allekirjoituksesta. Varmenna jokainen allekirjoitus tilin `is_valid_signature`-funktiota vasten, esimerkiksi starknet.js:n `verifyMessageInStarknet`-funktiolla.
+
+</Step>
+<Step title="Jaa Merkle-lunastuksella">
+
+Julkaise lunastuslistan Merkle-juuri distributor-ohjelmassa, jolloin jokainen haltija lunastaa omat tokeninsa eikä sinun tarvitse lähettää tuhansia siirtoja. [Jiton distributor](https://github.com/jito-foundation/distributor) on avoimen lähdekoodin esimerkki.
+
+</Step>
+<Step title="Sponsoroi ensimmäiset transaktiot">
+
+Uusilla käyttäjillä ei ole lainkaan SOL-tokeneita. Ota käyttöön [Kora](/developers/docs/tools/kora) tai oma fee payer, jotta he voivat lunastaa ja tehdä transaktioita heti. Tee sponsorista myös rent-maksaja: lunastus luo token accountin ja claim recordin, joiden rent pitää kattaa. Jiton distributor veloittaa claim recordin rent-maksun lunastajalta, joten sponsoroitu lunastus vaatii ohjelman, joka hyväksyy erillisen maksajan. Katso [sponsoroi fee-maksujen lisäksi myös rent](#accounts).
+
+</Step>
+</Steps>
+
+## Tietoturvatarkistuslista [#security]
+
+Solanassa kutsujat hallitsevat välittämiään tilejä ja instruction data -tietoja, joten useimmat tarkastuskohteet koskevat validointia. Tarkista jokainen kohta ennen kuin otat portatun ohjelman käyttöön.
+
+- Validoi jokaisen tilin omistaja, osoite tai PDA seeds ja tyyppi.
+- Vaadi jokainen authority eksplisiittisenä allekirjoittajana. Implisiittistä `get_caller_address()`-funktiota ei ole.
+- Kiinnitä kutsumiesi ohjelmien program ID:t, jotta kutsuja ei voi vaihtaa ohjelmaa toiseen.
+- Hylkää päällekkäiset muokattavat tilit, kun instruktio odottaa erillisiä tilejä.
+- Suojaa alustusinstruktiot siltä, että ne voidaan suorittaa kahdesti.
+- Käytä tarkistettua matematiikkaa (checked math) ja varmista, että jokainen määrä mahtuu `u64`-tyyppiin uusilla desimaaleillasi.
+- Korvaa Pedersen- ja Poseidon-tiivisteet, joista suunnittelusi riippuu. Katso [tiivisteet](/developers/docs/migrate-to-solana/starknet/cryptography#hashes).
+- Jos ohjelma tarkistaa allekirjoituksen precompile-ohjelmalla, varmista, että jokaisen offsetin käskyindeksi osoittaa itse todennuskäskyyn. Katso [allekirjoituksen todentaminen ohjelmassa](/developers/docs/migrate-to-solana/starknet/cryptography#verify-in-program).
+- Lue [ohjelman tietoturvaa](/developers/docs/tools/security) koskevat ohjeet ja testaa tilien korvaaminen (account substitution) sekä allekirjoittajan väärentäminen (signer spoofing).
+
+## Layer 2:sta layer 1:een [#network]
+
+Starknet on validity rollup: sequencer järjestää transaktiot, ja Ethereum viimeistelee ne, kun todiste on vahvistettu. Solana on layer 1, joten validator-solmut suorittavat ja viimeistelevät transaktiot itse.
+
+<Columns cols={2}>
+<Card title="Starknet">
+
+- Sequencer esivahvistaa transaktion sekunneissa.
+- Transaktio on lopullinen, kun validity proof on vahvistettu Ethereumissa, mikä kestää tunteja.
+- Sopimukset vaihtavat viestejä Ethereumin kanssa core contractin kautta.
+- Omaisuuserät siirtyvät Ethereumista StarkGaten kautta.
+
+</Card>
+<Card title="Solana">
+
+- Nykyinen leader suorittaa transaktion ja lisää sen lohkoon.
+- Validator-solmut äänestävät, ja lohko on lopullinen noin 150 millisekuntia sen tuottamisen jälkeen.
+- Viestittävää selvityskerrosta ei ole. Muihin ketjuihin päästään siltojen kautta.
+- SOL ja tokenit, kuten USDC, luodaan natiivisti.
+
+</Card>
+</Columns>
+
+<Note>
+
+**Valitse commitment-taso**
+
+Jos tarkistat nyt arvoja `ACCEPTED_ON_L2` tai `ACCEPTED_ON_L1`, anna RPC-kutsuille [`commitment`](/developers/docs/core/transactions/confirmation)-taso. Käytä arvoa `finalized`, ennen kuin vapautat varoja tai kirjoitat selvitystietueita.
+
+</Note>
+
+## Seuraavat askeleet [#next-steps]
+
+<Columns cols={3}>
+<Card title="Yksityisyys ja ZK" href="/developers/docs/migrate-to-solana/starknet/privacy">
+
+Siirrä Tongo-, STRK20- ja Garaga-integraatiot.
+
+</Card>
+<Card title="Allekirjoitukset ja kryptografia" href="/developers/docs/migrate-to-solana/starknet/cryptography">
+
+Todenna allekirjoituksia ja korvaa tiivisteet ja käyrät.
+
+</Card>
+<Card title="Pikaopas" href="/developers/docs/quickstart" arrow>
+
+Lähetä ensimmäiset transaktiosi Solanassa.
+
+</Card>
+</Columns>
+
+## Aloita rakentaminen Solanalla [#resources]
+
+<Columns cols={2}>
+<Card title="Pikaopas" href="/developers/docs/quickstart" arrow>
+
+Lähetä ensimmäiset transaktiosi Solanassa komentoriviltä ja koodista.
+
+</Card>
+<Card title="Peruskäsitteet" href="/developers/docs/core" arrow>
+
+Lue tilejä, transaktioita, maksuja, ohjelmia, PDA-tilejä ja CPI-kutsuja koskeva viitedokumentaatio.
+
+</Card>
+<Card title="Anchor" href="/developers/docs/programs/anchor" arrow>
+
+Kirjoita, testaa ja julkaise ohjelmia Anchor-kehyksellä.
+
+</Card>
+<Card title="Kehittäjäresurssit" href="/developers" arrow>
+
+Löydä dokumentaatiota, oppaita, cookbook-reseptejä, työkaluja ja tukikanavia.
+
+</Card>
+</Columns>
