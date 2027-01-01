@@ -38,6 +38,7 @@ import { TxWalkthrough } from "@/components/tx-walkthrough";
 import { LiveFeed } from "./docs-live-feed.client";
 import { Tooltip } from "./docs-tooltip";
 import { FullscreenButton, InActionScene } from "./docs-inaction-scene.client";
+import { DocsTweet } from "./docs-tweet";
 
 type P = { children?: ReactNode };
 
@@ -1359,6 +1360,7 @@ export const docsComponents = {
   LiveFeed,
   InActionScene,
   FullscreenButton,
+  Tweet: DocsTweet,
 };
 
 export { text as textContent };
