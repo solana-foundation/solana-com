@@ -471,4 +471,16 @@ export const RPC_PROVIDERS: readonly RpcProvider[] = [
     },
     companyId: "triton",
   },
+
+  {
+    id: "frafast",
+    name: "FraFast RPC",
+    url: "http://84.32.223.78:8899",
+    features: {
+      free: {
+        sourceUrl: "http://84.32.223.78:8899",
+        checkedOn: "2027-01-01",
+      },
+    },
+  },
 ];
