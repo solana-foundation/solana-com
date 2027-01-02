@@ -81,6 +81,12 @@ export const DEFAULT_CATEGORY = SKILL;
 
 // ── Slug → category map for endorsed skills ─────────────────────────────
 export const CATEGORY_MAP: Record<string, Category> = {
+  "programs/anchor": PROGRAMS,
+  "programs/design-patterns": PROGRAMS,
+  "programs/pinocchio": PROGRAMS,
+  "surfpool/overview": TOOLING,
+  "surfpool/cheatcodes": TOOLING,
+  "surfpool/kit-plugin": TOOLING,
   "programs-anchor": PROGRAMS,
   "programs-pinocchio": PROGRAMS,
   testing: TESTING,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSkillMarkdown } from "@/app/[locale]/skills/skills";
+import { parseSkillMarkdown } from "@/components/skills/loadEndorsedSkills";
 
 const CANONICAL_HTML_URL =
   "https://github.com/solana-foundation/solana-dev-skill/blob/main/skills/solana-dev/references/security.md";
