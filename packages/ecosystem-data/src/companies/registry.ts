@@ -96,6 +96,7 @@ import { metaplex } from "./records/metaplex";
 import { monkeDao } from "./records/monke-dao";
 import { morganStanley } from "./records/morgan-stanley";
 import { moneygram } from "./records/moneygram";
+import { node101 } from "./records/node101";
 import { nodit } from "./records/nodit";
 import { nagyWolfeAppleton } from "./records/nagy-wolfe-appleton";
 import { nownodes } from "./records/nownodes";
@@ -270,6 +271,7 @@ export const companies = [
   monkeDao,
   morganStanley,
   moneygram,
+  node101,
   nodit,
   nagyWolfeAppleton,
   nownodes,
