@@ -81,7 +81,7 @@ Follow your wallet's guidance when it adds support.
 
 </Audience>
 
-<Audience title="For Developers" summary="Programs that rely on standard signer checks need no changes. Apps that read transactions must pass maxSupportedTransactionVersion 2. Wallets and SDKs need v2 support to sign with ML-DSA-44.">
+<Audience title="For Developers" summary="Programs that rely on standard signer checks need no changes. Apps that read transactions must pass maxSupportedTransactionVersion 2. Client code that rejects off-curve addresses or verifies signatures itself must change too. Wallets and SDKs need v2 support to sign with ML-DSA-44.">
 
 Once verified, an ML-DSA-44 signer is an ordinary signer. It can be the fee
 payer, a writable or readonly signer, or take any other role an Ed25519 signer
@@ -104,6 +104,15 @@ may no longer uniquely identify a v2 transaction, so do not use it as a v2
 transaction's ID. A draft
 [sRFC](https://github.com/solana-foundation/SRFCs/discussions/19) proposes an ID
 computed from the message instead, so re-signing the same message keeps its ID.
+
+Client code can also break without reading any v2 transaction, because an
+ML-DSA-44 wallet's address looks like a program derived address:
+
+| If your app                                                 | Breaking? | What you have to do                                                                                                         |
+| ----------------------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------- |
+| **Rejects off-curve addresses**                             | **Yes**   | Stop treating off-curve as "not a wallet". [Details](#off-curve-addresses-in-client-code)                                   |
+| **Derives token accounts** with `@solana/spl-token`         | **Yes**   | Pass `allowOwnerOffCurve` after confirming the owner. [Details](#off-curve-addresses-in-client-code)                        |
+| **Verifies signatures offchain** using the signer's address | **Yes**   | Choose the check by signature scheme, and derive the address from the public key. [Details](#verifying-signatures-offchain) |
 
 </Audience>
 
@@ -186,6 +195,87 @@ Wallets should derive ML-DSA-44 keys from a 32-byte seed as follows, where
 xi = sha256("solana-ml-dsa-44-key-derive-v1" || seed)
 (public_key, private_key) = ML-DSA.KeyGen_internal(xi)
 ```
+
+### Off-Curve Addresses in Client Code
+
+Until now, an off-curve address meant that no private key could sign for it, so
+many apps check the curve to tell wallets from program derived addresses. With
+v2, off-curve only means that no Ed25519 key can sign. The 32 bytes of an
+address do not show whether it belongs to an ML-DSA-44 key or to a program, and
+SIMD-0759 notes that an account does not record which key or scheme controls it.
+
+If your app rejects a recipient because `isOffCurveAddress` returns `true` in
+`@solana/kit`, or `PublicKey.isOnCurve` returns `false` in `@solana/web3.js`, ask
+the user to confirm the address instead. If the owner can give you their public
+key, you can derive the address and compare:
+
+```ts
+import { getProgramDerivedAddress, type Address } from "@solana/kit";
+
+const SYSTEM_PROGRAM = "11111111111111111111111111111111" as Address;
+const ML_DSA_44_SCHEME = 1;
+
+export async function getMlDsa44Address(publicKey: Uint8Array<ArrayBuffer>): Promise<Address> {
+  if (publicKey.length !== 1312) throw new Error("Expected a 1312-byte ML-DSA-44 public key");
+  const publicKeyHash = new Uint8Array(await crypto.subtle.digest("SHA-256", publicKey));
+  const [address] = await getProgramDerivedAddress({
+    programAddress: SYSTEM_PROGRAM,
+    seeds: ["typed-signer", Uint8Array.of(ML_DSA_44_SCHEME), publicKeyHash]
+  });
+  return address;
+}
+```
+
+This returns the address for the canonical bump, which wallets should use.
+Validators accept any bump that gives an off-curve address, so a mismatch does
+not prove that the key cannot control the address. A match shows which key
+controls the address, not that the user holds that key; only a signature shows
+that.
+
+Token account helpers can have the same check built in. In `@solana/spl-token`
+0.4.15, `getAssociatedTokenAddressSync` throws `TokenOwnerOffCurveError` for an
+off-curve owner unless its third argument, `allowOwnerOffCurve`, is `true`. Pass
+`true` only after confirming that the owner is a wallet, not for every address:
+the check also catches an associated token account or another program derived
+address pasted by mistake, and tokens sent there can be lost.
+`findAssociatedTokenPda` in `@solana-program/token` does not check the curve, so
+confirm the owner before calling it. See
+[Verify Address](/developers/docs/payments/send-payments/verify-address) for the
+other recipient checks.
+
+Mainnet does not support v2 transactions yet, and only v2 transactions can carry
+an ML-DSA-44 signature. Funds sent to an ML-DSA-44 address on mainnet cannot be
+moved until SIMD-0759 activates there.
+
+### Verifying Signatures Offchain
+
+Servers, relayers, and co-signers often verify a signature by using the signer's
+address as an Ed25519 public key. An ML-DSA-44 signer's address is a hash, not a
+key, so that check cannot succeed. In `@solana/kit` 8.7.0, `signatureBytes`
+throws on a 2420-byte signature, but `verifySignature` returns `false`, the same
+result as for a forged signature.
+
+To verify a v2 transaction's signatures, read each signature's scheme byte
+first. For `0x00`, verify the 64-byte Ed25519 signature with the signer's address
+as the public key, as before. For `0x01`:
+
+1. Derive the address from the scheme, the public key, and the bump that come
+   with the signature. Reject the signature if that address is on-curve or
+   differs from the signer's address in the message. Without this step, a
+   signature from anyone's key passes.
+2. Verify the ML-DSA-44 signature over the message with that public key, and pass
+   the signer's 32-byte address as the context string. A verifier that leaves the
+   context out rejects valid signatures.
+
+The message is every byte before the first typed signature.
+
+SIMD-0759 covers transaction signatures only. The
+[offchain message specification](https://docs.anza.xyz/proposals/off-chain-message-signing)
+defines signers as Ed25519 public keys with 64-byte signatures, so there is no
+standard way yet for an ML-DSA-44 wallet to sign a message, such as a sign-in
+request. An [open pull request](https://github.com/solana-foundation/solana-web3.js/pull/4181)
+in `@solana/web3.js` tests one format as an experiment. Until a format is
+specified, do not build a login that depends on one.
 
 ### Transaction Size and Fees
 
