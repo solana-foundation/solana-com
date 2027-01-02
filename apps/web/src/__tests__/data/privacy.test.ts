@@ -7,7 +7,6 @@ import {
   CONFIDENTIAL_BALANCES_TAGS,
   ECOSYSTEM_PROJECTS,
   FEATURED_SOLUTIONS,
-  GLANCE_STATS,
   PRIVATE_CHANNELS_STEPS,
   PRIVATE_CHANNELS_TAGS,
   RESOURCE_LINKS,
@@ -104,7 +103,6 @@ describe("privacy page data", () => {
       [RINGS_TAGS, "rings.tags"],
       [RING_RULES, "rings.rules"],
       [COMPLIANCE_ITEMS, "compliance.items"],
-      [GLANCE_STATS.map(({ key }) => key), "glance.stats"],
       [RESOURCE_LINKS.map(({ key }) => key), "resources.links"],
     ];
 
