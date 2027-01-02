@@ -198,6 +198,14 @@ export const COMMUNITY_SKILLS: CommunitySkill[] = [
     category: INFRASTRUCTURE,
   },
   {
+    slug: "dextrading-solana-narratives",
+    title: "DexTrading Solana Narratives",
+    description:
+      "Read-only AI skill for DexTrading covering the narratives leading Solana's trending tokens, why each token moves, and new coins of the last 24 hours. No API key.",
+    url: "https://github.com/DexTradingApp/dextrading-skills/tree/v1.2.3/skills/dextrading-solana-narratives",
+    category: INFRASTRUCTURE,
+  },
+  {
     slug: "debridge-skill",
     title: "deBridge Skill",
     description:
